@@ -1065,6 +1065,17 @@ enum SelfTest {
         _ = round(syncP); _ = round(syncQ); _ = round(syncP)
         check(round(syncP) == .merged(local: false, file: false) && round(syncQ) == .merged(local: false, file: false) && p.urls.count == 1 && q.urls.count == 1,
               "after an edit the two Macs settle with the same favorites and stay quiet")
+        // sync turned off while a round is being read: it neither merges nor writes, and starts no other
+        let stopCloud = root.appendingPathComponent("icloud3/CloudDocs")
+        try? fm.createDirectory(at: stopCloud, withIntermediateDirectories: true)
+        let stopped = FavoritesSync(store: p, folder: stopCloud.appendingPathComponent("rustyfiles"))
+        var stoppedAnswer: FavoritesSync.Outcome?
+        stopped.sync { stoppedAnswer = $0 }
+        stopped.sync()
+        stopped.stop()
+        let wait = Date().addingTimeInterval(1)
+        while Date() < wait { RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
+        check(stoppedAnswer == .failed("stopped") && !fm.fileExists(atPath: stopped.file.path), "a round under way when sync is turned off writes nothing")
         // deletions nobody can still be waiting for are dropped
         var old = FavoritesData()
         old.pin("~/old", at: 1)
@@ -1097,6 +1108,25 @@ enum SelfTest {
         wc.selectNextTab(nil); wc.selectPreviousTab(nil); wc.selectNextTab(nil)
         check(wc.tabLoadCounts == [1, 1], "switching away from a tab whose first listing is under way doesn't start it again")
         wc.close()
+        // a tab on an archive that wants a password, left before it was listed, is listed again when shown (not blank)
+        let sevenZip = "/opt/homebrew/bin/7zz"
+        if fm.isExecutableFile(atPath: sevenZip) {
+            let locked = work.appendingPathComponent("locked.7z"), secret = work.appendingPathComponent("secret.txt")
+            fm.createFile(atPath: secret.path, contents: Data("s".utf8))
+            let zipper = Process()
+            zipper.executableURL = URL(fileURLWithPath: sevenZip)
+            zipper.arguments = ["a", "-ppw", "-mhe=on", locked.path, secret.path]
+            zipper.standardOutput = FileHandle.nullDevice
+            try? zipper.run()
+            zipper.waitUntilExit()
+            let w = BrowserWindowController(url: dirs[0])
+            w.openTab(locked, activate: false)
+            w.selectNextTab(nil); w.selectPreviousTab(nil)
+            let end = Date().addingTimeInterval(4)
+            while w.tabsNeedingListing != [false, true], Date() < end { RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
+            check(w.tabsNeedingListing == [false, true], "a tab on a password-protected archive that was left before it was listed waits to be listed")
+            w.close()
+        }
         // a group opened in tabs keeps its order, whether new tabs take over or not
         let switching = UserDefaults.standard.object(forKey: "switchToNewTab")
         for takesOver in [true, false] {

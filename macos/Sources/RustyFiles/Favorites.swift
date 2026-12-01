@@ -462,6 +462,8 @@ final class FavoritesSync {
     /// A round is under way (asked for again while it runs: one more follows) and who waits for it.
     private var busy = false
     private var rerun = false
+    /// Counts the times sync was stopped: a round that began before is dropped when it comes back.
+    private var epoch = 0
     private var waiting: [(Outcome) -> Void] = []
     /// How the last sync ended (Settings shows it).
     private(set) var last: Outcome?
@@ -483,18 +485,49 @@ final class FavoritesSync {
             return
         }
         busy = true
-        let (folder, file, hasContents) = (folder, file, hasContents)
+        let (folder, file, hasContents, began) = (folder, file, hasContents, epoch)
         DispatchQueue.global(qos: .utility).async {
             let remote = Self.read(folder: folder, file: file, hasContents: hasContents)
-            DispatchQueue.main.async { MainActor.assumeIsolated { self.finish(remote) } }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self.finish(remote, began: began) } }
         }
     }
 
-    private func finish(_ remote: Remote) {
-        let outcome = merge(remote)
-        last = outcome
-        if watching { fileWatcher = DirectoryWatcher(url: file) { [weak self] in self?.sync() } }
+    /// Opening a watcher on the file can wait for iCloud (the file may be only in the cloud), so it is opened off the main thread.
+    private final class WatcherBox: @unchecked Sendable { var watcher: DirectoryWatcher? }
+
+    private func watchFile() {
+        let (file, began) = (file, epoch)
+        let box = WatcherBox()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            box.watcher = DirectoryWatcher(url: file) { self?.sync() }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    // (sync turned off meanwhile: the watcher is let go)
+                    if let self, self.watching, self.epoch == began { self.fileWatcher = box.watcher }
+                }
+            }
+        }
+    }
+
+    private func finish(_ remote: Remote, began: Int) {
         busy = false
+        // sync was turned off while the file was being read: no merge, no write, no further round
+        guard began == epoch else {
+            let callbacks = waiting
+            waiting = []
+            for callback in callbacks { callback(last ?? .failed("stopped")) }
+            if rerun, watching {
+                rerun = false
+                sync()
+            }
+            return
+        }
+        let outcome = merge(remote)
+        let changed = outcome != last
+        last = outcome
+        if watching { watchFile() }
+        // Settings shows how the last round went
+        if changed { NotificationCenter.default.post(name: .rfSettingsChanged, object: nil, userInfo: ["key": "favoritesSyncStatus"]) }
         let callbacks = waiting
         waiting = []
         for callback in callbacks { callback(outcome) }
@@ -586,6 +619,8 @@ final class FavoritesSync {
     }
 
     func stop() {
+        epoch += 1
+        rerun = false
         watcher = nil
         fileWatcher = nil
         watching = false
