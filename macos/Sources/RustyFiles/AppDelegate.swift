@@ -225,7 +225,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Unsaved text edited in a preview pane: asks before quitting.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        PreviewPane.confirmDiscardingEdits() ? .terminateNow : .terminateCancel
+        // comments being typed are written (ending the edit does that)
+        NSApp.windows.forEach { _ = $0.makeFirstResponder(nil) }
+        return PreviewPane.confirmDiscardingEdits() ? .terminateNow : .terminateCancel
     }
 
     /// Advanced › Keep running when the last window closes.

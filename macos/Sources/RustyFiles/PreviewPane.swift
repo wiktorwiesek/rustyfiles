@@ -32,6 +32,9 @@ final class PreviewPane: FlippedView {
     /// The text editor over the picture while a text file is edited, and what it takes to write it back.
     private var editor: PreviewTextEditor?
     private var editFile: TextFile?
+    /// The edited file itself, so a rename is followed.
+    private var editRef: FileIdentity?
+    private var saving = false
     private let commentKey = NSTextField(labelWithString: String(localized: "Comments"))
     private var commentField: CommentField?
     /// A question about unsaved changes is on screen; the item it was asked for waits in `pending`.
@@ -406,6 +409,7 @@ final class PreviewPane: FlippedView {
         visualBox.addSubview(e)
         editor = e
         editFile = file
+        editRef = FileIdentity(path: url.path)
         quickLook?.isHidden = true
         iconView.isHidden = true
         editChanged()
@@ -418,7 +422,10 @@ final class PreviewPane: FlippedView {
         guard let e = editor, let f = editFile else { return }
         var info = f.encodingName + " · " + f.newline.name
         if f.mixedNewlines { info += " · " + String(localized: "mixed line endings become \(f.newline.name)") }
-        actionBar.set(.editing(info: info, dirty: e.isDirty))
+        let state = PreviewActionBar.State.editing(info: info, dirty: e.isDirty)
+        // each keystroke comes here: the strip is laid out again only when it says something new
+        guard actionBar.state != state else { return }
+        actionBar.set(state)
         needsLayout = true
     }
 
@@ -426,29 +433,90 @@ final class PreviewPane: FlippedView {
         if let window { NSAlert(error: error).beginSheetModal(for: window) } else { NSAlert(error: error).runModal() }
     }
 
-    /// Save (⌘S): writes the file in its own encoding and line endings; the editor stays open.
-    @discardableResult
-    private func saveEdits() -> Bool {
-        guard let e = editor, let file = editFile, let url = shown, e.isDirty else { return true }
-        let text = e.text
-        do {
-            try file.save(text, to: url)
-        } catch {
-            fail(error)
-            return false
+    /// A question on the pane's window: `buttons` in order, `answer` gets the index of the one pressed.
+    private func ask(_ message: String, _ info: String, _ buttons: [String], _ answer: @escaping @MainActor (Int) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.informativeText = info
+        buttons.forEach { alert.addButton(withTitle: $0) }
+        let done: (NSApplication.ModalResponse) -> Void = { r in
+            MainActor.assumeIsolated { answer(r.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue) }
         }
-        e.markSaved(text)
-        quickLook?.refreshPreviewItem()
-        loadProperties(url, folder: false)
-        return true
+        if let window { alert.beginSheetModal(for: window, completionHandler: done) } else { done(alert.runModal()) }
+    }
+
+    /// Save (⌘S): writes the file in its own encoding and line endings; the editor stays open.
+    /// The file may have been renamed since it was opened (the text goes to it under its new name),
+    /// thrown away (it comes back only if asked to), or changed by someone else (overwrite or
+    /// reload). `done` is told whether the text is on disk.
+    private func saveEdits(_ done: @escaping @MainActor (Bool) -> Void = { _ in }) {
+        guard let e = editor, let file = editFile, let original = shown, e.isDirty else { return done(true) }
+        guard !saving else { return done(false) }
+        let fm = FileManager.default
+        let name = fm.displayName(atPath: original.path)
+        var place = TextFile.currentLocation(of: editRef)
+        if place == nil, fm.fileExists(atPath: original.path), !TextFile.isInTrash(original) { place = original }
+        guard let target = place else {
+            ask(String(localized: "“\(name)” is no longer there."),
+                String(localized: "It was moved to the Trash or deleted. Save the text as a new file in the same place?"),
+                [String(localized: "Save as New File"), String(localized: "Cancel")]) { [weak self] answer in
+                    if answer == 0 { self?.write(file, from: e, to: original, done) } else { done(false) }
+                }
+            return
+        }
+        guard TextFile.stamp(of: target) == file.stamp else {
+            ask(String(localized: "“\(name)” was changed by another app."),
+                String(localized: "Saving would replace those changes with yours. Reload reads the file again and drops your changes."),
+                [String(localized: "Overwrite"), String(localized: "Reload"), String(localized: "Cancel")]) { [weak self] answer in
+                    switch answer {
+                    case 0: self?.write(file, from: e, to: target, done)
+                    case 1:
+                        self?.revertEdits()
+                        done(false)
+                    default: done(false)
+                    }
+                }
+            return
+        }
+        write(file, from: e, to: target, done)
+    }
+
+    /// Writes what `e` holds to `target` off the main thread.
+    private func write(_ file: TextFile, from e: PreviewTextEditor, to target: URL, _ done: @escaping @MainActor (Bool) -> Void) {
+        saving = true
+        let text = e.text, revision = e.revision
+        DispatchQueue.global(qos: .userInitiated).async {
+            var saved = file
+            let result = Result { try saved.save(text, to: target) }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self.saving = false
+                    if case .failure(let error) = result {
+                        self.fail(error)
+                        return done(false)
+                    }
+                    guard self.editor === e else { return done(true) }
+                    self.editFile = saved
+                    // the new file has a new identity: follow that one from now on
+                    self.editRef = FileIdentity(path: target.path)
+                    e.markSaved(revision: revision)
+                    if target == self.shown {
+                        self.quickLook?.refreshPreviewItem()
+                        self.loadProperties(target, folder: false)
+                    }
+                    done(true)
+                }
+            }
+        }
     }
 
     /// Revert: the changes go, the file is read again.
     private func revertEdits() {
-        guard let e = editor, let url = shown else { return }
+        guard let e = editor, let url = TextFile.currentLocation(of: editRef) ?? shown else { return }
         do {
             let file = try TextFile.load(url)
             editFile = file
+            editRef = FileIdentity(path: url.path)
             e.load(file.text, monospaced: Self.wantsMonospace(url))
             editChanged()
             e.focus()
@@ -466,6 +534,7 @@ final class PreviewPane: FlippedView {
         e.removeFromSuperview()
         editor = nil
         editFile = nil
+        editRef = nil
         if shown != nil {
             quickLook?.isHidden = false
             quickLook?.refreshPreviewItem()
@@ -482,32 +551,24 @@ final class PreviewPane: FlippedView {
         let stayingHere = target == shown
         leaving = true
         pending = stayingHere ? nil : target
-        let alert = NSAlert()
-        alert.messageText = String(localized: "Save the changes to “\(name)”?")
-        alert.informativeText = String(localized: "Your changes will be lost if you don’t save them.")
-        alert.addButton(withTitle: String(localized: "Save"))
-        alert.addButton(withTitle: String(localized: "Don’t Save"))
-        alert.addButton(withTitle: String(localized: "Cancel"))
-        let answered: (NSApplication.ModalResponse) -> Void = { [weak self] r in
-            MainActor.assumeIsolated {
+        ask(String(localized: "Save the changes to “\(name)”?"), String(localized: "Your changes will be lost if you don’t save them."),
+            [String(localized: "Save"), String(localized: "Don’t Save"), String(localized: "Cancel")]) { [weak self] answer in
                 guard let self else { return }
-                self.leaving = false
-                let next = self.pending
-                self.pending = nil
-                switch r {
-                case .alertFirstButtonReturn:
-                    guard self.saveEdits() else { return self.stay() }
+                // whatever is chosen, the item that was waiting is shown only once it is settled
+                @MainActor func settle(_ leave: Bool) {
+                    self.leaving = false
+                    let next = self.pending
+                    self.pending = nil
+                    guard leave else { return self.stay() }
                     self.endEditing()
                     if !stayingHere { self.show(next) }
-                case .alertSecondButtonReturn:
-                    self.endEditing()
-                    if !stayingHere { self.show(next) }
-                default:
-                    self.stay()
+                }
+                switch answer {
+                case 0: self.saveEdits { settle($0) }
+                case 1: settle(true)
+                default: settle(false)
                 }
             }
-        }
-        if let window { alert.beginSheetModal(for: window, completionHandler: answered) } else { answered(alert.runModal()) }
     }
 
     /// Stays on the edited file: the list is asked to select it again.

@@ -37,7 +37,7 @@ enum PreviewMetaSelfTest {
         let utf8 = dir.appendingPathComponent("plain.swift")
         try? Data("let a = 1\nlet b = 2\n".utf8).write(to: utf8)
         check(TextFile.availability(utf8) == .editable, "a source file can be edited")
-        if let t = try? TextFile.load(utf8) {
+        if var t = try? TextFile.load(utf8) {
             check(t.encoding == .utf8 && t.newline == .lf && t.bom.isEmpty, "UTF-8 with LF is recognised")
             try? t.save(t.text + "let c = 3\n", to: utf8)
             check((try? String(contentsOf: utf8, encoding: .utf8)) == "let a = 1\nlet b = 2\nlet c = 3\n", "a UTF-8 file is saved as UTF-8 with LF")
@@ -53,7 +53,7 @@ enum PreviewMetaSelfTest {
         var was = stat()
         stat(u16.path, &was)
         Thread.sleep(forTimeInterval: 1.1)
-        if let t = try? TextFile.load(u16) {
+        if var t = try? TextFile.load(u16) {
             check(t.encoding == .utf16LittleEndian && t.newline == .crlf && t.bom == [0xFF, 0xFE], "UTF-16 LE with a BOM and CRLF is recognised")
             check(t.text == "Zażółć\ngęślą\n", "the editor sees plain line breaks")
             check(t.bytes(of: t.text) == original, "unchanged text gives the same bytes back")
@@ -72,6 +72,78 @@ enum PreviewMetaSelfTest {
         check(was.st_birthtimespec.tv_sec == st.st_birthtimespec.tv_sec && was.st_birthtimespec.tv_nsec == st.st_birthtimespec.tv_nsec, "saving keeps the creation date")
         check(st.st_mtimespec.tv_sec > was.st_mtimespec.tv_sec, "saving updates the modified date")
         check(((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).allSatisfy { !$0.contains(".rf-") }, "no temporary file is left beside it")
+
+        // pasted text brings its own line breaks: all become the file's kind
+        if let t = try? TextFile.load(u16) {
+            check(t.bytes(of: "a\r\nb\rc\nd") == Data([0xFF, 0xFE]) + ("a\r\nb\r\nc\r\nd".data(using: .utf16LittleEndian) ?? Data()), "pasted CRLF and CR become the file's CRLF, not CR CR LF")
+        }
+        if let t = try? TextFile.load(utf8) {
+            check(t.bytes(of: "a\r\nb\rc\n") == Data("a\nb\nc\n".utf8), "pasted CRLF in an LF file becomes LF")
+        }
+
+        // changed on disk since it was read: the stamp tells; saving here makes the file known again
+        let shared = dir.appendingPathComponent("shared.txt")
+        try? Data("one\n".utf8).write(to: shared)
+        if var t = try? TextFile.load(shared) {
+            check(TextFile.stamp(of: shared) == t.stamp, "a file just read has the stamp it was read with")
+            try? Data("changed elsewhere\n".utf8).write(to: shared)
+            check(TextFile.stamp(of: shared) != t.stamp, "a file changed by another app is noticed")
+            try? t.save("mine\n", to: shared)
+            check(TextFile.stamp(of: shared) == t.stamp, "after saving here the file is the one we know")
+            let ref = FileIdentity(path: shared.path)
+            let moved = dir.appendingPathComponent("moved.txt")
+            try? fm.moveItem(at: shared, to: moved)
+            check(TextFile.stamp(of: shared) == nil, "a file that is gone has no stamp")
+            check(TextFile.currentLocation(of: ref)?.lastPathComponent == "moved.txt", "a renamed file is followed")
+            try? fm.removeItem(at: moved)
+            check(TextFile.currentLocation(of: ref) == nil, "a deleted file is not found")
+            check(TextFile.isInTrash(URL(fileURLWithPath: "/Users/x/.Trash/a.txt")) && TextFile.isInTrash(URL(fileURLWithPath: "/Volumes/D/.Trashes/501/a.txt"))
+                && !TextFile.isInTrash(URL(fileURLWithPath: "/Users/x/Trash/a.txt")), "files in a Trash folder are recognised")
+        } else { check(false, "a file to be changed elsewhere loads") }
+
+        // a name near the 255-byte limit still saves, with the temporary name short
+        let longName = String(repeating: "a", count: 246) + ".txt"
+        let long = dir.appendingPathComponent(longName)
+        check(longName.utf8.count == 250, "the long name is 250 bytes")
+        try? Data("x\n".utf8).write(to: long)
+        chmod(long.path, 0o600)
+        if var t = try? TextFile.load(long) {
+            do { try t.save("y\n", to: long) } catch { check(false, "a 250-byte name saves: \(error)") }
+            check((try? String(contentsOf: long, encoding: .utf8)) == "y\n", "a file with a 250-byte name is saved")
+            var lst = stat()
+            stat(long.path, &lst)
+            check(lst.st_mode & 0o777 == 0o600, "and keeps its permissions")
+        } else { check(false, "a long-named file loads") }
+
+        // a hard link: the other name sees the new text, the link count stays
+        let linked = dir.appendingPathComponent("linked.txt"), other = dir.appendingPathComponent("linked-too.txt")
+        try? Data("old\n".utf8).write(to: linked)
+        link(linked.path, other.path)
+        if var t = try? TextFile.load(linked) {
+            try? t.save("new text that is longer\n", to: linked)
+            var a = stat(), b = stat()
+            stat(linked.path, &a)
+            stat(other.path, &b)
+            check(a.st_ino == b.st_ino && a.st_nlink == 2, "saving a hard-linked file keeps both names on one file")
+            check((try? String(contentsOf: other, encoding: .utf8)) == "new text that is longer\n", "the other hard link sees the new text")
+            try? t.save("short\n", to: linked)
+            check((try? Data(contentsOf: other)) == Data("short\n".utf8), "a shorter text leaves nothing of the old one")
+        } else { check(false, "a hard-linked file loads") }
+
+        // the date added survives a save (a replacement file would get today's)
+        let dated = dir.appendingPathComponent("dated.txt")
+        try? Data("d\n".utf8).write(to: dated)
+        let past = timespec(tv_sec: 1_600_000_000, tv_nsec: 0)
+        if let now = FileTimes.read(dated.path) {
+            check(FileTimes.write((created: past, added: past), to: dated.path), "the date added can be set")
+            _ = now
+            if var t = try? TextFile.load(dated) {
+                try? t.save("dd\n", to: dated)
+                let after = FileTimes.read(dated.path)
+                check(after?.added.tv_sec == past.tv_sec, "saving keeps the date added")
+                check(after?.created.tv_sec == past.tv_sec, "and the creation date")
+            } else { check(false, "a dated file loads") }
+        } else { check(false, "the date added can be read") }
 
         // a single-byte file, a file that can't hold what was typed, and what is not editable
         let legacy = dir.appendingPathComponent("legacy.txt")
