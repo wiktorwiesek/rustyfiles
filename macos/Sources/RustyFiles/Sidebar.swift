@@ -404,6 +404,11 @@ final class SidebarListView: HoverView {
             return true
         }
         if items[i].kind == .trash {
+            // apps get the App Deleter's sheet, as with ⌘⌫; after the drag has ended
+            if AppSettings.detectAppsOnDelete, !AppDeleter.apps(in: urls).isEmpty {
+                DispatchQueue.main.async { AppDeleter.review(urls, over: self.window) { _ in } }
+                return true
+            }
             DispatchQueue.global(qos: .userInitiated).async {
                 let pairs = (try? FileOps.trash(urls)) ?? []
                 DispatchQueue.main.async {
