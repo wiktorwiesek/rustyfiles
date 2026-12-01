@@ -576,6 +576,9 @@ final class Transfer: @unchecked Sendable {
         for rel in relativePaths(url) { open(url.appendingPathComponent(rel).path) }
     }
 
+    /// Development aid (self-test): called after a whole folder is copied and checked, before its source is removed.
+    nonisolated(unsafe) static var afterVerify: ((Transfer, URL) -> Void)?
+
     /// Development aid (self-test): called after a file or folder is copied, before it is checked and its source removed.
     nonisolated(unsafe) static var afterCopy: ((Transfer, URL) -> Void)?
 
@@ -588,6 +591,7 @@ final class Transfer: @unchecked Sendable {
             try copyOne(src, to: target, tree: true)
             Self.afterCopy?(self, target)
             whole = kind == .copy || Self.same(src, target, full: false)
+            if whole { Self.afterVerify?(self, target) }
         } catch is ItemFailure {
             whole = false
         }
@@ -621,6 +625,13 @@ final class Transfer: @unchecked Sendable {
         do {
             for rel in files {
                 let file = src.appendingPathComponent(rel)
+                // only a file whose own verified copy is at the destination goes: one that appeared in the source
+                // since the copy (or whose copy is not there) stays
+                guard Self.same(file, target.appendingPathComponent(rel), full: false) else {
+                    skipped.append(Skipped(url: file, reason: String(localized: "“\(file.lastPathComponent)” was not moved: it has no checked copy at the destination")))
+                    kept += 1
+                    continue
+                }
                 if try attempt(file, { try fm.removeItem(at: file) }) { gone.append(rel) } else { kept += 1 }
             }
         } catch {
@@ -634,6 +645,11 @@ final class Transfer: @unchecked Sendable {
         }
         for rel in folders.sorted(by: { $0.count > $1.count }) { rmdir(src.appendingPathComponent(rel).path) }
         rmdir(src.path)
+        // the folder itself would not go (something new in it, a locked empty subfolder): it stays, so this is a partial move too
+        if kept == 0, Self.exists(src) {
+            skipped.append(Skipped(url: src, reason: String(localized: "“\(src.lastPathComponent)” could not be removed after its contents were moved")))
+            kept += 1
+        }
         if kept == 0 {
             undo.append(.moves([(from: target, to: src)]))
         } else {
