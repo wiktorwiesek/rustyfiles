@@ -63,6 +63,7 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
     private let stack = NSStackView()
     private let back = PropertiesBackground()
     private var work = 0
+    private var commentField: CommentField?
 
     // General's live values, filled in as they are worked out
     private var sizeValue = NSTextField(labelWithString: "")
@@ -159,6 +160,12 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
     func windowDidEndLiveResize(_ notification: Notification) {
         guard let window else { return }
         UserDefaults.standard.set(NSStringFromSize(window.contentRect(forFrameRect: window.frame).size), forKey: "propertiesSize")
+    }
+
+    /// Ends editing in the comment field, which writes what was typed there.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        sender.makeFirstResponder(nil)
+        return true
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -353,6 +360,7 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         }
         // the Finder comment, written when editing ends (as in Finder's Get Info)
         let comment = CommentField(url: u)
+        commentField = comment
         comment.isEnabled = fm.isWritableFile(atPath: u.path)
         rows.append((String(localized: "Comments"), comment))
         card(rows)
@@ -483,8 +491,11 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         let u = urls[0]
         let name = field.stringValue.trimmingCharacters(in: .whitespaces)
         guard !name.isEmpty, name != u.lastPathComponent else { return }
+        // a comment typed but not yet written goes to the file under its old name
+        commentField?.commit()
         do {
             let made = try FileOps.rename(u, to: name)
+            commentField?.retarget(made)
             FileUndo.shared.record(.moves([(from: made, to: u)]), title: String(localized: "Rename"))
             urls = [made]
             window?.title = String(localized: "\(made.lastPathComponent) Properties")

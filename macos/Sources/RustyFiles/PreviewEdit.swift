@@ -7,8 +7,9 @@ final class EditorTextView: NSTextView {
     var onSave: (() -> Void)?
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.type == .keyDown, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-            event.charactersIgnoringModifiers == "s"
+        // Caps Lock changes the flags and the letter's case, not what ⌘S means
+        if event.type == .keyDown, event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock) == .command,
+            event.charactersIgnoringModifiers?.lowercased() == "s"
         {
             onSave?()
             return true
@@ -23,8 +24,11 @@ final class EditorTextView: NSTextView {
 @MainActor
 final class PreviewTextEditor: NSScrollView, NSTextViewDelegate {
     private let textView = EditorTextView()
-    /// The text as it is on disk: what "unsaved" is measured against.
-    private(set) var original = ""
+    /// Whether the text was edited since it was read or last saved. Set by the edits themselves
+    /// (undoing back to the start still counts: asking once too often costs less than losing text).
+    private(set) var isDirty = false
+    /// Counts the edits, so a save that ran while typing went on knows if it covers them all.
+    private(set) var revision = 0
     var onChange: (() -> Void)?
     var onSave: (() -> Void)? { didSet { textView.onSave = onSave } }
 
@@ -60,11 +64,11 @@ final class PreviewTextEditor: NSScrollView, NSTextViewDelegate {
     required init?(coder: NSCoder) { fatalError() }
 
     var text: String { textView.string }
-    var isDirty: Bool { textView.string != original }
 
     /// Shows `text` as the file's content, with no changes yet and nothing to undo.
     func load(_ text: String, monospaced: Bool) {
-        original = text
+        isDirty = false
+        revision = 0
         textView.font = monospaced ? NSFont.monospacedSystemFont(ofSize: 11, weight: .regular) : Metrics.textSm
         textView.textColor = Palette.of(self).text
         textView.insertionPointColor = Palette.of(self).text
@@ -74,9 +78,9 @@ final class PreviewTextEditor: NSScrollView, NSTextViewDelegate {
         textView.scrollToBeginningOfDocument(nil)
     }
 
-    /// What was saved is now what is on disk.
-    func markSaved(_ text: String) {
-        original = text
+    /// What was saved (as of edit number `revision`) is now what is on disk.
+    func markSaved(revision saved: Int) {
+        if saved == revision { isDirty = false }
         onChange?()
     }
 
@@ -94,7 +98,11 @@ final class PreviewTextEditor: NSScrollView, NSTextViewDelegate {
         textView.insertionPointColor = Palette.of(self).text
     }
 
-    func textDidChange(_ notification: Notification) { onChange?() }
+    func textDidChange(_ notification: Notification) {
+        revision += 1
+        isDirty = true
+        onChange?()
+    }
 
     /// ⌘Z while typing here undoes typing, not the file operations the window's own manager has.
     private let typing = UndoManager()
@@ -154,7 +162,12 @@ final class PreviewActionBar: FlippedView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
+    private var ready = false
+
     func set(_ state: State) {
+        // typing sets the same state again and again: nothing to redo
+        if ready, state == self.state { return }
+        ready = true
         self.state = state
         edit.isHidden = state != .canEdit
         var editing = false

@@ -332,7 +332,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     }
 
     /// A text file edited in the preview pane with unsaved changes: asks before the window goes.
-    func windowShouldClose(_ sender: NSWindow) -> Bool { PreviewPane.confirmDiscardingEdits(in: sender) }
+    /// A comment being typed in the pane is written first (ending the edit does that).
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        sender.makeFirstResponder(nil)
+        return PreviewPane.confirmDiscardingEdits(in: sender)
+    }
 
     /// A setting changed: the list takes what concerns it; colours redraw everywhere (and
     /// lenses find their places again, or go, when the material changed).
