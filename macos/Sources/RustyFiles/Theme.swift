@@ -168,6 +168,8 @@ enum Icons {
         "arrow-left": "chevron.left",
         "arrow-right": "chevron.right",
         "arrow-up": "arrow.up",
+        "arrow-down": "arrow.down",
+        "ellipsis": "ellipsis",
         "arrow-up-down": "arrow.up.arrow.down",
         "calendar": "calendar",
         "chevron-down": "chevron.down",

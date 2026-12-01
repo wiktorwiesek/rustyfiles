@@ -111,45 +111,55 @@ enum MenuActions {
         CTFontManagerRegisterFontURLs(urls as CFArray, .persistent, true, nil)
     }
 
-    static func isPinned(_ url: URL) -> Bool { Pins.load().contains { $0.standardizedFileURL == url.standardizedFileURL } }
+    static func isPinned(_ url: URL) -> Bool { FavoritesStore.shared.isPinned(url) }
 
     static func setPinned(_ url: URL, _ on: Bool) {
-        var pins = Pins.load().filter { $0.standardizedFileURL != url.standardizedFileURL }
-        if on { pins.append(url) }
-        Pins.save(pins)
-        NotificationCenter.default.post(name: .rfPinsChanged, object: nil)
+        if on { FavoritesStore.shared.pin(url) } else { FavoritesStore.shared.unpin(url) }
     }
 
     // MARK: Open with
 
-    /// The apps that open the first file, its default first; "Other…" to choose one.
-    static func openWithMenu(_ urls: [URL], _ b: MenuBuilder) {
-        guard let first = urls.first else { return }
-        let fm = FileManager.default
+    /// The apps that open the first file, its default first, and the default itself (the palette
+    /// lists the same ones).
+    static func openWithApps(_ urls: [URL]) -> (apps: [URL], preferred: URL?) {
+        guard let first = urls.first else { return ([], nil) }
         let preferred = OpenRules.opener(for: first) ?? NSWorkspace.shared.urlForApplication(toOpen: first)
         var apps = NSWorkspace.shared.urlsForApplications(toOpen: first)
         if let preferred { apps = [preferred] + apps.filter { $0 != preferred } }
         // Settings › File types: the list's apps first, in its order
         let own = (OpenRules.rule(for: first)?.apps ?? []).map { URL(fileURLWithPath: $0) }
         apps = own + apps.filter { !own.contains($0) }
-        for app in apps.prefix(24) {
+        return (Array(apps.prefix(24)), preferred)
+    }
+
+    static func open(_ urls: [URL], with app: URL) {
+        NSWorkspace.shared.open(urls, withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    /// "Other…": an app chosen from the Applications folder.
+    static func openWithOther(_ urls: [URL]) {
+        let panel = NSOpenPanel()
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowedContentTypes = [.application]
+        panel.prompt = String(localized: "Open")
+        if panel.runModal() == .OK, let app = panel.url { open(urls, with: app) }
+    }
+
+    /// The apps that open the first file, its default first; "Other…" to choose one.
+    static func openWithMenu(_ urls: [URL], _ b: MenuBuilder) {
+        guard !urls.isEmpty else { return }
+        let fm = FileManager.default
+        let (apps, preferred) = openWithApps(urls)
+        for app in apps {
             var title = fm.displayName(atPath: app.path)
             if app == preferred { title += " " + String(localized: "(default)") }
-            let item = b.add(title) { NSWorkspace.shared.open(urls, withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration()) }
+            let item = b.add(title) { open(urls, with: app) }
             let icon = NSWorkspace.shared.icon(forFile: app.path)
             icon.size = NSSize(width: 16, height: 16)
             item.image = icon
         }
         b.separator()
-        b.add(String(localized: "Other…"), "layout-grid") {
-            let panel = NSOpenPanel()
-            panel.directoryURL = URL(fileURLWithPath: "/Applications")
-            panel.allowedContentTypes = [.application]
-            panel.prompt = String(localized: "Open")
-            if panel.runModal() == .OK, let app = panel.url {
-                NSWorkspace.shared.open(urls, withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
-            }
-        }
+        b.add(String(localized: "Other…"), "layout-grid") { openWithOther(urls) }
     }
 
     // MARK: Tags (Finder's own tags)

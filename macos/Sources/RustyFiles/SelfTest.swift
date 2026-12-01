@@ -143,6 +143,7 @@ enum SelfTest {
         appDeleterChecks(root)
         // 0-. Finder comments, quick text edit, folder item counts
         PreviewMetaSelfTest.run(in: root, check: check)
+        favorites(root)
 
         // 0. the Git look-up ends at the disk's root and finds a repository from inside it (issue 429)
         check(GitRepo.repoRoot(URL(fileURLWithPath: "/")) == nil, "no repository above the root")
@@ -661,5 +662,165 @@ enum SelfTest {
         Log.clear()
         check(Log.entries().isEmpty, "Clear empties the log")
         done()
+    }
+
+    /// 14. favorites: the old pinned list moves into the default group, groups and their order,
+    /// colours; the iCloud file merges (the newer change of each favorite wins, a missing or
+    /// broken file takes nothing away); sessions keep dual panes and layout; the palette offers
+    /// Open with. Everything runs in scratch defaults and a made-up iCloud folder.
+    private static func favorites(_ root: URL) {
+        let fm = FileManager.default
+        let work = root.appendingPathComponent("fav")
+        let names = ["a", "b", "c", "d"]
+        let dirs = names.map { work.appendingPathComponent($0) }
+        for d in dirs { try? fm.createDirectory(at: d, withIntermediateDirectories: true) }
+        // (the user defaults of two Macs, made up and thrown away at the end)
+        let suites = ["rf-selftest-fav-a-\(UUID().uuidString)", "rf-selftest-fav-b-\(UUID().uuidString)"]
+        let defaultsA = UserDefaults(suiteName: suites[0])!, defaultsB = UserDefaults(suiteName: suites[1])!
+        defer { for s in suites { UserDefaults.standard.removePersistentDomain(forName: s) } }
+        func paths(_ urls: [URL]) -> [String] { urls.map { $0.lastPathComponent } }
+        func inGroup(_ s: FavoritesStore, _ id: String?) -> [String] {
+            paths(s.blocks.first { $0.group?.id == id }?.urls ?? [])
+        }
+
+        // migration: the old flat list lands in the default group, in its order, untouched
+        defaultsA.set([dirs[0].path, dirs[1].path, dirs[2].path], forKey: "pinned")
+        var clockA = 100.0
+        let a = FavoritesStore(defaults: defaultsA, home: root.path, usualPlaces: [])
+        a.now = { clockA += 1; return clockA }
+        check(a.urls.map(\.path) == dirs.prefix(3).map(\.path) && a.data.liveGroups.isEmpty, "the old pinned folders migrate into the default group, in order")
+        check(a.data.items.map(\.path).sorted() == ["~/fav/a", "~/fav/b", "~/fav/c"], "favorites are kept with the home folder as ~")
+        check(defaultsA.stringArray(forKey: "pinned")?.count == 3, "the old pinned list is left as it was")
+        check(FavoritesStore(defaults: defaultsA, home: root.path).urls == a.urls, "migrated favorites are read back from the new key")
+
+        // groups: create, move in, order, rename, delete
+        let work1 = a.addGroup("Work"), other = a.addGroup("Other")
+        a.move(dirs[0], to: work1, before: nil)
+        a.move(dirs[1], to: work1, before: nil)
+        check(inGroup(a, work1) == ["a", "b"] && inGroup(a, nil) == ["c"], "favorites move into a group")
+        a.move(dirs[1], to: work1, before: dirs[0])
+        check(inGroup(a, work1) == ["b", "a"], "a favorite goes before another in its group")
+        a.nudge(dirs[1], by: 1)
+        check(inGroup(a, work1) == ["a", "b"], "a menu step moves a favorite down")
+        a.move(dirs[2], to: work1, before: dirs[1])
+        check(inGroup(a, work1) == ["a", "c", "b"] && inGroup(a, nil).isEmpty, "a favorite moves between groups, into the middle")
+        a.nudgeGroup(other, by: -1)
+        check(a.blocks.compactMap { $0.group?.name } == ["Other", "Work"], "groups reorder")
+        a.moveGroup(other, before: nil)
+        a.renameGroup(work1, to: "Projects")
+        check(a.blocks.compactMap { $0.group?.name } == ["Projects", "Other"], "a group is renamed and moved to the end")
+        a.toggleCollapsed(work1)
+        check(FavoritesStore(defaults: defaultsA, home: root.path).isCollapsed(work1), "a folded group stays folded")
+        a.setColor(dirs[0], .red)
+        check(a.color(of: dirs[0]) == .red && a.color(of: dirs[1]) == nil, "a favorite gets a colour")
+        a.deleteGroup(work1)
+        check(a.blocks.compactMap { $0.group?.name } == ["Other"] && inGroup(a, nil) == ["a", "c", "b"] && a.color(of: dirs[0]) == .red,
+              "deleting a group keeps its favorites (and their colours) in the default group")
+        a.unpin(dirs[1])
+        a.pin(dirs[1])
+        check(inGroup(a, nil) == ["a", "c", "b"].filter { $0 != "b" } + ["b"] && a.color(of: dirs[1]) == nil, "a favorite pinned again comes back last, plain")
+        // moving between two neighbours again and again never loses the order
+        a.pin(dirs[3])
+        // each move puts one favorite just before the last, so the gap to it halves every time
+        for i in 0..<60 { a.move(dirs[[2, 1, 0][i % 3]], to: FavGroup.defaultID, before: dirs[3]) }
+        check(inGroup(a, nil) == ["c", "b", "a", "d"], "orders that halve many times are written out again")
+
+        // the same through a made-up iCloud folder: two Macs, A and B
+        let cloud = root.appendingPathComponent("icloud/CloudDocs")
+        let folder = cloud.appendingPathComponent("rustyfiles")
+        try? fm.createDirectory(at: cloud, withIntermediateDirectories: true)
+        var clockB = 100.0
+        let b = FavoritesStore(defaults: defaultsB, home: root.path, usualPlaces: [])
+        b.now = { clockB += 1; return clockB }
+        let syncA = FavoritesSync(store: a, folder: folder), syncB = FavoritesSync(store: b, folder: folder)
+        check(b.urls.isEmpty && !fm.fileExists(atPath: folder.path), "a second Mac starts empty, with no iCloud folder yet")
+        _ = syncB.sync()
+        check(b.urls.isEmpty && fm.fileExists(atPath: syncB.file.path), "an empty Mac makes the file and takes nothing")
+        clockA = 200
+        a.addGroup("Sync group")
+        check(syncA.sync() == .merged(local: false, file: true), "this Mac writes its favorites to the file")
+        check(syncB.sync() == .merged(local: true, file: false) && b.urls == a.urls && b.data.liveGroups.map(\.name) == a.data.liveGroups.map(\.name),
+              "the other Mac gets the favorites, the groups and their order")
+        // concurrent edits: the newer change of each favorite wins, edits of different ones both stay
+        clockA = 300; clockB = 310
+        a.setColor(dirs[0], .green)
+        b.setColor(dirs[0], .blue)
+        a.pin(dirs[3].appendingPathComponent("x-on-a"))
+        b.pin(dirs[3].appendingPathComponent("x-on-b"))
+        _ = syncA.sync(); _ = syncB.sync(); _ = syncA.sync()
+        check(a.color(of: dirs[0]) == .blue && b.color(of: dirs[0]) == .blue, "of two edits to one favorite the newer one wins on both Macs")
+        check(a.data.normalized == b.data.normalized && a.urls.count == b.urls.count, "both Macs end with the same favorites")
+        check(a.isPinned(dirs[3].appendingPathComponent("x-on-b")) && b.isPinned(dirs[3].appendingPathComponent("x-on-a")), "edits to different favorites all stay")
+        // an unpin travels; a newer edit elsewhere beats an older unpin
+        clockA = 400; clockB = 410
+        a.unpin(dirs[2])
+        b.setColor(dirs[2], .purple)
+        _ = syncA.sync(); _ = syncB.sync(); _ = syncA.sync()
+        check(a.isPinned(dirs[2]) && b.isPinned(dirs[2]) && a.color(of: dirs[2]) == .purple, "a newer colour beats an older unpin")
+        clockA = 500
+        a.unpin(dirs[0])
+        _ = syncA.sync(); _ = syncB.sync()
+        check(!b.isPinned(dirs[0]), "an unpin on one Mac reaches the other")
+        // the file missing, the folder missing, iCloud missing: nothing is taken away here
+        let before = a.data
+        try? fm.removeItem(at: syncA.file)
+        check(syncA.sync() == .merged(local: false, file: true) && a.data == before && fm.fileExists(atPath: syncA.file.path), "a missing file keeps this Mac's favorites and is made again")
+        try? fm.removeItem(at: folder)
+        check(syncA.sync() == .merged(local: false, file: true) && a.data == before, "a missing iCloud folder is made again")
+        let lost = FavoritesSync(store: a, folder: root.appendingPathComponent("no-icloud/rustyfiles"))
+        check(lost.sync() == .noICloud && a.data == before && !fm.fileExists(atPath: root.appendingPathComponent("no-icloud").path), "no iCloud Drive: nothing changes and nothing is made")
+        // a file that isn't a favorites file is left alone and nothing here is lost
+        try? Data("{ not json".utf8).write(to: syncA.file)
+        check(syncA.sync() == .unreadable && a.data == before && (try? String(contentsOf: syncA.file, encoding: .utf8)) == "{ not json", "a broken file keeps this Mac's favorites and stays as it is")
+        try? Data("[1, 2]".utf8).write(to: syncA.file)
+        check(syncA.sync() == .unreadable && a.data == before, "a file of the wrong shape counts as unreadable")
+        try? Data("{}".utf8).write(to: syncA.file)
+        check(syncA.sync() == .merged(local: false, file: true) && a.data.normalized == before.normalized, "an empty favorites file takes nothing away and gets this Mac's favorites")
+        // deletions nobody can still be waiting for are dropped
+        var old = FavoritesData()
+        old.pin("~/old", at: 1)
+        old.unpin("~/old", at: 2)
+        old.pin("~/new", at: 3)
+        check(old.pruned(before: 10).items.map(\.path) == ["~/new"] && old.pruned(before: 0).items.count == 2, "old deletions are forgotten, newer ones kept")
+        // equal stamps (both Macs migrated at 0) settle the same way on both
+        var x = FavoritesData(), y = FavoritesData()
+        x.pin("~/same", group: FavGroup.defaultID, at: 0)
+        y.pin("~/same", group: FavGroup.defaultID, at: 0)
+        y.setColor("~/same", .red, at: 0)
+        check(x.merged(with: y) == y.merged(with: x), "equal stamps give the same result on either side")
+
+        // sessions: old ones still read; tabs, dual panes and the layout round-trip and restore
+        let old1 = try? JSONDecoder().decode(NamedSessions.Saved.self, from: Data(#"{"name":"x","tabs":["/tmp"],"active":0}"#.utf8))
+        check(old1?.rights == nil && old1?.layout == nil && old1?.tabs == ["/tmp"], "a session saved before dual panes still reads")
+        let wc = BrowserWindowController(url: dirs[0])
+        let layout = WindowLayout(frame: NSStringFromRect(NSRect(x: 120, y: 120, width: 900, height: 620)), paneShare: 0.3, sidebarWidth: 222, sidebarShown: false)
+        wc.restore([dirs[0].path, "/nonexistent-folder", dirs[1].path], active: 2, rights: [dirs[2].path, "", dirs[3].path], rightActive: true, layout: layout)
+        check(wc.tabAddresses == [dirs[0].path, dirs[1].path] && wc.activeTab == 1, "a restored session keeps its tabs, passing over a folder that is gone")
+        check(wc.tabRights == [dirs[2].path, dirs[3].path] && wc.isDualPane && wc.rightPaneActive, "a restored session brings back both panes of a dual pane")
+        let got = wc.windowLayout
+        check(got.frame == layout.frame && got.paneShare == 0.3 && got.sidebarWidth == 222 && got.sidebarShown == false, "a restored session brings back the window's place, sidebar and split")
+        let saved = NamedSessions.Saved(name: "t", tabs: wc.tabAddresses, active: wc.activeTab, rights: wc.tabRights, rightActive: true, layout: got)
+        let again = try? JSONDecoder().decode(NamedSessions.Saved.self, from: JSONEncoder().encode(saved))
+        check(again?.rights == saved.rights && again?.layout == got && again?.rightActive == true, "a session with panes and layout reads back as it was saved")
+        wc.close()
+
+        // the palette: Open with for the selected files, favorites with their group
+        let note = work.appendingPathComponent("note.txt")
+        fm.createFile(atPath: note.path, contents: Data("hi".utf8))
+        let opens = CommandPalette.openWithEntries([note])
+        check(!opens.isEmpty && opens.allSatisfy { $0.title.hasPrefix("Open with") && $0.detail == "note.txt" } && opens.last?.title == "Open with Other…", "the palette offers Open with for a selected file")
+        let defaults = opens.filter { $0.hint == "(default)" }
+        check(defaults.count <= 1 && (defaults.isEmpty || opens.first?.hint == "(default)"), "the app that opens it by default comes first")
+        check(opens.dropLast().contains { $0.title == "Open with TextEdit" && $0.image != nil }, "an app's own icon stands in its Open with row")
+        check(CommandPalette.openWithEntries([work]).isEmpty && CommandPalette.openWithEntries([]).isEmpty, "no Open with for a folder or for nothing selected")
+        a.pin(dirs[3])
+        let gid = a.addGroup("Palette group")
+        a.move(dirs[3], to: gid, before: nil)
+        var went: URL?, tabbed: [URL] = []
+        let favs = CommandPalette.favoriteEntries(a, go: { went = $0 }, openTab: { tabbed.append($0) })
+        check(favs.contains { $0.title == "d" && $0.detail.hasPrefix("Palette group › ") }, "the palette lists a favorite under its group's name")
+        favs.first { $0.title == "Open group “Palette group” in tabs" }?.run()
+        favs.first { $0.title == "d" }?.run()
+        check(tabbed.map(\.path) == [dirs[3].path] && went?.path == dirs[3].path, "the palette opens a favorite, and a group in tabs")
     }
 }

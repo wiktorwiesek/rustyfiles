@@ -210,6 +210,21 @@ extension AppSettings {
 
 // MARK: - sessions (Startup › Continue where you left off)
 
+extension Notification.Name {
+    /// A named session was saved or deleted (the sidebar lists them).
+    static let rfSessionsChanged = Notification.Name("rustyfiles.sessionsChanged")
+}
+
+/// How a window was laid out when its session was saved: where it stood, how wide the sidebar
+/// was, whether it showed, and how a dual pane was split. Every part is optional, so a session
+/// restores what it has.
+struct WindowLayout: Codable, Equatable {
+    var frame: String?
+    var paneShare: Double?
+    var sidebarWidth: Double?
+    var sidebarShown: Bool?
+}
+
 /// Named sessions (workspace.rs `save_named_session`): a window's tabs saved under a name,
 /// opened again from the tab menu.
 @MainActor
@@ -218,6 +233,11 @@ enum NamedSessions {
         var name: String
         var tabs: [String]
         var active: Int
+        /// Dual pane: each tab's right pane ("" for a tab with one pane) and which pane had the
+        /// keyboard; and how the window was laid out. Sessions saved before these are plain tabs.
+        var rights: [String]? = nil
+        var rightActive: Bool? = nil
+        var layout: WindowLayout? = nil
     }
 
     private static let key = "namedSessions"
@@ -229,6 +249,7 @@ enum NamedSessions {
         }
         set {
             if let data = try? JSONEncoder().encode(newValue) { UserDefaults.standard.set(data, forKey: key) }
+            NotificationCenter.default.post(name: .rfSessionsChanged, object: nil)
         }
     }
 
@@ -259,6 +280,9 @@ enum Sessions {
     struct Window: Codable {
         var tabs: [String]
         var active: Int
+        /// The right panes of a dual pane, one per tab ("" for none), and which pane had the keyboard.
+        var rights: [String]? = nil
+        var rightActive: Bool? = nil
     }
 
     private static let key = "lastSession"

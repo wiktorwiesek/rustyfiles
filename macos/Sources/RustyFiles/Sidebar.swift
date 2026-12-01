@@ -6,7 +6,7 @@ import AppKit
 /// background of its own: the window's glass shows.
 @MainActor
 final class SidebarView: FlippedView {
-    enum Kind { case home, place, pinned, cloud, drive, tag, tree, trash, settings, header }
+    enum Kind { case home, place, pinned, group, session, cloud, drive, tag, tree, trash, settings, header }
 
     struct Item {
         let kind: Kind
@@ -26,6 +26,15 @@ final class SidebarView: FlippedView {
         var space: String? = nil
         /// A drive that can be ejected: an eject button at the end of its row (Windows issue 406).
         var ejectable = false
+        /// A favorites group's header: its id (a favorite carries the id of its group), whether it is
+        /// open and how many favorites it holds.
+        var groupID: String? = nil
+        var count = 0
+        /// A favorite's colour (its icon is drawn in it), and a favorite whose folder this Mac doesn't have.
+        var favColor: FavColor? = nil
+        var missing = false
+        /// The "Sessions" header, whose menu saves the open window's tabs.
+        var sessionHeader = false
     }
 
     /// A USB stick, a disc, a disk image, a server: what macOS can eject.
@@ -96,6 +105,9 @@ final class SidebarView: FlippedView {
     var onOpenInNewTab: ((URL) -> Void)?
     var onOpenInNewWindow: ((URL) -> Void)?
     var onDiskUsage: ((URL) -> Void)?
+    /// A saved session in the sidebar was chosen (see `SessionAction`), or "Save session…" from its header.
+    var onSession: ((String, SessionAction) -> Void)?
+    var onSaveSession: (() -> Void)?
 
     /// The menu of a folder in the sidebar, which the address bar's segments show too (issue
     /// 331): open here / in a new tab / in a new window, pin, copy the path, Terminal,
@@ -118,6 +130,116 @@ final class SidebarView: FlippedView {
         b.add(String(localized: "Disk usage"), "chart-pie") { [weak self] in self?.onDiskUsage?(url) }
         return b
     }
+
+    // MARK: favorites: groups, colours, sessions
+
+    /// A name asked for in a small dialog; nil when cancelled or left empty.
+    private func askName(_ title: String, _ message: String, initial: String, button: String) -> String? {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        let field = NSTextField(string: initial)
+        field.frame = NSRect(x: 0, y: 0, width: 260, height: 24)
+        alert.accessoryView = field
+        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: String(localized: "Cancel"))
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        let name = field.stringValue.trimmingCharacters(in: .whitespaces)
+        return name.isEmpty ? nil : name
+    }
+
+    /// "New group…": asks for a name; `moving` is a favorite that goes into the new group.
+    func newGroup(moving url: URL? = nil) {
+        guard let name = askName(String(localized: "New group"), String(localized: "Favorites can be sorted into groups in the sidebar."),
+                                 initial: "", button: String(localized: "Create")) else { return }
+        let id = FavoritesStore.shared.addGroup(name)
+        if let url { FavoritesStore.shared.move(url, to: id, before: nil) }
+    }
+
+    private func renameGroup(_ id: String, _ current: String) {
+        guard let name = askName(String(localized: "Rename group"), "", initial: current, button: String(localized: "Rename")) else { return }
+        FavoritesStore.shared.renameGroup(id, to: name)
+    }
+
+    /// What a favorite's menu has beyond a folder's: its colour, its group and its place in it.
+    func addFavoriteItems(_ b: MenuBuilder, _ url: URL) {
+        let store = FavoritesStore.shared
+        b.separator()
+        b.sub(String(localized: "Colour"), "palette") { m in
+            let current = store.color(of: url)
+            for c in FavColor.allCases {
+                m.add(c.title, checked: current == c) { store.setColor(url, c) }.image = TagStore.dot(c.color)
+            }
+            m.separator()
+            m.add(String(localized: "No colour"), checked: current == nil) { store.setColor(url, nil) }
+        }
+        b.sub(String(localized: "Move to group"), "folders") { [weak self] m in
+            let here = store.groupID(of: url)
+            m.add(String(localized: "Pinned"), checked: here == FavGroup.defaultID) { store.move(url, to: FavGroup.defaultID, before: nil) }
+            for g in store.data.liveGroups {
+                m.add(g.name, checked: here == g.id) { store.move(url, to: g.id, before: nil) }
+            }
+            m.separator()
+            m.add(String(localized: "New group…"), "folder-plus") { self?.newGroup(moving: url) }
+        }
+        let siblings = store.groupID(of: url).map { store.data.live(in: $0).map(\.path) } ?? []
+        let at = siblings.firstIndex(of: store.key(url))
+        b.add(String(localized: "Move up"), "arrow-up", enabled: (at ?? 0) > 0) { store.nudge(url, by: -1) }
+        b.add(String(localized: "Move down"), "arrow-down", enabled: at.map { $0 < siblings.count - 1 } ?? false) { store.nudge(url, by: 1) }
+    }
+
+    /// The menu of a group's header.
+    func groupMenu(_ id: String) -> NSMenu? {
+        let store = FavoritesStore.shared
+        let groups = store.data.liveGroups
+        guard let i = groups.firstIndex(where: { $0.id == id }) else { return nil }
+        let b = MenuBuilder()
+        let folders = store.data.live(in: id).map { store.url($0.path) }.filter { FileManager.default.fileExists(atPath: $0.path) }
+        b.add(String(localized: "Open all in tabs"), "square-plus", enabled: !folders.isEmpty) { [weak self] in
+            for u in folders { self?.onOpenInNewTab?(u) }
+        }
+        b.separator()
+        b.add(String(localized: "Rename group…"), "pencil") { [weak self] in self?.renameGroup(id, groups[i].name) }
+        b.add(String(localized: "New group…"), "folder-plus") { [weak self] in self?.newGroup() }
+        b.separator()
+        b.add(String(localized: "Move up"), "arrow-up", enabled: i > 0) { store.nudgeGroup(id, by: -1) }
+        b.add(String(localized: "Move down"), "arrow-down", enabled: i < groups.count - 1) { store.nudgeGroup(id, by: 1) }
+        b.separator()
+        b.add(String(localized: "Delete group"), "trash") { store.deleteGroup(id) }
+        return b.done()
+    }
+
+    /// The menu of the "Pinned" header (and of its “…” button).
+    func pinnedHeaderMenu() -> NSMenu {
+        let b = MenuBuilder()
+        b.add(String(localized: "New group…"), "folder-plus") { [weak self] in self?.newGroup() }
+        b.separator()
+        b.add(String(localized: "Colour the sidebar icons"), "palette", checked: AppSettings.sidebarColorIcons) { AppSettings.sidebarColorIcons.toggle() }
+        b.add(String(localized: "Sync favorites with iCloud Drive"), "cloud", checked: AppSettings.syncFavorites) { AppSettings.syncFavorites.toggle() }
+        return b.done()
+    }
+
+    /// The menu of the "Sessions" header.
+    func sessionsHeaderMenu() -> NSMenu {
+        let b = MenuBuilder()
+        b.add(String(localized: "Save session…"), "save") { [weak self] in self?.onSaveSession?() }
+        return b.done()
+    }
+
+    /// The menu of a saved session.
+    func sessionMenu(_ name: String) -> NSMenu {
+        let b = MenuBuilder()
+        b.add(String(localized: "Open"), "square-arrow-out-up-right") { [weak self] in self?.onSession?(name, .open) }
+        b.add(String(localized: "Open in new window"), "app-window") { [weak self] in self?.onSession?(name, .openInNewWindow) }
+        b.separator()
+        b.add(String(localized: "Replace with this window"), "rotate-cw") { [weak self] in self?.onSession?(name, .update) }
+        b.add(String(localized: "Delete session"), "trash") { [weak self] in self?.onSession?(name, .delete) }
+        return b.done()
+    }
+
+    /// Development aid (RF_DEMO_SIDEBAR_MENU).
+    func demoMenu(_ which: String) { list.demoMenu(which) }
     var selectedURL: URL? {
         didSet {
             if let u = selectedURL, u != oldValue { follow(u) }
@@ -157,11 +279,12 @@ final class SidebarView: FlippedView {
             center.addObserver(self, selector: #selector(volumesChanged), name: name, object: nil)
         }
         NotificationCenter.default.addObserver(self, selector: #selector(volumesChanged), name: .rfPinsChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(volumesChanged), name: .rfSessionsChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged(_:)), name: .rfSettingsChanged, object: nil)
     }
 
     @objc private func settingsChanged(_ note: Notification) {
-        if ["sidebarHidden", "sidebarTree", "tagList", "hiddenPlaces", "sidebarDriveSpace"].contains(AppSettings.changedKey(note)) { reload() }
+        if ["sidebarHidden", "sidebarTree", "tagList", "hiddenPlaces", "sidebarDriveSpace", "sidebarColorIcons"].contains(AppSettings.changedKey(note)) { reload() }
     }
 
     @available(*, unavailable)
@@ -195,9 +318,29 @@ final class SidebarView: FlippedView {
         }
         if AppSettings.showsSection(.pinned) {
             items.append(Item(kind: .header, title: String(localized: "Pinned"), icon: "", url: nil, pinHeader: true))
-            for url in Pins.load() {
-                items.append(Item(kind: .pinned, title: fm.displayName(atPath: url.path), icon: Self.placeIcon(url), url: url))
+            for block in FavoritesStore.shared.blocks {
+                let groupID = block.group?.id ?? FavGroup.defaultID
+                if let g = block.group {
+                    let open = !FavoritesStore.shared.isCollapsed(g.id)
+                    items.append(Item(kind: .group, title: g.name, icon: "", url: nil, expanded: open, groupID: g.id, count: block.urls.count))
+                    if !open { continue }
+                }
+                for url in block.urls {
+                    var item = Item(kind: .pinned, title: fm.displayName(atPath: url.path), icon: Self.placeIcon(url), url: url)
+                    item.groupID = groupID
+                    item.favColor = FavoritesStore.shared.color(of: url)
+                    // a favorite from another Mac whose folder isn't here stays, dimmed
+                    item.missing = !fm.fileExists(atPath: url.path)
+                    items.append(item)
+                }
             }
+        }
+        // saved sessions (Settings › Sidebar sections): a click opens one
+        if AppSettings.showsSection(.sessions), !NamedSessions.all.isEmpty {
+            var header = Item(kind: .header, title: String(localized: "Sessions"), icon: "", url: nil)
+            header.sessionHeader = true
+            items.append(header)
+            for s in NamedSessions.all { items.append(Item(kind: .session, title: s.name, icon: "layers", url: nil)) }
         }
         // iCloud Drive and the File Provider folders (Dropbox, Google Drive, OneDrive, Box…)
         if AppSettings.showsSection(.cloud) {
@@ -301,7 +444,7 @@ final class SidebarListView: HoverView {
     private func rects() -> [NSRect] {
         var y: CGFloat = 4
         return items.map { item in
-            var h: CGFloat = item.kind == .header ? 12 + 16 + 4 : 32
+            var h: CGFloat = item.kind == .header ? 12 + 16 + 4 : (item.kind == .group ? 28 : 32)
             // a drive's bar, and its numbers under it (Settings › Show drive space in numbers)
             if item.used != nil { h = AppSettings.sidebarDriveSpace ? 54 : 38 }
             let r = NSRect(x: 8, y: y, width: bounds.width - 16, height: h)
@@ -339,8 +482,8 @@ final class SidebarListView: HoverView {
         }
         let urls = FileListController.droppedURLs(info)
         fileDrag = !urls.isEmpty
-        // on the "Pinned" header, folders get pinned (files are ignored, as in Explorer)
-        if let h = rects().firstIndex(where: { $0.contains(pt) }), items[h].pinHeader {
+        // on the "Pinned" header or a group's, folders get pinned there (files are ignored, as in Explorer)
+        if let h = rects().firstIndex(where: { $0.contains(pt) }), items[h].pinHeader || items[h].kind == .group {
             dropIndex = Self.folders(urls).isEmpty ? nil : h
             return dropIndex == nil ? [] : .link
         }
@@ -388,8 +531,8 @@ final class SidebarListView: HoverView {
             return true
         }
         let urls = FileListController.droppedURLs(sender)
-        if let i = dropIndex, items[i].pinHeader {
-            for d in Self.folders(urls) where !MenuActions.isPinned(d) { MenuActions.setPinned(d, true) }
+        if let i = dropIndex, items[i].pinHeader || items[i].kind == .group {
+            for d in Self.folders(urls) where !MenuActions.isPinned(d) { FavoritesStore.shared.pin(d, group: items[i].groupID ?? FavGroup.defaultID) }
             return true
         }
         guard let i = dropIndex, let dest = dropURL(i) else { return false }
@@ -447,13 +590,12 @@ final class SidebarListView: HoverView {
                 }
                 // px_2, pt_3, pb_1, text_xs semibold, tertiary
                 Draw.text(item.title, in: NSRect(x: r.minX + 8, y: r.minY + 12, width: r.width - 16, height: 16), font: Metrics.textXsSemibold, color: p.textTertiary)
+                // the header's menu button, while the pointer is on the header
+                if headerHasMenu(i), hoverPoint.map({ r.contains($0) }) == true {
+                    let hotButton = hoverPoint.map { headerButtonRect(i).contains($0) } ?? false
+                    Draw.icon("ellipsis", in: headerButtonRect(i), size: 14, color: hotButton ? p.text : p.textTertiary)
+                }
                 continue
-            }
-            // a pin being moved: a line where it will go (after the target moving down, before it moving up)
-            if let to = pinTarget, to == i, let from = pinPress?.index, from != to {
-                let y = from < to ? r.maxY - 1 : r.minY - 1
-                p.accent.setFill()
-                NSBezierPath(roundedRect: NSRect(x: r.minX + 4, y: y, width: r.width - 8, height: 2), xRadius: 1, yRadius: 1).fill()
             }
             // the selected item stands on the lens: no fill, no pill
             let isSelected = item.url.map { SidebarView.norm($0) == selected } ?? false
@@ -470,8 +612,18 @@ final class SidebarListView: HoverView {
             } else if !isSelected && hot == i {
                 Draw.roundedRect(r, radius: Metrics.radiusSmall, fill: p.hover)
             }
+            // a favorites group: a chevron and its name, as a header that folds
+            if item.kind == .group {
+                Draw.icon(item.expanded ? "chevron-down" : "chevron-right", in: NSRect(x: r.minX + 6, y: r.minY, width: 12, height: r.height), size: 12, color: p.textTertiary)
+                Draw.text(item.title, in: NSRect(x: r.minX + 22, y: r.minY, width: max(r.width - 22 - 8 - (item.expanded ? 0 : 24), 0), height: r.height),
+                          font: Metrics.textXsSemibold, color: p.textSecondary)
+                if !item.expanded {
+                    Draw.text("\(item.count)", in: NSRect(x: r.maxX - 32, y: r.minY, width: 24, height: r.height), font: Metrics.textXs, color: p.textTertiary, align: .right)
+                }
+                continue
+            }
             // px_2, icon 16, gap_2, text_sm
-            let iconColor: NSColor = (item.kind == .home || item.kind == .place || item.kind == .pinned || item.kind == .cloud) ? p.accent : p.textSecondary
+            let iconColor = iconTint(item, p)
             if item.kind == .tag {
                 let dot = NSRect(x: r.minX + 8 + 2, y: r.midY - 6, width: 12, height: 12)
                 if let c = item.color {
@@ -487,7 +639,7 @@ final class SidebarListView: HoverView {
                 if item.expandable {
                     Draw.icon(item.expanded ? "chevron-down" : "chevron-right", in: NSRect(x: x, y: r.minY, width: 12, height: r.height), size: 12, color: p.textTertiary)
                 }
-                Draw.icon(item.icon, in: NSRect(x: x + 14, y: r.minY, width: 16, height: r.height), size: 16, color: p.accent)
+                Draw.icon(item.icon, in: NSRect(x: x + 14, y: r.minY, width: 16, height: r.height), size: 16, color: iconColor)
                 Draw.text(item.title, in: NSRect(x: x + 14 + 16 + 8, y: r.minY, width: max(r.maxX - (x + 38) - 4, 0), height: r.height), font: Metrics.textSm, color: p.text)
                 continue
             } else {
@@ -511,9 +663,72 @@ final class SidebarListView: HoverView {
                 }
                 continue
             }
-            Draw.text(item.title, in: NSRect(x: r.minX + 8 + 16 + 8, y: r.minY, width: r.width - 40 - ejectW, height: r.height), font: Metrics.textSm, color: p.text)
+            Draw.text(item.title, in: NSRect(x: r.minX + 8 + 16 + 8, y: r.minY, width: r.width - 40 - ejectW, height: r.height), font: Metrics.textSm,
+                      color: item.missing ? p.textTertiary : p.text)
+        }
+        // where a dragged favorite or group would land
+        if let drop {
+            if let box = drop.box {
+                Draw.roundedRect(box, radius: Metrics.radiusSmall, fill: p.selection)
+                p.accent.setStroke()
+                let ring = NSBezierPath(roundedRect: box.insetBy(dx: 0.5, dy: 0.5), xRadius: Metrics.radiusSmall, yRadius: Metrics.radiusSmall)
+                ring.lineWidth = 1
+                ring.stroke()
+            }
+            if let line = drop.line {
+                p.accent.setFill()
+                NSBezierPath(roundedRect: line, xRadius: 1, yRadius: 1).fill()
+            }
         }
     }
+
+    /// An icon's colour: a favorite's own, else (Settings › Colour the sidebar icons) one by kind,
+    /// else the usual accent or grey; dimmed when the folder isn't on this Mac.
+    private func iconTint(_ item: SidebarView.Item, _ p: Palette) -> NSColor {
+        let usual: NSColor = [.home, .place, .pinned, .cloud].contains(item.kind) ? p.accent : p.textSecondary
+        var c = usual
+        if let own = item.favColor {
+            c = own.color
+        } else if AppSettings.sidebarColorIcons {
+            c = Self.kindTint(item) ?? (item.kind == .tree ? p.accent : usual)
+        } else if item.kind == .tree {
+            c = p.accent
+        }
+        return item.missing ? c.withAlphaComponent(0.4) : c
+    }
+
+    /// The colours of the sidebar's icons by kind, near the ones Finder gives its places.
+    private static func kindTint(_ item: SidebarView.Item) -> NSColor? {
+        switch item.icon {
+        case "house", "place-home": return .systemBlue
+        case "place-desktop": return .systemTeal
+        case "place-downloads": return .systemGreen
+        case "place-documents": return .systemOrange
+        case "place-pictures": return .systemPink
+        case "place-music": return .systemRed
+        case "place-movies": return .systemPurple
+        case "app-window-mac": return .systemBlue
+        case "library": return .systemBrown
+        case "cloud": return .systemCyan
+        case "hard-drive": return .systemGray
+        case "server": return .systemTeal
+        case "layers": return .systemIndigo
+        case "trash", "settings": return .systemGray
+        case "folder": return item.kind == .pinned || item.kind == .tree ? .systemBlue : nil
+        default: return nil
+        }
+    }
+
+    /// The headers with a menu button: "Pinned" and "Sessions".
+    private func headerHasMenu(_ i: Int) -> Bool { items[i].pinHeader || items[i].sessionHeader }
+
+    private func headerButtonRect(_ i: Int) -> NSRect {
+        let r = rects()[i]
+        return NSRect(x: r.maxX - 8 - 20, y: r.minY + 10, width: 20, height: 20)
+    }
+
+    /// The row under `p` of any kind, headers included.
+    private func row(at p: NSPoint) -> Int? { rects().firstIndex { $0.contains(p) } }
 
     /// Where an ejectable drive's eject button is: at the end of its row, centred on the name.
     private func ejectRect(_ i: Int) -> NSRect {
@@ -528,40 +743,98 @@ final class SidebarListView: HoverView {
         owner?.onOpenInNewTab?(url)
     }
 
-    // MARK: pinned folders reordered by dragging one onto another (workspace.rs `move_pin`)
+    // MARK: favorites and groups reordered by dragging (workspace.rs `move_pin`)
 
-    /// Where the pointer went down on a pinned folder, and the pin it is over once it moved.
-    private var pinPress: (index: Int, at: NSPoint)?
+    /// Where the pointer went down on a favorite or a group's header, whether it has moved
+    /// since, and, once it has, where letting go would put it: a line or a box to draw, and
+    /// what to do there.
+    private var press: (index: Int, at: NSPoint)?
+    private var dragging = false
+    private var drop: (line: NSRect?, box: NSRect?, apply: () -> Void)? { didSet { needsDisplay = true } }
     override var mouseDownCanMoveWindow: Bool { false }
-    private var pinTarget: Int? { didSet { if pinTarget != oldValue { needsDisplay = true } } }
 
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
-        pinPress = index(at: p).flatMap { items[$0].kind == .pinned ? ($0, p) : nil }
-        pinTarget = nil
+        press = index(at: p).flatMap { [.pinned, .group].contains(items[$0].kind) ? ($0, p) : nil }
+        dragging = false
+        drop = nil
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let press = pinPress else { return }
+        guard let press else { return }
         let p = convert(event.locationInWindow, from: nil)
-        guard pinTarget != nil || hypot(p.x - press.at.x, p.y - press.at.y) > 4 else { return }
+        guard dragging || hypot(p.x - press.at.x, p.y - press.at.y) > 4 else { return }
+        dragging = true
         autoscroll(with: event)
-        // the nearest pin up or down the list, so the ends are easy to reach
-        let pins = items.indices.filter { items[$0].kind == .pinned }
+        drop = items[press.index].kind == .group ? groupDropSpot(press.index, p) : favoriteDropSpot(press.index, p)
+    }
+
+    /// How far `y` is from a row (0 inside it).
+    private func gap(_ r: NSRect, _ y: CGFloat) -> CGFloat { r.contains(NSPoint(x: r.midX, y: y)) ? 0 : min(abs(y - r.minY), abs(y - r.maxY)) }
+
+    private func line(_ r: NSRect, at y: CGFloat) -> NSRect { NSRect(x: r.minX + 4, y: y - 1, width: r.width - 8, height: 2) }
+
+    /// Letting go of favorite `i` at `p`: before or after the favorite nearest, or at the start
+    /// of the group whose header is nearest (the end, when it is folded).
+    private func favoriteDropSpot(_ i: Int, _ p: NSPoint) -> (line: NSRect?, box: NSRect?, apply: () -> Void)? {
+        guard let url = items[i].url else { return nil }
         let r = rects()
-        pinTarget = pins.min { abs(r[$0].midY - p.y) < abs(r[$1].midY - p.y) } ?? press.index
+        let rows = items.indices.filter { items[$0].kind == .pinned || items[$0].kind == .group || items[$0].pinHeader }
+        guard let t = rows.min(by: { gap(r[$0], p.y) < gap(r[$1], p.y) }), t != i else { return nil }
+        let store = FavoritesStore.shared
+        if items[t].kind == .pinned, let at = items[t].url, let group = items[t].groupID {
+            if p.y < r[t].midY {
+                return (line(r[t], at: r[t].minY - 1), nil, { store.move(url, to: group, before: at) })
+            }
+            // after it: before the next one of its group (not the one being moved), or last
+            let next = items.indices.dropFirst(t + 1).first { $0 != i && items[$0].kind == .pinned && items[$0].groupID == group }.flatMap { items[$0].url }
+            return (line(r[t], at: r[t].maxY + 1), nil, { store.move(url, to: group, before: next) })
+        }
+        let group = items[t].groupID ?? FavGroup.defaultID
+        let first = items.indices.first { items[$0].kind == .pinned && items[$0].groupID == group && $0 != i }.flatMap { items[$0].url }
+        return (nil, r[t], { store.move(url, to: group, before: first) })
+    }
+
+    /// Letting go of group `i` at `p`: before the first group whose header is below the pointer, or last.
+    private func groupDropSpot(_ i: Int, _ p: NSPoint) -> (line: NSRect?, box: NSRect?, apply: () -> Void)? {
+        let r = rects()
+        let heads = items.indices.filter { items[$0].kind == .group && $0 != i }
+        guard let last = heads.last, let id = items[i].groupID else { return nil }
+        let store = FavoritesStore.shared
+        if let before = heads.first(where: { r[$0].midY > p.y }) {
+            return (line(r[before], at: r[before].minY - 1), nil, { store.moveGroup(id, before: self.items[before].groupID) })
+        }
+        // after the last group and its favorites
+        var end = last
+        while end + 1 < items.count, items[end + 1].kind == .pinned { end += 1 }
+        return (line(r[end], at: r[end].maxY + 1), nil, { store.moveGroup(id, before: nil) })
     }
 
     override func mouseUp(with event: NSEvent) {
-        defer { pinPress = nil; pinTarget = nil }
-        if let press = pinPress, let to = pinTarget {
-            if to != press.index, let from = items[press.index].url, let onto = items[to].url { Pins.move(from, onto: onto) }
+        defer { press = nil; dragging = false; drop = nil }
+        if dragging {
+            drop?.apply()
             return
         }
         let p = convert(event.locationInWindow, from: nil)
+        // a header's “…” button opens its menu
+        if let h = row(at: p), items[h].kind == .header, headerHasMenu(h), headerButtonRect(h).insetBy(dx: -4, dy: -4).contains(p), let owner {
+            let menu = items[h].pinHeader ? owner.pinnedHeaderMenu() : owner.sessionsHeaderMenu()
+            menu.popUp(positioning: nil, at: NSPoint(x: headerButtonRect(h).minX, y: headerButtonRect(h).maxY + 2), in: self)
+            return
+        }
         guard let i = index(at: p) else { return }
         if items[i].ejectable, let url = items[i].url, ejectRect(i).insetBy(dx: -4, dy: -4).contains(p) {
             owner?.onEject?(url)
+            return
+        }
+        // a group's header folds and opens it
+        if items[i].kind == .group, let id = items[i].groupID {
+            FavoritesStore.shared.toggleCollapsed(id)
+            return
+        }
+        if items[i].kind == .session {
+            owner?.onSession?(items[i].title, .open)
             return
         }
         // the tree's chevron opens and closes; the rest of the row goes there
@@ -579,14 +852,25 @@ final class SidebarListView: HoverView {
 
     /// A place that is a folder (pinned, a drive, Applications, Library) gets the Windows app's
     /// sidebar menu (workspace.rs): open here / in a new tab / in a new window, pin or unpin,
-    /// copy the path, Terminal; a drive that can be ejected also offers Eject. Home, Trash and
-    /// Settings have none, as on Windows.
+    /// copy the path, Terminal; a drive that can be ejected also offers Eject. A favorite adds
+    /// its colour, group and place; the headers and the groups have menus of their own. Home,
+    /// Trash and Settings have none, as on Windows.
     override func menu(for event: NSEvent) -> NSMenu? {
-        guard let i = index(at: convert(event.locationInWindow, from: nil)), let url = items[i].url, url.isFileURL,
-            items[i].kind != .trash, let owner
-        else { return nil }
+        let p = convert(event.locationInWindow, from: nil)
+        return row(at: p).flatMap(menu(forRow:))
+    }
+
+    /// The menu of row `i`: a header, a group, a session or a place.
+    private func menu(forRow i: Int) -> NSMenu? {
+        guard let owner else { return nil }
         let item = items[i]
+        if item.pinHeader { return owner.pinnedHeaderMenu() }
+        if item.sessionHeader { return owner.sessionsHeaderMenu() }
+        if item.kind == .group, let id = item.groupID { return owner.groupMenu(id) }
+        if item.kind == .session { return owner.sessionMenu(item.title) }
+        guard item.kind != .header, let url = item.url, url.isFileURL, item.kind != .trash else { return nil }
         let b = owner.folderMenu(url, pinnable: item.kind != .drive) { owner.clicked(item) }
+        if item.kind == .pinned { owner.addFavoriteItems(b, url) }
         // a cloud folder, a drive, Applications or Library can be hidden on its own (issue 141)
         if [.cloud, .drive, .place].contains(item.kind) {
             b.separator()
@@ -600,37 +884,24 @@ final class SidebarListView: HoverView {
         }
         return b.done()
     }
-}
 
-/// The pinned folders, kept in the user defaults. The first run pins the usual places.
-@MainActor
-enum Pins {
-    private static let key = "pinned"
-
-    static func load() -> [URL] {
-        if let paths = UserDefaults.standard.stringArray(forKey: key) {
-            return paths.map { URL(fileURLWithPath: $0) }
+    /// Development aid (RF_DEMO_SIDEBAR_MENU): opens the menu of the first row of that kind.
+    func demoMenu(_ which: String) {
+        let i: Int?
+        switch which {
+        case "favorite": i = items.firstIndex { $0.kind == .pinned && $0.favColor != nil } ?? items.firstIndex { $0.kind == .pinned }
+        case "group": i = items.firstIndex { $0.kind == .group }
+        case "header": i = items.firstIndex { $0.pinHeader }
+        default: i = items.firstIndex { $0.kind == .session }
         }
-        let fm = FileManager.default
-        let dirs: [FileManager.SearchPathDirectory] = [.desktopDirectory, .downloadsDirectory, .documentDirectory, .picturesDirectory, .musicDirectory, .moviesDirectory]
-        return dirs.compactMap { fm.urls(for: $0, in: .userDomainMask).first }.filter { fm.fileExists(atPath: $0.path) }
-    }
-
-    static func save(_ urls: [URL]) {
-        UserDefaults.standard.set(urls.map(\.path), forKey: key)
-    }
-
-    /// `from` takes the place of `onto` (by path: the drawn list may be from before).
-    static func move(_ from: URL, onto: URL) {
-        var list = load()
-        guard let a = list.firstIndex(where: { $0.standardizedFileURL == from.standardizedFileURL }),
-            let b = list.firstIndex(where: { $0.standardizedFileURL == onto.standardizedFileURL }), a != b
-        else { return }
-        list.insert(list.remove(at: a), at: b)
-        save(list)
-        NotificationCenter.default.post(name: .rfPinsChanged, object: nil)
+        guard let i, let menu = menu(forRow: i) else { return }
+        let r = rects()[i]
+        menu.popUp(positioning: nil, at: NSPoint(x: r.minX + 60, y: r.midY), in: self)
     }
 }
+
+/// What a saved session's menu in the sidebar asks for.
+enum SessionAction { case open, openInNewWindow, update, delete }
 
 /// The 6 px handle on the sidebar's right edge.
 @MainActor

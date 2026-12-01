@@ -14,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setShowSystemFiles(show: AppSettings.showSystemFiles)
         Updater.start()
         GlobalHotKey.apply()
+        FavoritesSync.shared.launch()
         MountWatcher.start()
         // sizes and dates speak the interface's language ("bayt", decimal comma)
         setEnglish(on: !AppSettings.speaksTurkish)
@@ -26,6 +27,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if ProcessInfo.processInfo.environment["RF_NOFERRY"] == nil { FerryService.shared.startIfEnabled() }
         // RF_SELFTEST (development): copies, moves, undoes and redoes in a scratch folder, prints, quits
         if ProcessInfo.processInfo.environment["RF_SELFTEST"] != nil { return SelfTest.run() }
+        // RF_DEMO_FAVORITES=<folder> (development): the favorites become a demo set made in that folder
+        // (groups, colours, one folder this Mac doesn't have); RF_DEMO_COLOUR colours the sidebar's icons
+        if let dir = ProcessInfo.processInfo.environment["RF_DEMO_FAVORITES"] { FavoritesStore.shared.demo(in: URL(fileURLWithPath: dir)) }
+        if ProcessInfo.processInfo.environment["RF_DEMO_COLOUR"] != nil { UserDefaults.standard.set(true, forKey: "sidebarColorIcons") }
+        // RF_DEMO_SESSION=<name> (development): the first window's tabs, panes and layout saved as that session
+        if let name = ProcessInfo.processInfo.environment["RF_DEMO_SESSION"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in self?.controllers.first?.storeSession(named: name) }
+        }
+        // RF_DEMO_OPEN_SESSION=<name>[:<n>] (development): that saved session opened in a new window, then n
+        // times the next tab
+        if let spec = ProcessInfo.processInfo.environment["RF_DEMO_OPEN_SESSION"] {
+            let parts = spec.split(separator: ":").map(String.init)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let c = self?.controllers.first, let s = NamedSessions.all.first(where: { $0.name == parts[0] }) else { return }
+                c.openNamedSession(s, inNewWindow: true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    for _ in 0..<(parts.count > 1 ? Int(parts[1]) ?? 0 : 0) { self?.controllers.last?.selectNextTab(nil) }
+                }
+            }
+        }
+        // RF_DEMO_SIDEBAR_MENU=favorite|group|header|session (development): that sidebar menu opens by itself
+        if let which = ProcessInfo.processInfo.environment["RF_DEMO_SIDEBAR_MENU"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.controllers.first?.demoSidebarMenu(which) }
+        }
         // RF_DEMO_MENU=item|background (development): the list's menu opens by itself, to be looked at
         // RF_DEMO_PREVIEW=row (development): the preview pane open on that row, not remembered
         if let row = ProcessInfo.processInfo.environment["RF_DEMO_PREVIEW"].flatMap(Int.init) {
@@ -318,7 +343,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func saveSession() {
         // development copies (RF_NOFERRY) leave the owner's session alone
         guard !restoring, ProcessInfo.processInfo.environment["RF_NOFERRY"] == nil else { return }
-        Sessions.save(controllers.map { Sessions.Window(tabs: $0.tabAddresses, active: $0.activeTab) })
+        Sessions.save(controllers.map {
+            let rights = $0.tabRights
+            return Sessions.Window(tabs: $0.tabAddresses, active: $0.activeTab, rights: rights.contains { !$0.isEmpty } ? rights : nil,
+                                   rightActive: $0.rightPaneActive ? true : nil)
+        })
     }
 
     /// The first windows, as General › When rustyfiles starts says.
@@ -329,7 +358,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard !windows.isEmpty else { openWindow(at: home); return }
             restoring = true
             for w in windows {
-                openWindow(at: home).restore(w.tabs, active: w.active)
+                openWindow(at: home).restore(w.tabs, active: w.active, rights: w.rights, rightActive: w.rightActive ?? false)
             }
             restoring = false
             saveSession()
