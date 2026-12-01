@@ -1262,5 +1262,10 @@
 "“%@” was changed by another app.": "„%@” został zmieniony przez inną aplikację.",
 "Saving would replace those changes with yours. Reload reads the file again and drops your changes.": "Zapis zastąpi te zmiany Twoimi. „Wczytaj ponownie” czyta plik od nowa i odrzuca Twoje zmiany.",
 "Overwrite": "Nadpisz",
-"Reload": "Wczytaj ponownie"
+"Reload": "Wczytaj ponownie",
+"Stage all tracked changes": "Przygotuj wszystkie śledzone zmiany",
+"A file left unchecked stays out of this commit and stays staged for the next one.": "Plik bez zaznaczenia nie wchodzi do tego zatwierdzenia i zostaje przygotowany do następnego.",
+"Unstaging would lose the only copy": "Cofnięcie przygotowania utraci jedyną kopię",
+"These files were staged and then deleted from disk, so the staged version exists only in Git’s index:": "Te pliki zostały przygotowane, a potem usunięte z dysku, więc przygotowana wersja istnieje tylko w indeksie Gita:",
+"Unstage anyway": "Cofnij mimo to"
 }
