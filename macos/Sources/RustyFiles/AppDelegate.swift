@@ -85,9 +85,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { c.navigate(to: URL(fileURLWithPath: go)) }
             }
         }
-        // RF_DEMO_DUAL (development): the window in dual pane
-        if ProcessInfo.processInfo.environment["RF_DEMO_DUAL"] != nil {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in self?.controllers.first?.toggleDualPane(nil) }
+        // RF_DEMO_DUAL=[vertical][,sync][,other=<folder>][,into=<name>] (development): the window in dual pane (with
+        // the panes one above the other, Sync Browsing on and the left pane going into a folder; see demoDual)
+        if let spec = ProcessInfo.processInfo.environment["RF_DEMO_DUAL"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in self?.controllers.first?.demoDual(spec) }
+        }
+        // RF_DEMO_SELECT=1,3 (development): those rows of the list selected
+        if let rows = ProcessInfo.processInfo.environment["RF_DEMO_SELECT"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                self?.controllers.first?.demoSelect(rows: rows.split(separator: ",").compactMap { Int($0) })
+            }
+        }
+        // RF_DEMO_VOLUMES (development): the pop-up of the icon at the start of the path, open
+        if ProcessInfo.processInfo.environment["RF_DEMO_VOLUMES"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.controllers.first?.demoVolumes() }
+        }
+        // RF_DEMO_THEME=<theme name>[:dark|:light] (development): the windows in that predefined theme, not remembered
+        if let spec = ProcessInfo.processInfo.environment["RF_DEMO_THEME"] {
+            let parts = spec.split(separator: ":").map(String.init)
+            if let entry = ThemeStore.builtins().first(where: { $0.name == parts[0] }) {
+                ThemeStore.previewLook = parts.count > 1 ? parts[1] == "dark" : nil
+                ThemeStore.preview = entry.file
+            }
+        }
+        // RF_DEMO_THEME_EDITOR=new|<theme name>[:dark|:light] (development): the theme editor, open
+        if let spec = ProcessInfo.processInfo.environment["RF_DEMO_THEME_EDITOR"] {
+            let parts = spec.split(separator: ":").map(String.init)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                ThemeEditor.show(ThemeStore.all().first { $0.name == parts[0] })
+            }
+            // RF_DEMO_THEME_SAVE=<name>,<#accent> (development): then the editor saves the theme under that name
+            if let save = ProcessInfo.processInfo.environment["RF_DEMO_THEME_SAVE"]?.split(separator: ",").map(String.init), save.count == 2 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { ThemeEditor.demoSave(name: save[0], accent: save[1]) }
+            }
         }
         // RF_DEMO_SHELF (development): the shelf pane open
         if ProcessInfo.processInfo.environment["RF_DEMO_SHELF"] != nil {
@@ -147,6 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         NSApp.activate()
+        DemoShot.schedule()
         if let path = ProcessInfo.processInfo.environment["RF_SNAPSHOT"] {
             snapshotAndQuit(to: path)
         }

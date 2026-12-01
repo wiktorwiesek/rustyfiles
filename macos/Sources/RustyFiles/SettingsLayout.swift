@@ -118,6 +118,20 @@ extension SettingsContent {
                         AppSettings.adaptiveLayout = $0 == "adaptive"
                         if $0 != "adaptive" { AppSettings.defaultView = ViewMode(rawValue: $0) ?? .details }
                     })),
+            .section(String(localized: "Dual pane")),
+            .card(
+                title: String(localized: "Pane arrangement"),
+                detail: String(localized: "Side by side, or one above the other. Drag the gap between the panes to move the split; it is remembered for each."),
+                icon: "columns-2",
+                control: .choice(
+                    options: PaneArrangement.allCases.map { ($0.rawValue, $0.title) },
+                    get: { AppSettings.paneArrangement.rawValue },
+                    set: { AppSettings.paneArrangement = PaneArrangement(rawValue: $0) ?? .sideBySide })),
+            .card(
+                title: String(localized: "Sync browsing"),
+                detail: String(localized: "The other pane follows when you open a folder, go up or go back, as long as it has the same folder to go to. When it doesn’t, it stays where it is and a badge on the gap between the panes turns orange."),
+                icon: "link",
+                control: .toggle(get: { AppSettings.syncBrowsing }, set: { AppSettings.syncBrowsing = $0 })),
             .section(String(localized: "Sort and group")),
             .card(
                 title: String(localized: "Sort by"), detail: nil, icon: "arrow-up-down",

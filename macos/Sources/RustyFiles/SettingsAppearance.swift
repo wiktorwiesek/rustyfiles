@@ -197,7 +197,7 @@ extension AppSettings {
     /// off unless asked for.
     enum ToolbarButton: String, CaseIterable {
         case new, newFolder, cut, copy, paste, rename, share, delete, properties, terminal, hidden, refresh
-        case undo, redo, selectAll, selectNone, invertSelection, extensions, dualPane, shelf
+        case undo, redo, selectAll, selectNone, invertSelection, extensions, dualPane, syncBrowsing, shelf
         case filter, sort, view, preview
 
         var title: String {
@@ -221,6 +221,7 @@ extension AppSettings {
             case .invertSelection: String(localized: "Invert selection")
             case .extensions: String(localized: "File extensions")
             case .dualPane: String(localized: "Dual pane")
+            case .syncBrowsing: String(localized: "Sync browsing")
             case .shelf: String(localized: "Shelf")
             case .filter: String(localized: "Filter")
             case .sort: String(localized: "Sort")
@@ -230,7 +231,7 @@ extension AppSettings {
         }
 
         var optional: Bool {
-            [.newFolder, .terminal, .hidden, .refresh, .undo, .redo, .selectAll, .selectNone, .invertSelection, .extensions, .dualPane, .shelf]
+            [.newFolder, .terminal, .hidden, .refresh, .undo, .redo, .selectAll, .selectNone, .invertSelection, .extensions, .dualPane, .syncBrowsing, .shelf]
                 .contains(self)
         }
     }

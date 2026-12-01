@@ -31,6 +31,7 @@ final class CommandBarView: FlippedView {
     let invertSelection = IconButton(icon: "arrow-left-right", size: NSSize(width: 36, height: 32), tooltip: String(localized: "Invert selection"))
     let extensions = IconButton(icon: "file-type", size: NSSize(width: 36, height: 32), tooltip: String(localized: "File extensions"))
     let dualPane = IconButton(icon: "columns-2", size: NSSize(width: 36, height: 32), tooltip: String(localized: "Dual pane"))
+    let syncBrowsing = IconButton(icon: "link", size: NSSize(width: 36, height: 32), tooltip: String(localized: "Sync browsing"))
     let shelf = IconButton(icon: "inbox", size: NSSize(width: 36, height: 32), tooltip: String(localized: "Shelf"))
     /// Folds every group or opens them all; only while the folder is shown in groups.
     let groups = IconButton(icon: "chevrons-down-up", size: NSSize(width: 36, height: 32), tooltip: String(localized: "Collapse all groups"))
@@ -45,7 +46,7 @@ final class CommandBarView: FlippedView {
         sort.chevron = true
         view.chevron = true
         [new, sepLeft, newFolder, cut, copy, paste, rename, share, delete, properties, terminal, hiddenItems, refresh,
-         undo, redo, selectAll, selectNone, invertSelection, extensions, dualPane, shelf, groups, filter, sort, view, sepRight, preview]
+         undo, redo, selectAll, selectNone, invertSelection, extensions, dualPane, syncBrowsing, shelf, groups, filter, sort, view, sepRight, preview]
             .forEach(addSubview)
     }
 
@@ -111,7 +112,7 @@ final class CommandBarView: FlippedView {
             (.newFolder, newFolder), (.cut, cut), (.copy, copy), (.paste, paste), (.rename, rename), (.share, share), (.delete, delete),
             (.properties, properties), (.terminal, terminal), (.hidden, hiddenItems), (.refresh, refresh),
             (.undo, undo), (.redo, redo), (.selectAll, selectAll), (.selectNone, selectNone), (.invertSelection, invertSelection),
-            (.extensions, extensions), (.dualPane, dualPane), (.shelf, shelf),
+            (.extensions, extensions), (.dualPane, dualPane), (.syncBrowsing, syncBrowsing), (.shelf, shelf),
         ]
         for (k, b) in left where shows(k) {
             guard x + 36 <= r - 8 else { break }
@@ -121,7 +122,13 @@ final class CommandBarView: FlippedView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        Palette.of(self).divider.setFill()
+        let p = Palette.of(self)
+        // a theme can colour the bar (Settings › Themes)
+        if let band = p.barBg {
+            band.setFill()
+            bounds.fill(using: .sourceOver)
+        }
+        p.divider.setFill()
         NSRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
     }
 
@@ -645,6 +652,10 @@ final class StatusBarView: FlippedView {
 
     override func draw(_ dirtyRect: NSRect) {
         let p = Palette.of(self)
+        if let band = p.barBg {
+            band.setFill()
+            bounds.fill(using: .sourceOver)
+        }
         p.divider.setFill()
         NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
         // px_3, gap_3, text_xs

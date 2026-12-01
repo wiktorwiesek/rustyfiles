@@ -25,6 +25,10 @@ struct Palette {
     let selectionBorder: NSColor
     let tabActive: NSColor
     let danger: NSColor
+    /// Bands a theme can colour (Settings › Themes); nil is the app's own look: the window's wash shows.
+    var titlebarBg: NSColor? = nil
+    var sidebarBg: NSColor? = nil
+    var barBg: NSColor? = nil
 
     static func hex(_ v: UInt32, _ a: CGFloat = 1) -> NSColor {
         NSColor(
@@ -47,8 +51,17 @@ struct Palette {
         return dark ? (a.blended(withFraction: 0.45, of: .white) ?? a) : (a.blended(withFraction: 0.25, of: .black) ?? a)
     }
 
+    /// The palette for a look: the app's own, with the chosen theme's colours over it.
     @MainActor
     private static func make(dark: Bool) -> Palette {
+        let base = standard(dark: dark)
+        guard let theme = ThemeStore.active?[dark: dark], !theme.isEmpty else { return base }
+        return base.themed(theme)
+    }
+
+    /// The app's own palette for a look, whatever theme is chosen.
+    @MainActor
+    static func standard(dark: Bool) -> Palette {
         let accent = shadedAccent(dark: dark)
         let wash = AppSettings.washes(dark: dark)
         let material = AppSettings.material
@@ -127,6 +140,49 @@ struct Palette {
 }
 
 extension Palette {
+    /// The colour a theme key stands for (a band without a colour of its own shows the window's or the card's).
+    func colour(_ k: ThemeKey) -> NSColor {
+        switch k {
+        case .windowBg: windowBg
+        case .titlebarBg: titlebarBg ?? windowBg
+        case .sidebarBg: sidebarBg ?? windowBg
+        case .contentBg: contentBg
+        case .cardBg: cardBg
+        case .barBg: barBg ?? cardBg
+        case .tileBg: tileBg
+        case .tileHover: tileHover
+        case .border: border
+        case .divider: divider
+        case .text: text
+        case .textSecondary: textSecondary
+        case .textTertiary: textTertiary
+        case .accent: accent
+        case .accentText: accentText
+        case .hover: hover
+        case .pressed: pressed
+        case .selection: selection
+        case .selectionBorder: selectionBorder
+        case .tabActive: tabActive
+        case .danger: danger
+        }
+    }
+
+    /// This palette with a theme's colours over it; what the theme leaves out stays. The selection's
+    /// edge follows a theme's accent unless the theme gives it.
+    func themed(_ t: [ThemeKey: RGBA]) -> Palette {
+        func c(_ k: ThemeKey, _ fallback: NSColor) -> NSColor { t[k]?.nsColor ?? fallback }
+        let newAccent = c(.accent, accent)
+        return Palette(
+            dark: dark, windowBg: c(.windowBg, windowBg), contentBg: c(.contentBg, contentBg), cardBg: c(.cardBg, cardBg),
+            tileBg: c(.tileBg, tileBg), tileHover: c(.tileHover, tileHover), border: c(.border, border), divider: c(.divider, divider),
+            text: c(.text, text), textSecondary: c(.textSecondary, textSecondary), textTertiary: c(.textTertiary, textTertiary),
+            accent: newAccent, accentText: c(.accentText, accentText), hover: c(.hover, hover), pressed: c(.pressed, pressed),
+            selection: c(.selection, selection),
+            selectionBorder: t[.selectionBorder]?.nsColor ?? (t[.accent] != nil ? newAccent.withAlphaComponent(0.55) : selectionBorder),
+            tabActive: c(.tabActive, tabActive), danger: c(.danger, danger),
+            titlebarBg: t[.titlebarBg]?.nsColor ?? titlebarBg, sidebarBg: t[.sidebarBg]?.nsColor ?? sidebarBg, barBg: t[.barBg]?.nsColor ?? barBg)
+    }
+
     /// The shade of every other row with Appearance › Alternating row colors (theme.rs
     /// `Palette::stripe`): a faint wash of the text colour.
     var stripe: NSColor { text.withAlphaComponent(dark ? 0.035 : 0.03) }

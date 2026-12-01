@@ -13,6 +13,8 @@ final class BreadcrumbView: HoverView {
     var segments: [Segment] = [] { didSet { needsLayout = true; needsDisplay = true } }
     var onNavigate: ((URL) -> Void)?
     var onHome: (() -> Void)?
+    /// "Connect to Server…" in the pop-up of the icon at the start of the path.
+    var onConnectToServer: (() -> Void)?
     /// A click on empty space: the pill turns into a text field.
     var onEmptyClick: (() -> Void)?
     /// A middle click on a folder of the path: it opens in a new tab (issue 331).
@@ -119,7 +121,7 @@ final class BreadcrumbView: HoverView {
             return
         }
         switch part {
-        case .home: onHome?()
+        case .home: popVolumes(at: r)
         case .segment(let i): onNavigate?(segments[i].url)
         case .ellipsis: popFolders(of: segments.count > 1 ? segments[0].url : nil, at: r, plus: Array(segments.dropLast()))
         case .separator(let i):
@@ -144,6 +146,41 @@ final class BreadcrumbView: HoverView {
     override func menu(for event: NSEvent) -> NSMenu? {
         guard let url = folder(at: event) else { return nil }
         return folderMenu?(url)
+    }
+
+    /// The icon at the start of the path: a pop-up of Home and every drive macOS has mounted (disks,
+    /// USB sticks and disc images, network shares), the one this path is on checked, then
+    /// "Connect to Server…" for a share that is not mounted yet.
+    func popVolumes(at r: NSRect) {
+        let menu = NSMenu()
+        let home = ClosureMenuItem(title: String(localized: "Home")) { [weak self] in self?.onHome?() }
+        home.image = Icons.menu("house")
+        menu.addItem(home)
+        let here = segments.first?.url.standardizedFileURL.path
+        let volumes = HomeView.volumes()
+        for (icon, title) in [("hard-drive", String(localized: "Drives")), ("usb", String(localized: "External drives")), ("network", String(localized: "Network"))] {
+            let group = volumes.filter { $0.icon == icon }
+            guard !group.isEmpty else { continue }
+            menu.addItem(.separator())
+            menu.addItem(NSMenuItem.sectionHeader(title: title))
+            for v in group {
+                let item = ClosureMenuItem(title: v.title) { [weak self] in self?.onNavigate?(v.url) }
+                if !v.detail.isEmpty {
+                    let t = NSMutableAttributedString(string: v.title, attributes: [.font: NSFont.menuFont(ofSize: 0)])
+                    t.append(NSAttributedString(
+                        string: "   " + v.detail, attributes: [.font: NSFont.menuFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]))
+                    item.attributedTitle = t
+                }
+                item.image = Icons.menu(v.icon)
+                item.state = v.url.standardizedFileURL.path == here ? .on : .off
+                menu.addItem(item)
+            }
+        }
+        menu.addItem(.separator())
+        let connect = ClosureMenuItem(title: String(localized: "Connect to Server…")) { [weak self] in self?.onConnectToServer?() }
+        connect.image = Icons.menu("network")
+        menu.addItem(connect)
+        menu.popUp(positioning: nil, at: NSPoint(x: r.minX, y: r.maxY + 4), in: self)
     }
 
     /// The folders in `url` as a menu under `r` (listed off the main thread).

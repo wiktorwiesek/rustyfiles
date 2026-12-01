@@ -47,6 +47,15 @@ choose Settings › Appearance › Background material › Solid to see a theme'
 A ready example: [`docs/themes/Solarized`](themes/Solarized/theme.toml) holds Solarized Dark and Light. Copy the
 `Solarized` folder into the themes folder and pick it.
 
+## On macOS
+
+The Mac app reads the same `theme.toml` files from `~/Library/Application Support/rustyfiles/themes/<name>/`
+(Settings › Themes › Open the themes folder). Four themes come with the app: Solarized, Nord, High contrast
+and Polar Night (dark only). Settings › Themes also has an editor: it makes a copy of a theme, or a new one, one
+colour at a time with the whole app showing the changes, and saves it as `<name>/theme.toml`. A theme with only a
+`[dark]` or only a `[light]` table switches the window to that look. The Mac has no icon folders yet: `icons\` is
+ignored there.
+
 ## Icons: `icons\`
 
 Pictures in `.svg`, `.png` or `.ico`, named for what they stand for:

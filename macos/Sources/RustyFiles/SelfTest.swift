@@ -6,7 +6,7 @@ import AppKit
 enum SelfTest {
     private static var failures = 0
 
-    private static func check(_ ok: Bool, _ what: String) {
+    static func check(_ ok: Bool, _ what: String) {
         print((ok ? "PASS " : "FAIL ") + what)
         if !ok { failures += 1 }
     }
@@ -153,7 +153,7 @@ enum SelfTest {
                             ArchiveDrag.current = nil
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                                 check(fm.fileExists(atPath: d.appendingPathComponent("inner/note.txt").path), "a folder dragged out of an archive arrives whole")
-                                unreadable(root) { links(root) { finish(root) } }
+                                unreadable(root) { links(root) { windowChecks(root) { finish(root) } } }
                             }
                         }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
