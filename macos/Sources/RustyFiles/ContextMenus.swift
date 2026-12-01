@@ -178,6 +178,7 @@ enum MenuActions {
                     if !all { tags.append(name) }
                     try? (u as NSURL).setResourceValue(tags, forKey: .tagNamesKey)
                 }
+                TagStore.edited()
             }
             item.image = TagStore.dot(TagStore.color(tag.color))
         }

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 /// Folders that are one item to the user: they are found, not walked into.
 const PACKAGES: &[&str] = &["app", "bundle", "framework", "photoslibrary", "musiclibrary", "tvlibrary", "plugin", "kext", "xcarchive", "pkg", "rtfd", "pages", "numbers", "key", "imovielibrary", "fcpbundle"];
 
-/// The most hits a search keeps.
+/// The most hits that wait to be taken; the walk pauses when this many do.
 const MAX_HITS: usize = 50_000;
 
 /// What a typed query asks for: see namequery (words, a * / ? pattern, ext:, kind:).
@@ -122,11 +122,20 @@ impl Walk {
             }
         }
         if !found.is_empty() {
-            let mut hits = self.hits.lock().unwrap();
-            if hits.len() < MAX_HITS {
-                hits.extend(found);
-            } else {
-                self.cancelled.store(true, Ordering::Relaxed);
+            // the buffer holds what the caller has not taken yet: when it is full the walk waits for
+            // the caller (a match-all search finds names faster than they are taken) instead of
+            // dropping hits; the caller decides how many hits it keeps
+            loop {
+                if self.cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut hits = self.hits.lock().unwrap();
+                if hits.len() < MAX_HITS {
+                    hits.extend(found);
+                    break;
+                }
+                drop(hits);
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
         use rayon::prelude::*;
