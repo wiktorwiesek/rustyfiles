@@ -159,7 +159,11 @@ enum RenameSelfTest {
         defaults.set(garbage, forKey: "renamePresets")
         store.save(name: "Y", rules: [tail])
         check(defaults.data(forKey: "renamePresets.unreadable") == garbage && defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix("renamePresets.unreadable.") }.count == 1, "a second bad value does not replace the first backup")
+        // the suite leaves nothing behind: the domain, and the plist cfprefsd may still write for it
         defaults.removePersistentDomain(forName: suite)
+        defaults.synchronize()
+        let plist = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Preferences/\(suite).plist")
+        try? fm.removeItem(at: plist)
 
         // metadata of a real picture (EXIF made here), read the way the window reads it
         let dir = root.appendingPathComponent("rename")
