@@ -385,7 +385,7 @@ final class CommandPalette: NSObject, NSTextFieldDelegate, NSTableViewDataSource
     }
 }
 
-private final class PalettePanel: NSPanel {
+final class PalettePanel: NSPanel {
     var onResign: (() -> Void)?
     override var canBecomeKey: Bool { true }
     override func resignKey() {
@@ -395,7 +395,7 @@ private final class PalettePanel: NSPanel {
 }
 
 /// The palette's glass card.
-private final class PaletteBackground: NSView {
+final class PaletteBackground: NSView {
     private let glass = NSGlassEffectView()
 
     override init(frame: NSRect) {

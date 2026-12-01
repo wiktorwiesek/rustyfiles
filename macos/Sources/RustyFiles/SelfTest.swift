@@ -26,6 +26,7 @@ enum SelfTest {
         try? Data(repeating: 7, count: 3_000_000).write(to: a.appendingPathComponent("big.bin"))
         try? "hello".write(to: a.appendingPathComponent("folder/inner/note.txt"), atomically: true, encoding: .utf8)
         let um = FileUndo.shared.manager
+        SelectSearchTest.run(check)
 
         let tileItem = TileItem()
         tileItem.tile.hoverPoint = NSPoint(x: 10, y: 10)
@@ -153,7 +154,7 @@ enum SelfTest {
                             ArchiveDrag.current = nil
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                                 check(fm.fileExists(atPath: d.appendingPathComponent("inner/note.txt").path), "a folder dragged out of an archive arrives whole")
-                                unreadable(root) { links(root) { finish(root) } }
+                                unreadable(root) { links(root) { SelectSearchTest.runSpotlight(check) { finish(root) } } }
                             }
                         }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {

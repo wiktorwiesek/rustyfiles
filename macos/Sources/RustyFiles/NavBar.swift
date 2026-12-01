@@ -197,14 +197,23 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
     let field = NSTextField()
     let commandButton = IconButton(icon: "square-chevron-right", size: NSSize(width: 28, height: 28), iconSize: 15, tooltip: String(localized: "Go to a path"))
     let searchButton = IconButton(icon: "search", size: NSSize(width: 28, height: 28), iconSize: 15, tooltip: String(localized: "Filter this folder"))
+    /// Search options (engine, what to match, subfolders, kind, extension, tags); shown while the filter is.
+    let optionsButton = IconButton(icon: "sliders-horizontal", size: NSSize(width: 28, height: 28), iconSize: 15, tooltip: String(localized: "Search options"))
     private let divider = Divider()
 
     private(set) var mode: Mode = .breadcrumb
     var currentPath = ""
     var onSubmitPath: ((String) -> Void)?
     var onFilter: ((String) -> Void)?
+    var onOptions: ((IconButton) -> Void)?
     /// Enter in the filter: the folder and every folder under it are searched.
     var onSearch: ((String) -> Void)?
+    /// The filter was opened: a new search starts with no criteria.
+    var onBeginSearch: (() -> Void)?
+    /// What the field says it will do on Enter, which depends on the search options.
+    var searchHint: () -> String = { String(localized: "Filter by name · Enter searches subfolders") }
+    /// Whether Enter searches with nothing typed (criteria are set).
+    var searchWithoutText: () -> Bool = { false }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -224,8 +233,11 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
             guard let self else { return }
             self.mode == .filter ? self.end() : self.begin(.filter)
         }
+        optionsButton.tint = { $0.textSecondary }
+        optionsButton.isHidden = true
+        optionsButton.action = { [weak self] b in self?.onOptions?(b) }
         breadcrumb.onEmptyClick = { [weak self] in self?.begin(.path) }
-        [breadcrumb, field, divider, commandButton, searchButton].forEach(addSubview)
+        [breadcrumb, field, divider, commandButton, searchButton, optionsButton].forEach(addSubview)
     }
 
     @available(*, unavailable)
@@ -244,8 +256,13 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
         right -= 28 + 4
         divider.frame = NSRect(x: right - 1, y: (h - 18) / 2, width: 1, height: 18)
         right -= 1 + 4 + 4
-        let content = NSRect(x: 8, y: 0, width: max(right - 8, 0), height: h)
+        var content = NSRect(x: 8, y: 0, width: max(right - 8, 0), height: h)
         breadcrumb.frame = content
+        // the options button sits at the end of the field
+        if mode == .filter {
+            optionsButton.frame = NSRect(x: content.maxX - 28, y: (h - 28) / 2, width: 28, height: 28)
+            content.size.width = max(content.width - 32, 0)
+        }
         let fh: CGFloat = 20
         field.frame = NSRect(x: content.minX + 4, y: (h - fh) / 2, width: content.width - 4, height: fh)
     }
@@ -272,13 +289,16 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
         field.isHidden = false
         searchButton.isOn = m == .filter
         commandButton.isOn = m == .path
+        optionsButton.isHidden = m != .filter
         if m == .path {
             field.placeholderString = nil
             field.stringValue = currentPath
         } else {
-            field.placeholderString = String(localized: "Filter by name · Enter searches subfolders")
+            onBeginSearch?()
+            field.placeholderString = searchHint()
             field.stringValue = ""
         }
+        needsLayout = true
         window?.makeFirstResponder(field)
         field.currentEditor()?.selectAll(nil)
         needsDisplay = true
@@ -292,7 +312,14 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
         breadcrumb.isHidden = false
         searchButton.isOn = false
         commandButton.isOn = false
+        optionsButton.isHidden = true
         needsDisplay = true
+    }
+
+    /// The options changed: the field says what Enter does now.
+    func refreshHint() {
+        guard mode == .filter else { return }
+        field.placeholderString = searchHint()
     }
 
     func controlTextDidChange(_ note: Notification) {
@@ -309,7 +336,7 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
             } else {
                 // Enter in the filter searches the subfolders too (Location::Search)
                 let text = field.stringValue
-                guard !text.trimmingCharacters(in: .whitespaces).isEmpty else {
+                guard !text.trimmingCharacters(in: .whitespaces).isEmpty || searchWithoutText() else {
                     window?.makeFirstResponder(nil)
                     return true
                 }

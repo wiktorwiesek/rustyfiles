@@ -14,7 +14,9 @@ final class BrowserTab {
     var scrollY: CGFloat?
     var loadID = 0
     /// A search's walk and what it has found so far.
-    var search: SearchJob?
+    var search: SearchRunning?
+    /// What the running search was asked, for checking what it finds.
+    var searchPlan: SearchPlan?
     /// The disk usage walk of a disk usage tab.
     var disk: DiskScan?
     /// Dual pane (workspace.rs `Tab.right`): the right pane's own place and history.
@@ -39,11 +41,11 @@ final class BrowserTab {
 
     /// A search (rustyfiles:search?root=…&q=…, Location::Search on Windows): names matching
     /// `query` in `root` and every folder under it.
-    static func searchURL(root: URL, query: String) -> URL {
+    static func searchURL(root: URL, query: String, options: SearchOptions = SearchOptions()) -> URL {
         var c = URLComponents()
         c.scheme = "rustyfiles"
         c.path = "search"
-        c.queryItems = [URLQueryItem(name: "root", value: root.path), URLQueryItem(name: "q", value: query)]
+        c.queryItems = [URLQueryItem(name: "root", value: root.path), URLQueryItem(name: "q", value: query)] + options.queryItems
         return c.url!
     }
 
@@ -63,11 +65,16 @@ final class BrowserTab {
         return URL(fileURLWithPath: root)
     }
 
-    var searchSpec: (root: URL, query: String)? {
+    var searchSpec: (root: URL, query: String, options: SearchOptions)? {
         guard url.scheme == "rustyfiles", let c = URLComponents(url: url, resolvingAgainstBaseURL: false), c.path == "search",
             let root = c.queryItems?.first(where: { $0.name == "root" })?.value, let q = c.queryItems?.first(where: { $0.name == "q" })?.value
         else { return nil }
-        return (URL(fileURLWithPath: root), q)
+        return (URL(fileURLWithPath: root), q, SearchOptions(items: c.queryItems ?? []))
+    }
+
+    /// What names a search: its text, or the criteria when it has none.
+    static func searchLabel(_ s: (root: URL, query: String, options: SearchOptions)) -> String {
+        s.query.isEmpty ? s.options.summary : s.query
     }
 
     var info: TabInfo {
@@ -75,7 +82,7 @@ final class BrowserTab {
         if isHome { return TabInfo(title: String(localized: "Home"), icon: "house") }
         if let tag = tagName { return TabInfo(title: tag, icon: "tag") }
         if let s = smartFolder { return TabInfo(title: s.deletingPathExtension().lastPathComponent, icon: "folder-search") }
-        if let s = searchSpec { return TabInfo(title: "“\(s.query)”", icon: "search") }
+        if let s = searchSpec { return TabInfo(title: "“\(Self.searchLabel(s))”", icon: "search") }
         if let r = diskRoot { return TabInfo(title: String(localized: "Disk usage — \(FileManager.default.displayName(atPath: r.path))"), icon: "chart-pie") }
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.standardizedFileURL
@@ -140,7 +147,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     private var frameView: FlippedView?
     private var backdrop: NSView?
     private let titleBar = TitleBarView()
-    private let navBar = NavBarView()
+    let navBar = NavBarView()
     private let sidebar = SidebarView()
     private let handle = SidebarResizeHandle()
     private let paneDivider = PaneDivider()
@@ -384,6 +391,10 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         }
         omni.onSubmitPath = { [weak self] text in self?.submitPath(text) }
         omni.onSearch = { [weak self] text in self?.runSearch(text) }
+        omni.onOptions = { [weak self] button in self?.showSearchOptions(from: button) }
+        omni.onBeginSearch = { [weak self] in self?.beginSearchSession() }
+        omni.searchHint = { [weak self] in self?.searchHint ?? "" }
+        omni.searchWithoutText = { [weak self] in self?.searchOptions.hasCriteria ?? false }
         omni.onFilter = { [weak self] text in
             self?.list.filter = text
             self?.list.commandBar.filter.isOn = !text.isEmpty
@@ -643,6 +654,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     }
 
     @objc func showCommandPalette(_ sender: Any?) { CommandPalette.show(.all, over: self) }
+
+    /// Edit › Quick Select…: select, add or remove the items of the active pane by name, pattern, extension or tag.
+    @objc func quickSelect(_ sender: Any?) { QuickSelectPanel.show(over: self) }
     @objc func showFolderHistory(_ sender: Any?) { CommandPalette.show(.folders, over: self) }
     @objc func searchTabs(_ sender: Any?) { CommandPalette.show(.tabs, over: self) }
 
@@ -899,21 +913,40 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     // MARK: search (Location::Search)
 
-    /// Searches from the filter box: Enter looks through the folder and every folder under it.
+    /// What the search field is set up to do (Search options): the remembered engine, scope and
+    /// subfolders, and the criteria chosen since the field was opened.
+    var searchOptions = SearchOptions.remembered
+
+    /// Searches from the filter box: Enter looks through the folder and every folder under it
+    /// (or the folder only, by the search options); a text is not needed when criteria are set.
     func runSearch(_ query: String) {
         let q = query.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { return }
+        guard !q.isEmpty || searchOptions.hasCriteria else { return }
         let root = tab.searchSpec?.root ?? (tab.url.isFileURL ? tab.url : FileManager.default.homeDirectoryForCurrentUser)
-        navigate(to: BrowserTab.searchURL(root: root, query: q))
+        navigate(to: BrowserTab.searchURL(root: root, query: q, options: searchOptions.normalized))
     }
 
-    /// Starts the walk and shows what it finds as it finds it (four times a second).
-    private func startSearch(_ t: BrowserTab, _ spec: (root: URL, query: String), id: Int) {
+    /// Starts the search and shows what it finds as it finds it (four times a second).
+    private func startSearch(_ t: BrowserTab, _ spec: (root: URL, query: String, options: SearchOptions), id: Int) {
         t.search?.cancel()
         t.searchHits = []
         t.searchDone = false
         let pl = listFor(t) ?? list
-        let job = SearchJob.start(root: spec.root.path, query: spec.query, includeHidden: pl.showHidden)
+        let plan = SearchPlan(text: spec.query, options: spec.options)
+        t.searchPlan = plan
+        let job: SearchRunning
+        if plan.options.engine == .spotlight {
+            guard let query = plan.spotlightQuery else {
+                t.search = nil
+                t.folder = nil
+                t.error = String(localized: "Type what to look for, or choose a kind, an extension or a tag in the search options.")
+                refreshPane(t)
+                return
+            }
+            job = SpotlightJob(root: spec.root, query: query, subfolders: plan.options.subfolders, includeHidden: pl.showHidden)
+        } else {
+            job = SearchJob.start(root: spec.root.path, query: plan.terms.rustText, includeHidden: pl.showHidden, subfolders: plan.options.subfolders)
+        }
         t.search = job
         if t.folder == nil || t.searchHits.isEmpty {
             t.folder = Folder.gathered(label: t.url.absoluteString, paths: [], column: pl.sortKey.sort, ascending: pl.ascending, foldersFirst: pl.foldersFirst, showHidden: pl.showHidden)
@@ -925,14 +958,39 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     private func pollSearch(_ t: BrowserTab, id: Int, shown: Int) {
         guard t.loadID == id, let job = t.search else { return }
-        let fresh = job.take()
+        // done first: what the walk adds before it says so is then in what `take` returns
         let done = job.isDone()
+        let fresh = job.take()
+        // tags and folders the Rust walk can't tell are checked on the disk, off the main thread
+        if let plan = t.searchPlan, plan.needsHitCheck, plan.options.engine == .rustyfiles, !fresh.isEmpty {
+            Task.detached(priority: .userInitiated) {
+                let kept = plan.checked(fresh)
+                await MainActor.run { [weak self] in self?.applySearch(t, id: id, fresh: kept, done: done, shown: shown) }
+            }
+        } else {
+            applySearch(t, id: id, fresh: fresh, done: done, shown: shown)
+        }
+    }
+
+    private func applySearch(_ t: BrowserTab, id: Int, fresh: [String], done: Bool, shown: Int) {
+        guard t.loadID == id, let job = t.search else { return }
         t.searchHits += fresh
         let count = t.searchHits.count
+        if done, count == 0, let spotlight = job as? SpotlightJob, spotlight.notIndexed {
+            t.folder = nil
+            t.error = String(localized: "Spotlight doesn’t index “\(spotlight.root)”, so it can’t search there. Choose the rustyfiles engine in the search options to look through it.")
+            t.searchDone = true
+            listFor(t)?.status.performance = ""
+            refreshPane(t)
+            return
+        }
+        let engineName = job is SpotlightJob ? "Spotlight" : ""
         if let l = listFor(t) {
             l.status.performance = done
-                ? String(localized: "Search finished · \(count.formatted()) found")
-                : String(localized: "Searching… \(count.formatted()) found in \(Int(job.foldersSeen()).formatted()) folders")
+                ? (engineName.isEmpty ? String(localized: "Search finished · \(count.formatted()) found") : String(localized: "Spotlight search finished · \(count.formatted()) found"))
+                : (engineName.isEmpty
+                    ? String(localized: "Searching… \(count.formatted()) found in \(Int(job.foldersSeen()).formatted()) folders")
+                    : String(localized: "Searching with Spotlight… \(count.formatted()) found"))
         }
         if count != shown || done {
             let paths = t.searchHits, label = t.url.absoluteString
@@ -1061,7 +1119,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             navBar.omnibar.breadcrumb.segments = BreadcrumbView.segments(for: r) + [BreadcrumbView.Segment(title: String(localized: "Disk usage"), url: tab.url)]
         } else if let s = tab.searchSpec {
             // the folder searched, then the search
-            navBar.omnibar.breadcrumb.segments = BreadcrumbView.segments(for: s.root) + [BreadcrumbView.Segment(title: String(localized: "Search: “\(s.query)”"), url: tab.url)]
+            navBar.omnibar.breadcrumb.segments = BreadcrumbView.segments(for: s.root) + [BreadcrumbView.Segment(title: String(localized: "Search: “\(BrowserTab.searchLabel(s))”"), url: tab.url)]
         } else {
             navBar.omnibar.breadcrumb.segments = BreadcrumbView.segments(for: tab.url)
         }
@@ -1304,6 +1362,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         case #selector(copyToOtherPane(_:)), #selector(moveToOtherPane(_:)): return dual && selected && list.archiveIsNil && otherPaneURL != nil
         case #selector(switchPane(_:)): return dual
         case #selector(newFolder(_:)): return list.folder != nil
+        case #selector(quickSelect(_:)): return list.folder != nil
         case #selector(selectNextTab(_:)), #selector(selectPreviousTab(_:)): return tabs.count > 1
         case #selector(reopenClosedTab(_:)): return !closedTabs.isEmpty
         case #selector(showDetails(_:)):
