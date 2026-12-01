@@ -290,10 +290,8 @@ final class Transfer: @unchecked Sendable {
             }
         }
         if wait {
-            TransferQueue.enqueue(card, begin: begin) {
-                finished([])
-                ended?(Summary(cancelled: true))
-            }
+            // cancelled before it started: nothing happened, so nothing is selected or cleared
+            TransferQueue.enqueue(card, begin: begin) { ended?(Summary(cancelled: true)) }
         } else {
             begin()
         }
@@ -421,6 +419,11 @@ final class Transfer: @unchecked Sendable {
         if Self.exists(target) {
             switch try settle(src, target) {
             case .skip:
+                // a move leaves it where it is, and says so
+                if kind == .move {
+                    let name = src.lastPathComponent
+                    skipped.append(Skipped(url: src, reason: String(localized: "“\(name)” was not moved: the name is already taken")))
+                }
                 skipWork(src, top: top)
                 return
             case .keepBoth:
@@ -460,14 +463,11 @@ final class Transfer: @unchecked Sendable {
         do {
             arrived = try bring(src, to: target, top: top, covered: covered)
         } catch {
-            // stopped: what was replaced goes back if its place is free, or the undo will do it
-            if let trashed {
-                if Self.exists(target) { undo.insert(.moves([(from: trashed, to: target)]), at: mark) } else { try? fm.moveItem(at: trashed, to: target) }
-            }
+            if let trashed { restoreReplaced(trashed, to: target, at: mark) }
             throw error
         }
         if !arrived {
-            if let trashed { try? fm.moveItem(at: trashed, to: target) }
+            if let trashed { restoreReplaced(trashed, to: target, at: mark) }
             skipWork(src, top: top)
             return
         }
@@ -479,6 +479,22 @@ final class Transfer: @unchecked Sendable {
                 if let card = currentCard { report(card) }
             }
         }
+    }
+
+    /// The new item did not arrive: what it replaced goes back from the Trash. When that is not possible (its place is
+    /// taken, or the move failed) it says so, and the undo brings it back (taking away what is in the way first).
+    private func restoreReplaced(_ trashed: URL, to target: URL, at mark: Int) {
+        if !Self.exists(target) {
+            do {
+                try FileManager.default.moveItem(at: trashed, to: target)
+                return
+            } catch {
+                Log.record(.error, String(localized: "“\(target.lastPathComponent)” could not be put back from the Trash: \(error.localizedDescription)"))
+            }
+        } else {
+            Log.record(.error, String(localized: "“\(target.lastPathComponent)” could not be put back from the Trash: something is in its place"))
+        }
+        undo.insert(contentsOf: [.moves([(from: trashed, to: target)]), .trash([target])], at: mark)
     }
 
     /// What a taken name turns into once the user (or an earlier "Apply to all") has answered.
@@ -514,40 +530,93 @@ final class Transfer: @unchecked Sendable {
         }
         if Self.isFolder(src) { return try copyFolder(src, to: target, covered: covered) }
         let before = done
-        guard try attempt(src, {
-            // (a retry starts from nothing: what an earlier try left is gone)
-            Self.discard(target)
-            do { try self.copyOne(src, to: target, tree: false) } catch { self.done = before; throw error }
-        }) else {
-            Self.discard(target)
+        let copied: Bool
+        do {
+            copied = try attempt(src, {
+                // (a retry starts from nothing: what an earlier try left is gone)
+                self.removeCopy(target)
+                do {
+                    try self.copyOne(src, to: target, tree: false)
+                    Self.afterCopy?(self, target)
+                    // (whatever "Check copies" says: the source goes only when its copy is there, its size the same)
+                    if self.kind == .move, !Self.same(src, target, full: false) {
+                        throw ItemFailure(url: src, message: String(localized: "The copy of “\(src.lastPathComponent)” does not match the original."))
+                    }
+                } catch {
+                    self.done = before
+                    throw error
+                }
+            })
+        } catch {
+            // stopped: the source is whole and no half-made copy stays
+            removeCopy(target)
+            throw error
+        }
+        guard copied else {
+            removeCopy(target)
             return false
         }
         return try finish(src, target, before: before, covered: covered)
     }
 
-    /// A copy that is whole: a copy stays (and is undone by trashing it), a move now deletes its source
-    /// once it is sure the copy matches. False when that failed and the item was skipped.
+    /// A copy that is whole: a copy stays (and is undone by trashing it), a move now deletes its source.
+    /// False when that failed and the item was skipped.
     private func finish(_ src: URL, _ target: URL, before: UInt64, covered: Bool) throws -> Bool {
         guard kind == .move else {
             if !covered { undo.append(.trash([target])) }
             return true
         }
-        let ok = try attempt(src) {
-            // (whatever "Check copies" says: the source goes only when every file of it is at the destination, its size the same)
-            guard Self.same(src, target, full: false) else {
-                throw ItemFailure(url: src, message: String(localized: "The copy of “\(src.lastPathComponent)” does not match the original."))
-            }
-            try FileManager.default.removeItem(at: src)
+        let removed: Bool
+        do {
+            removed = try attempt(src) { try FileManager.default.removeItem(at: src) }
+        } catch {
+            // stopped before the source went (a file goes whole or not at all): it stays, and so does nothing of it at the destination
+            removeCopy(target)
+            throw error
         }
-        if !ok {
-            // the item stays where it was, and so does nothing of it at the destination
-            Self.discard(target)
+        if !removed {
+            removeCopy(target)
             done = before
             return false
         }
         undo.append(.moves([(from: target, to: src)]))
         return true
     }
+
+    /// Takes away a copy this transfer made (or an earlier try left) at `url`. A copy of a locked or read-only item is
+    /// unlocked first. If it still can't go, that is logged and the undo trashes it, so it is never left unaccounted for.
+    private func removeCopy(_ url: URL) {
+        guard Self.exists(url) else { return }
+        let fm = FileManager.default
+        if (try? fm.removeItem(at: url)) != nil { return }
+        Self.unlock(url)
+        do {
+            try fm.removeItem(at: url)
+        } catch {
+            Log.record(.error, String(localized: "“\(url.lastPathComponent)” could not be removed: \(error.localizedDescription)"))
+            undo.append(.trash([url]))
+        }
+    }
+
+    /// Everything inside `url`, as paths relative to it (links are listed, not followed).
+    private static func relativePaths(_ url: URL) -> [String] {
+        (FileManager.default.enumerator(atPath: url.path)?.allObjects as? [String]) ?? []
+    }
+
+    /// Makes `url` and everything in it deletable: folders writable, immutable flags off (a copy's own, never the source's).
+    private static func unlock(_ url: URL) {
+        func open(_ path: String) {
+            var st = stat()
+            guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) != S_IFLNK else { return }
+            if (st.st_mode & S_IFMT) == S_IFDIR { chmod(path, st.st_mode | 0o700) }
+            if st.st_flags & UInt32(UF_IMMUTABLE | UF_APPEND) != 0 { lchflags(path, st.st_flags & ~UInt32(UF_IMMUTABLE | UF_APPEND)) }
+        }
+        open(url.path)
+        for rel in relativePaths(url) { open(url.appendingPathComponent(rel).path) }
+    }
+
+    /// Development aid (self-test): called after a file or folder is copied, before it is checked and its source removed.
+    nonisolated(unsafe) static var afterCopy: ((Transfer, URL) -> Void)?
 
     /// A folder to another disk: copied whole in one go (a clone on APFS) when that works. When anything in it
     /// fails, what was written is removed and the folder goes in item by item, where each failure is asked.
@@ -556,6 +625,7 @@ final class Transfer: @unchecked Sendable {
         var whole = false
         do {
             try copyOne(src, to: target, tree: true)
+            Self.afterCopy?(self, target)
             whole = kind == .copy || Self.same(src, target, full: false)
         } catch is ItemFailure {
             whole = false
@@ -565,17 +635,51 @@ final class Transfer: @unchecked Sendable {
                 if !covered { undo.append(.trash([target])) }
                 return true
             }
-            guard try attempt(src, { try FileManager.default.removeItem(at: src) }) else {
-                try? FileManager.default.removeItem(at: target)
-                done = before
-                return false
-            }
-            undo.append(.moves([(from: target, to: src)]))
+            try removeSource(src, target: target)
             return true
         }
-        try? FileManager.default.removeItem(at: target)
+        removeCopy(target)
         done = before
         return try walk(src, into: target, created: true, covered: covered)
+    }
+
+    /// The source of a moved folder, once its whole copy is checked: its files go one by one, each failure asked
+    /// (Skip keeps that file in the source). The copy at the destination is never removed from here on, so whatever
+    /// the source has lost is there; only when nothing of the source has gone yet is the copy taken away on a stop.
+    private func removeSource(_ src: URL, target: URL) throws {
+        let fm = FileManager.default
+        var files: [String] = [], folders: [String] = []
+        for rel in Self.relativePaths(src) {
+            if Self.isFolder(src.appendingPathComponent(rel)) { folders.append(rel) } else { files.append(rel) }
+        }
+        var gone: [String] = []
+        var kept = 0
+        func movedBack() -> [(from: URL, to: URL)] {
+            gone.map { (from: target.appendingPathComponent($0), to: src.appendingPathComponent($0)) }
+        }
+        do {
+            for rel in files {
+                let file = src.appendingPathComponent(rel)
+                if try attempt(file, { try fm.removeItem(at: file) }) { gone.append(rel) } else { kept += 1 }
+            }
+        } catch {
+            if gone.isEmpty {
+                removeCopy(target)
+            } else {
+                undo.append(.trash([target]))
+                undo.append(.moves(movedBack()))
+            }
+            throw error
+        }
+        for rel in folders.sorted(by: { $0.count > $1.count }) { rmdir(src.appendingPathComponent(rel).path) }
+        rmdir(src.path)
+        if kept == 0 {
+            undo.append(.moves([(from: target, to: src)]))
+        } else {
+            // what stayed is in both places: undone, the files go back and the destination folder, now holding only copies, goes to the Trash
+            undo.append(.trash([target]))
+            if !gone.isEmpty { undo.append(.moves(movedBack())) }
+        }
     }
 
     /// A folder item by item: made in the destination when it is new, then everything in it brought over
@@ -641,11 +745,6 @@ final class Transfer: @unchecked Sendable {
             total -= min(total, Self.size(of: src))
         }
         if let card = currentCard { report(card) }
-    }
-
-    /// Takes away what is at `url`: an earlier try's half-written file, or a folder (only if empty: what is in it arrived).
-    private static func discard(_ url: URL) {
-        if isFolder(url) { rmdir(url.path) } else { unlink(url.path) }
     }
 
     // MARK: copying with progress
@@ -721,7 +820,7 @@ final class Transfer: @unchecked Sendable {
         let rc = copyfile(src.path, dst.path, state, limit > 0 ? flags & ~copyfile_flags_t(COPYFILE_CLONE) : flags)
         let code = errno
         if cancelled {
-            try? FileManager.default.removeItem(at: dst)
+            removeCopy(dst)
             throw Halt.cancel
         }
         // An item copyfile could not copy ends this copy (the callback says COPYFILE_QUIT): a move must never go on to remove a
@@ -764,9 +863,9 @@ final class Transfer: @unchecked Sendable {
                 guard link else { return false }
                 continue
             }
-            let vx = try? x.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            let vy = try? y.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            guard let vx, let vy, vx.fileSize == vy.fileSize else { return false }
+            // (read fresh: a URL remembers the size it was first asked for, and a copy checked against that proves nothing)
+            let vx = ItemInfo.read(x), vy = ItemInfo.read(y)
+            guard vx.size != nil, vx.size == vy.size else { return false }
             if full {
                 guard let hx = try? FileHandle(forReadingFrom: x), let hy = try? FileHandle(forReadingFrom: y) else { return false }
                 defer { try? hx.close(); try? hy.close() }
@@ -775,7 +874,7 @@ final class Transfer: @unchecked Sendable {
                     if dx != dy { return false }
                     if dx.isEmpty { break }
                 }
-            } else if let mx = vx.contentModificationDate, let my = vy.contentModificationDate, abs(mx.timeIntervalSince(my)) > 2 {
+            } else if let mx = vx.modified, let my = vy.modified, abs(mx.timeIntervalSince(my)) > 2 {
                 return false
             }
         }

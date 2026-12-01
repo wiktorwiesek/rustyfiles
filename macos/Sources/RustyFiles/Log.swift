@@ -189,8 +189,18 @@ final class LogContent: FlippedView {
         reload()
     }
 
+    /// A burst of entries (thousands of skipped files) reloads the list once in a while, not once each.
+    private var reloadScheduled = false
+
     @objc private func logChanged() {
-        if window?.isVisible == true { reload() }
+        guard window?.isVisible == true, !reloadScheduled else { return }
+        reloadScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            MainActor.assumeIsolated {
+                self?.reloadScheduled = false
+                self?.reload()
+            }
+        }
     }
 
     override func layout() {

@@ -515,10 +515,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         l.onGoUp = pane { $0.goUp(nil) }
         l.shelfPane.onTransfer = { [weak self] kind, urls in
             guard let self, let dest = l.url, dest.isFileURL, !urls.isEmpty else { return }
-            Transfer(kind, urls, into: dest).start(window: self.window) { _ in
-                // moved items have left their places: the shelf is done with them
-                if kind == .move { ShelfStore.clear() }
-            }
+            Transfer(kind, urls, into: dest).start(window: self.window, finished: { _ in }, ended: { summary in
+                // moved items have left their places: the shelf is done with them, unless something stayed
+                // (skipped, stopped, or never started)
+                if kind == .move, summary.skipped.isEmpty, summary.failure == nil, !summary.cancelled { ShelfStore.clear() }
+            })
         }
         l.shelfPane.onReveal = { url in pane { $0.navigate(to: url.deletingLastPathComponent(), selecting: url.lastPathComponent) }() }
         l.onDiskUsage = { url in pane { $0.navigate(to: BrowserTab.diskUsageURL(url)) }() }
