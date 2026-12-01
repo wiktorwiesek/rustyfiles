@@ -1279,5 +1279,6 @@
 "%lld items could not be put back because something is already in their place.": "Nie udało się przywrócić elementów (%lld), bo w ich miejscu coś już jest.",
 "They stay in the Trash.": "Zostają w Koszu.",
 "Nothing was renamed.": "Nic nie zostało zmienione.",
-"Some items could not be put back under their old names; ⌘Z puts them back.": "Nie wszystkie elementy udało się przywrócić do starych nazw; ⌘Z je przywróci."
+"Some items could not be put back under their old names; ⌘Z puts them back.": "Nie wszystkie elementy udało się przywrócić do starych nazw; ⌘Z je przywróci.",
+"Reading tags…": "Wczytywanie tagów…"
 }
