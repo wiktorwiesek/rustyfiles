@@ -694,7 +694,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     /// How the window stands now, for a saved session.
     var windowLayout: WindowLayout {
-        WindowLayout(frame: window.map { NSStringFromRect($0.frame) }, paneShare: Double(paneShare),
+        WindowLayout(frame: window.map { NSStringFromRect($0.frame) }, paneShare: Double(AppSettings.paneShare(AppSettings.paneArrangement)),
                      sidebarWidth: Double(sidebarWidth), sidebarShown: sidebarShown)
     }
 
@@ -708,7 +708,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
                 window.setFrame(frame, display: true)
             }
         }
-        if let share = layout.paneShare, share > 0.1, share < 0.9 { paneShare = CGFloat(share) }
+        if let share = layout.paneShare, share > 0.1, share < 0.9 { AppSettings.setPaneShare(CGFloat(share), AppSettings.paneArrangement) }
         if let w = layout.sidebarWidth, w > 0 { sidebarWidth = CGFloat(w) }
         if let shown = layout.sidebarShown { sidebarShown = shown }
         root.needsLayout = true
