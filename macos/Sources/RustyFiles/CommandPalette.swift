@@ -83,6 +83,8 @@ struct PaletteEntry {
     let detail: String
     let icon: String
     let hint: String
+    /// A picture in place of the icon (an app's, for "Open with").
+    var image: NSImage? = nil
     let run: @MainActor () -> Void
 }
 
@@ -141,19 +143,84 @@ final class CommandPalette: NSObject, NSTextFieldDelegate, NSTableViewDataSource
         case .folders:
             return folderEntries()
         case .all:
-            return commandEntries() + (AppSettings.paletteFolderHistory ? folderEntries() : [])
+            return commandEntries() + openWithEntries() + sessionEntries() + favoriteEntries() + (AppSettings.paletteFolderHistory ? folderEntries(skippingFavorites: true) : [])
         }
     }
 
-    private func folderEntries() -> [PaletteEntry] {
+    private func folderEntries(skippingFavorites: Bool = false) -> [PaletteEntry] {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return FolderHistory.folders.map { e in
+        let favorites = skippingFavorites ? Set(FavoritesStore.shared.urls.map { $0.standardizedFileURL.path }) : []
+        return FolderHistory.folders.filter { !favorites.contains($0.path) }.map { e in
             let url = URL(fileURLWithPath: e.path)
             let shown = e.path.hasPrefix(home) ? "~" + e.path.dropFirst(home.count) : e.path
             return PaletteEntry(title: url.lastPathComponent.isEmpty ? e.path : url.lastPathComponent, detail: shown, icon: "folder", hint: "") { [weak controller] in
                 controller?.navigate(to: url)
             }
         }
+    }
+
+    /// "Open with <app>" for the selected files, the app that opens them by default first, and
+    /// "Other…" (Quick Open: type a few letters of the app).
+    private func openWithEntries() -> [PaletteEntry] {
+        guard let list = controller?.list, list.archiveIsNil else { return [] }
+        return Self.openWithEntries(list.selectedURLs)
+    }
+
+    /// The entries for `urls`: none unless they are all files.
+    static func openWithEntries(_ urls: [URL]) -> [PaletteEntry] {
+        let isFolder: (URL) -> Bool = { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+        guard !urls.isEmpty, !urls.contains(where: isFolder) else { return [] }
+        let subject = urls.count == 1 ? urls[0].lastPathComponent : String(localized: "\(urls.count) items")
+        let (apps, preferred) = MenuActions.openWithApps(urls)
+        var out = apps.map { app -> PaletteEntry in
+            let icon = NSWorkspace.shared.icon(forFile: app.path)
+            icon.size = NSSize(width: 16, height: 16)
+            let name = FileManager.default.displayName(atPath: app.path).replacingOccurrences(of: ".app", with: "")
+            return PaletteEntry(title: String(localized: "Open with \(name)"), detail: subject, icon: "layout-grid",
+                                hint: app == preferred ? String(localized: "(default)") : "", image: icon) { MenuActions.open(urls, with: app) }
+        }
+        out.append(PaletteEntry(title: String(localized: "Open with Other…"), detail: subject, icon: "layout-grid", hint: "") { MenuActions.openWithOther(urls) })
+        return out
+    }
+
+    /// The saved sessions, to open; and saving this window's as one.
+    private func sessionEntries() -> [PaletteEntry] {
+        var out = NamedSessions.all.map { s in
+            PaletteEntry(title: String(localized: "Open session “\(s.name)”"), detail: String(localized: "Session"), icon: "layers", hint: "") { [weak controller] in
+                controller?.openNamedSession(s)
+            }
+        }
+        out.append(PaletteEntry(title: String(localized: "Save session…"), detail: String(localized: "Session"), icon: "save", hint: "") { [weak controller] in
+            controller?.saveNamedSession()
+        })
+        return out
+    }
+
+    /// The favorites with their group's name (so typing a group's name lists its favorites), and
+    /// each group to open as tabs.
+    private func favoriteEntries() -> [PaletteEntry] {
+        Self.favoriteEntries(FavoritesStore.shared, go: { [weak controller] in controller?.navigate(to: $0) },
+                             openTab: { [weak controller] in controller?.openTab($0) })
+    }
+
+    static func favoriteEntries(_ store: FavoritesStore, go: @escaping @MainActor (URL) -> Void, openTab: @escaping @MainActor (URL) -> Void) -> [PaletteEntry] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let fm = FileManager.default
+        var out: [PaletteEntry] = []
+        for block in store.blocks {
+            let group = block.group?.name ?? String(localized: "Pinned")
+            // (a favorite from another Mac whose folder isn't here is left out)
+            let there = block.urls.filter { fm.fileExists(atPath: $0.path) }
+            for url in there {
+                let shown = url.path.hasPrefix(home) ? "~" + url.path.dropFirst(home.count) : url.path
+                out.append(PaletteEntry(title: fm.displayName(atPath: url.path), detail: "\(group) › \(shown)", icon: "pin", hint: "") { go(url) })
+            }
+            if let g = block.group, !there.isEmpty {
+                out.append(PaletteEntry(title: String(localized: "Open group “\(g.name)” in tabs"), detail: there.map(\.lastPathComponent).joined(separator: ", "),
+                                        icon: "folders", hint: "") { for url in there { openTab(url) } })
+            }
+        }
+        return out
     }
 
     /// Every command of the menu bar that can run now, named by its menu ("View › Tiles").
@@ -439,7 +506,11 @@ private final class PaletteRow: NSTableCellView {
         guard let e = entry else { return }
         let p = Palette.of(self)
         let h = bounds.height
-        Draw.icon(e.icon, in: NSRect(x: 8, y: 0, width: 24, height: h), size: 16, color: p.textSecondary)
+        if let image = e.image {
+            image.draw(in: NSRect(x: 12, y: (h - 16) / 2, width: 16, height: 16), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        } else {
+            Draw.icon(e.icon, in: NSRect(x: 8, y: 0, width: 24, height: h), size: 16, color: p.textSecondary)
+        }
         let titleFont = NSFont.systemFont(ofSize: 13.5)
         let detailFont = NSFont.systemFont(ofSize: 11.5)
         let hintW: CGFloat = e.hint.isEmpty ? 0 : 90

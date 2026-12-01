@@ -394,6 +394,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             if let url = item.url { self.navigate(to: url) }
         }
         sidebar.onEject = { [weak self] url in self?.eject(url) }
+        sidebar.onSession = { [weak self] name, action in self?.sessionAction(name, action) }
+        sidebar.onSaveSession = { [weak self] in self?.saveNamedSession() }
         handle.currentWidth = { [weak self] in self?.sidebarWidth ?? Metrics.sidebarWidth }
         handle.onDrag = { [weak self] w in
             guard let self else { return }
@@ -548,7 +550,10 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     private func showTab() {
         if !dual { rightActive = false }
         root.needsLayout = true
-        for (t, l) in panes { show(t, in: l) }
+        // a tab that came from a saved session hasn't been listed yet: it is, now
+        for (t, l) in panes {
+            if !t.isPage, t.folder == nil, t.error == nil, t.search == nil { load(t) } else { show(t, in: l) }
+        }
         watch()
         updateChrome()
         list.focus()
@@ -620,14 +625,53 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     /// The tabs' addresses, in order (paths, or rustyfiles:home / :settings).
     var tabAddresses: [String] { tabs.map { Sessions.string($0.url) } }
     var activeTab: Int { active }
+    /// Each tab's right pane in a dual pane ("" for a tab with one pane), and whether the right pane has the keyboard.
+    var tabRights: [String] { tabs.map { $0.right.map { Sessions.string($0.url) } ?? "" } }
+    var rightPaneActive: Bool { dual && rightActive }
 
-    /// Opens these addresses as the window's tabs (a saved session).
-    func restore(_ addresses: [String], active a: Int) {
-        let urls = addresses.compactMap(Sessions.url)
-        guard !urls.isEmpty else { return }
-        tabs = urls.map { BrowserTab(url: $0) }
-        active = min(max(a, 0), tabs.count - 1)
+    /// How the window stands now, for a saved session.
+    var windowLayout: WindowLayout {
+        WindowLayout(frame: window.map { NSStringFromRect($0.frame) }, paneShare: Double(paneShare),
+                     sidebarWidth: Double(sidebarWidth), sidebarShown: sidebarShown)
+    }
+
+    /// Puts the window as a session left it: where it stood (when that is still on a screen),
+    /// the sidebar and the split of a dual pane. Not kept as settings: it is this window's.
+    private func apply(_ layout: WindowLayout) {
+        if let s = layout.frame, let window {
+            let frame = NSRectFromString(s)
+            if frame.width >= window.minSize.width, frame.height >= window.minSize.height,
+                NSScreen.screens.contains(where: { $0.visibleFrame.intersects(frame) }) {
+                window.setFrame(frame, display: true)
+            }
+        }
+        if let share = layout.paneShare, share > 0.1, share < 0.9 { paneShare = CGFloat(share) }
+        if let w = layout.sidebarWidth, w > 0 { sidebarWidth = CGFloat(w) }
+        if let shown = layout.sidebarShown { sidebarShown = shown }
+        root.needsLayout = true
+    }
+
+    /// Opens these addresses as the window's tabs (a saved session), with the right panes of a
+    /// dual pane and the window's layout when it has them. Folders that are gone are passed over.
+    func restore(_ addresses: [String], active a: Int, rights: [String]? = nil, rightActive right: Bool = false, layout: WindowLayout? = nil) {
+        var made: [BrowserTab] = []
+        var chosen: Int?
+        for (n, address) in addresses.enumerated() {
+            guard let url = Sessions.url(address) else { continue }
+            if n == a { chosen = made.count }
+            let t = BrowserTab(url: url)
+            if let r = rights, r.indices.contains(n), !r[n].isEmpty, let ru = Sessions.url(r[n]) { t.right = BrowserTab(url: ru) }
+            made.append(t)
+        }
+        guard !made.isEmpty else { return }
+        tabs = made
+        active = chosen ?? min(max(a, 0), made.count - 1)
+        rightActive = right && tabs[active].right != nil
+        if let layout { apply(layout) }
+        root.needsLayout = true
         load(tab)
+        // the other pane of a dual pane (the active one is `tab`)
+        for (t, _) in panes where t !== tab { load(t) }
         refreshTabs()
     }
 
@@ -744,10 +788,10 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     }
 
     /// Tab menu › Save session…: this window's tabs under a name.
-    private func saveNamedSession() {
+    func saveNamedSession() {
         let alert = NSAlert()
         alert.messageText = String(localized: "Save session")
-        alert.informativeText = String(localized: "This window's tabs are saved under this name; Open session in the tab menu opens them in a new window.")
+        alert.informativeText = String(localized: "This window's tabs, its dual panes and its layout are saved under this name; Open session in the tab menu opens them in a new window.")
         let field = NSTextField(string: sessionName ?? String(localized: "Session \(NamedSessions.all.count + 1)"))
         field.frame = NSRect(x: 0, y: 0, width: 260, height: 24)
         alert.accessoryView = field
@@ -757,22 +801,42 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let name = field.stringValue.trimmingCharacters(in: .whitespaces)
         guard !name.isEmpty else { return }
+        storeSession(named: name)
+    }
+
+    /// This window's tabs, both panes of a dual pane and its layout, saved (or replaced) under `name`.
+    func storeSession(named name: String) {
         saveTabState()
-        NamedSessions.save(.init(name: name, tabs: tabAddresses, active: active))
+        let rights = tabRights
+        NamedSessions.save(.init(name: name, tabs: tabAddresses, active: active, rights: rights.contains { !$0.isEmpty } ? rights : nil,
+                                 rightActive: rightPaneActive ? true : nil, layout: windowLayout))
         sessionName = name
     }
 
-    /// Tab menu › Open session: in a new window, or in this one (Settings).
-    private func openNamedSession(_ s: NamedSessions.Saved) {
-        if AppSettings.sessionsInThisWindow {
+    /// Tab menu › Open session: in a new window, or in this one (Settings); `inNewWindow` decides it instead.
+    func openNamedSession(_ s: NamedSessions.Saved, inNewWindow: Bool? = nil) {
+        if !(inNewWindow ?? !AppSettings.sessionsInThisWindow) {
             closedTabs += tabs.map(\.url)
-            restore(s.tabs, active: s.active)
+            restore(s.tabs, active: s.active, rights: s.rights, rightActive: s.rightActive ?? false, layout: s.layout)
             sessionName = s.name
         } else {
             let home = BrowserTab.homeURL
             let wc = AppDelegate.shared.openWindow(at: home)
-            wc.restore(s.tabs, active: s.active)
+            wc.restore(s.tabs, active: s.active, rights: s.rights, rightActive: s.rightActive ?? false, layout: s.layout)
             wc.sessionName = s.name
+        }
+    }
+
+    /// A saved session's menu in the sidebar.
+    private func sessionAction(_ name: String, _ action: SessionAction) {
+        guard let s = NamedSessions.all.first(where: { $0.name == name }) else { return }
+        switch action {
+        case .open: openNamedSession(s)
+        case .openInNewWindow: openNamedSession(s, inNewWindow: true)
+        case .update: storeSession(named: name)
+        case .delete:
+            NamedSessions.delete(name)
+            if sessionName == name { sessionName = nil }
         }
     }
 
@@ -1193,6 +1257,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         let menu = list.contextMenu()
         menu.popUp(positioning: nil, at: NSPoint(x: 300, y: item ? 20 : 200), in: list.table)
     }
+
+    /// Development aid (RF_DEMO_SIDEBAR_MENU): opens a sidebar menu.
+    func demoSidebarMenu(_ which: String) { sidebar.demoMenu(which) }
 
     func openSettings(page: SettingsPage) {
         openSettings(nil)

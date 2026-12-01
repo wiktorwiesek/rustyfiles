@@ -95,7 +95,7 @@ final class HomeView: FlippedView {
         ] {
             if let u = fm.urls(for: dir, in: .userDomainMask).first { known[u.standardizedFileURL.path] = icon }
         }
-        return Pins.load().map { u in
+        return FavoritesStore.shared.urls.map { u in
             Place(title: fm.displayName(atPath: u.path), icon: known[u.standardizedFileURL.path] ?? "folder", url: u)
         }
     }

@@ -88,6 +88,19 @@ extension AppSettings {
         set { store(newValue, "sidebarDriveSpace") }
     }
 
+    /// Settings › Sidebar sections › Colour the icons: the sidebar's icons in colours by kind
+    /// (a favorite's own colour shows either way).
+    static var sidebarColorIcons: Bool {
+        get { flag("sidebarColorIcons", false) }
+        set { store(newValue, "sidebarColorIcons") }
+    }
+
+    /// Settings › Sidebar sections › Sync favorites with iCloud Drive.
+    static var syncFavorites: Bool {
+        get { flag("syncFavorites", false) }
+        set { store(newValue, "syncFavorites") }
+    }
+
     static var compactWindow: Bool {
         get { flag("compactWindow", false) }
         set {
@@ -129,13 +142,14 @@ extension AppSettings {
     // MARK: sidebar and Home sections
 
     enum SidebarSection: String, CaseIterable {
-        case libraries, pinned, cloud, tree, tags, drives
+        case libraries, pinned, sessions, cloud, tree, tags, drives
 
         var title: String {
             switch self {
             case .cloud: String(localized: "Cloud")
             case .libraries: String(localized: "Applications and Library")
             case .pinned: String(localized: "Pinned")
+            case .sessions: String(localized: "Sessions")
             case .tree: String(localized: "Folder tree")
             case .tags: String(localized: "Tags")
             case .drives: String(localized: "Drives")
@@ -337,6 +351,19 @@ extension SettingsContent {
         rows.append(.section(String(localized: "Sidebar sections")))
         rows += AppSettings.SidebarSection.allCases.filter { $0 != .tags || TagsSupport.ready }.map { s in
             .card(title: s.title, detail: nil, icon: nil, control: .toggle(get: { AppSettings.showsSection(s) }, set: { AppSettings.setShowsSection(s, $0) }))
+        }
+        rows.append(.card(
+            title: String(localized: "Colour the sidebar icons"), detail: String(localized: "Icons in colours by kind. A favorite you gave a colour keeps it either way."), icon: "palette",
+            control: .toggle(get: { AppSettings.sidebarColorIcons }, set: { AppSettings.sidebarColorIcons = $0 })))
+        if AppSettings.showsSection(.pinned) {
+            rows.append(.card(
+                title: String(localized: "Sync favorites with iCloud Drive"),
+                detail: String(localized: "Keeps your favorites, their groups, order and colours in a file in iCloud Drive (rustyfiles/favorites.json), so your other Macs show the same ones. The newest change of each favorite wins; nothing is removed here because the file is missing."),
+                icon: "cloud",
+                control: .toggle(get: { AppSettings.syncFavorites }, set: { AppSettings.syncFavorites = $0 })))
+            if AppSettings.syncFavorites {
+                rows.append(.card(title: String(localized: "iCloud Drive file"), detail: nil, icon: nil, control: .value(FavoritesSync.shared.status)))
+            }
         }
         if AppSettings.showsSection(.drives) {
             rows.append(.card(
