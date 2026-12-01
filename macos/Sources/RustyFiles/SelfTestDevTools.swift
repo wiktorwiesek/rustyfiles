@@ -247,6 +247,16 @@ extension SelfTest {
         check(stubbornResult != nil && Date().timeIntervalSince(t0) < 8, "tools: a tool that ignores SIGTERM is killed after the grace period")
         Thread.sleep(forTimeInterval: 0.5)
         check(ToolRunner.execute("pgrep -f 'sleep 32' || echo none", in: scratch).output.hasSuffix("none\n"), "tools: its children went with it")
+        // a tool that sends its own output away does not make the run spin on the pipe
+        func cpu() -> Double {
+            var u = rusage()
+            getrusage(RUSAGE_SELF, &u)
+            return Double(u.ru_utime.tv_sec + u.ru_stime.tv_sec) + Double(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6
+        }
+        let cpuBefore = cpu()
+        let quiet = ToolRunner.execute("exec >/dev/null 2>&1; sleep 2", in: scratch)
+        let burned = cpu() - cpuBefore
+        check(quiet.status == 0 && burned < 0.5, "tools: `exec >/dev/null 2>&1; sleep 2` used \(String(format: "%.2f", burned)) s of CPU in 2 s, not a spin")
         // a command left running in the background does not hold the card open
         let bgStart = Date()
         let bg = ToolRunner.execute("echo first; sleep 33 &", in: scratch)
@@ -349,6 +359,32 @@ extension SelfTest {
         let c4 = GitRepo.commit(repo, message: "A only", amend: false, leaveOut: ["b.txt"])
         check(c4.0 == 0 && head().contains("a.txt") && !head().contains("b.txt") && staged().map(\.path) == ["b.txt"], "edge: without the hook: a is in, b waits staged")
         check(!fm.fileExists(atPath: repo.appendingPathComponent(".git").path + "/rf-commit-index") && ((try? fm.contentsOfDirectory(atPath: repo.path + "/.git")) ?? []).allSatisfy { !$0.hasPrefix("rf-commit-index") }, "edge: the copy of the index is gone")
+
+        // a hook that rewrites a file and adds it again works on the copy of the index: the real
+        // index still ends up equal to HEAD for the committed file
+        write("x.txt", "x")
+        write("y.txt", "y")
+        _ = git(["add", "x.txt", "y.txt"])
+        script(hook, "echo hooked >> x.txt; git add x.txt")
+        let c6 = GitRepo.commit(repo, message: "X only", amend: false, leaveOut: ["y.txt", "b.txt"])
+        try? fm.removeItem(at: hook)
+        let pending = git(["diff", "--cached", "--name-only"]).1.split(separator: "\n").map(String.init)
+        check(c6.0 == 0 && head().contains("x.txt") && git(["show", "HEAD:x.txt"]).1.contains("hooked"), "edge: the hook's rewrite is in the commit")
+        check(pending == ["b.txt", "y.txt"], "edge: the real index follows HEAD for the committed file after a hook re-added it (staged now: \(pending))")
+        _ = git(["reset", "-q", "--", "y.txt"])
+        try? fm.removeItem(at: repo.appendingPathComponent("y.txt"))
+
+        // a copy is not a rename: no old path to take along
+        write("copy-src.txt", String(repeating: "same content line\n", count: 20))
+        _ = git(["add", "copy-src.txt"])
+        _ = git(["commit", "-qm", "src", "--", "copy-src.txt"])
+        write("copy-dst.txt", String(repeating: "same content line\n", count: 20))
+        _ = git(["config", "status.renames", "copies"])
+        _ = git(["add", "-N", "copy-dst.txt"])
+        _ = git(["add", "copy-dst.txt"])
+        check(staged().allSatisfy { $0.origPath == nil || $0.index == "R" }, "edge: only a rename carries an old path")
+        _ = git(["rm", "-q", "--cached", "copy-dst.txt"])
+        try? fm.removeItem(at: repo.appendingPathComponent("copy-dst.txt"))
 
         // staged, then deleted from disk: the index has the only copy, and a commit leaves it there
         try? fm.removeItem(at: repo.appendingPathComponent("b.txt"))

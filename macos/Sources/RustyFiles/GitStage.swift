@@ -102,7 +102,8 @@ extension GitRepo {
             // a rename or copy carries the old path in the next field
             var orig: String?
             if chars[0] == "R" || chars[0] == "C" || chars[1] == "R" || chars[1] == "C" {
-                if i < fields.count { orig = fields[i] }
+                // a rename removes the old path too; a copy leaves it where it is
+                if i < fields.count, chars[0] == "R" || chars[1] == "R" { orig = fields[i] }
                 i += 1
             }
             result.append(GitChange(path: String(f.dropFirst(3)), origPath: orig, index: chars[0], work: chars[1]))
@@ -153,8 +154,11 @@ extension GitRepo {
     static func commit(_ root: URL, message: String, amend: Bool, leaveOut: [String]) -> (Int32, String, String) {
         var env: [String: String] = [:]
         var copy: String?
+        var included: [String] = []
         defer { if let copy { try? FileManager.default.removeItem(atPath: copy) } }
         if !leaveOut.isEmpty {
+            let left = Set(leaveOut)
+            included = (changes(root) ?? []).filter(\.isStaged).flatMap { [$0.path] + ($0.origPath.map { [$0] } ?? []) }.filter { !left.contains($0) }
             let dir = run(["rev-parse", "--absolute-git-dir"], in: root)
             guard dir.0 == 0 else { return dir }
             // next to the real index: a split index finds its shared part by a relative name
@@ -167,7 +171,15 @@ extension GitRepo {
             if r.0 != 0 { return r }
         }
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
-        return run(["commit", "-F", "-"] + (amend ? ["--amend"] : []), in: root, input: Data(text.utf8), env: env)
+        let result = run(["commit", "-F", "-"] + (amend ? ["--amend"] : []), in: root, input: Data(text.utf8), env: env)
+        // Git's own partial commit does this as well: the real index takes the committed paths from
+        // the new HEAD. A hook that rewrote and re-added a file worked on the copy, and the real
+        // index still holds the version from before.
+        if result.0 == 0, copy != nil, !included.isEmpty {
+            let sync = run(["--literal-pathspecs", "reset", "-q", "HEAD", "--"] + included, in: root)
+            if sync.0 != 0 { Log.write("git reset after a partial commit: \(sync.2)") }
+        }
+        return result
     }
 }
 

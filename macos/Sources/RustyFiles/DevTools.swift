@@ -328,24 +328,31 @@ enum ToolRunner {
         var status: Int32 = 0
         var ended = false
         var buffer = [UInt8](repeating: 0, count: 16 * 1024)
-        func drain(wait: Int32) -> Bool {
+        enum Read { case data, nothing, eof }
+        func drain(wait: Int32) -> Read {
             var p = pollfd(fd: readEnd, events: Int16(POLLIN), revents: 0)
-            guard poll(&p, 1, wait) > 0, p.revents & Int16(POLLIN | POLLHUP) != 0 else { return false }
+            guard poll(&p, 1, wait) > 0, p.revents & Int16(POLLIN | POLLHUP) != 0 else { return .nothing }
             let n = read(readEnd, &buffer, buffer.count)
-            guard n > 0 else { return false }
+            guard n > 0 else { return .eof }
             sink.append(Data(buffer[0..<n]))
             if let progress, Date().timeIntervalSince(last) > 0.2 {
                 last = Date()
                 progress(sink.text)
             }
-            return true
+            return .data
         }
         while !ended {
-            _ = drain(wait: 100)
-            if waitpid(pid, &status, WNOHANG) == pid { ended = true }
+            // at the end of the output (the tool sent its own output elsewhere: `exec >log 2>&1`)
+            // the pipe reports "hung up" at once, for ever: no more polling, wait for the shell
+            if drain(wait: 100) == .eof {
+                while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
+                ended = true
+            } else if waitpid(pid, &status, WNOHANG) == pid {
+                ended = true
+            }
         }
         // what the shell wrote last
-        while drain(wait: 0) {}
+        while drain(wait: 0) == .data {}
         close(readEnd)
         // a stopped tool leaves nothing of its group behind
         if handle.stopped { kill(-pid, SIGKILL) }
