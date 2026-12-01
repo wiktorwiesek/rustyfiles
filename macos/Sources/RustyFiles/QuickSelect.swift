@@ -122,6 +122,13 @@ final class QuickSelectPanel: NSObject, NSTextFieldDelegate {
             [selectButton, addButton, removeButton].forEach { $0.isEnabled = false }
             return
         }
+        // tags are read off the main thread: the count waits for them
+        if !terms.tagGroups.isEmpty && !list.tagsLoaded {
+            count.stringValue = String(localized: "Reading tags…")
+            [selectButton, addButton, removeButton].forEach { $0.isEnabled = false }
+            list.loadTags { [weak self] in self?.refresh() }
+            return
+        }
         let n = list.rows(matching: terms).count
         count.stringValue = String(localized: "\(n.formatted()) of \(total.formatted()) items match")
         selectButton.isEnabled = n > 0
@@ -138,7 +145,7 @@ final class QuickSelectPanel: NSObject, NSTextFieldDelegate {
     }
 
     private func apply(_ change: FileListController.SelectionChange) {
-        guard !terms.isEmpty else { return }
+        guard !terms.isEmpty, terms.tagGroups.isEmpty || list.tagsLoaded else { return }
         Self.last = field.stringValue
         let parent = panel.parent
         let (list, terms) = (self.list, self.terms)

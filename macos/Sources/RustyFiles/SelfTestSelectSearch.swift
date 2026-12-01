@@ -44,7 +44,7 @@ enum SelectSearchTest {
         check(split?.rest == "holiday kind:video" && split?.groups == [["Pilne"]] && NameTerms.splitTags("holiday") == nil, "the filter box hands tag terms apart from the name filter")
 
         // what the Rust walk is told, and what it can't tell
-        check(NameTerms.parse("\"my file\" .jpg tag:Red").rustText == "\"my file\" ext:jpg", "the Rust walk gets the name part and extensions, not tags")
+        check(NameTerms.parse("\"my file\" .jpg tag:Red").rustText == "my file ext:jpg" && NameTerms.parse("tag:Red").rustText == "*", "the Rust walk gets the name part (no quotes) and extensions, not tags; tags alone ask for every name")
         check(NameTerms.parse("kind:pdf").rustText == "ext:pdf" && NameTerms.parse("kind:folder x").rustText == "x", "a kind is its extensions; folders are checked on the hits")
         check(NameTerms.parse("kind:pdf ext:png").rustText == "ext:-", "a kind and an extension it lacks match nothing")
 
@@ -72,15 +72,20 @@ enum SelectSearchTest {
 
         // which paths Spotlight reports count
         let r = "/Users/x/Docs"
-        check(SpotlightJob.accepts("/Users/x/Docs/a.txt", root: r, subfolders: true, includeHidden: false)
-            && SpotlightJob.accepts("/Users/x/Docs/sub/deep/a.txt", root: r, subfolders: true, includeHidden: false), "Spotlight hits below the folder count")
-        check(!SpotlightJob.accepts("/Users/x/Docs", root: r, subfolders: true, includeHidden: false), "the folder itself is not a hit")
-        check(!SpotlightJob.accepts("/Users/x/Docs/sub/a.txt", root: r, subfolders: false, includeHidden: false)
-            && SpotlightJob.accepts("/Users/x/Docs/a.txt", root: r, subfolders: false, includeHidden: false), "without subfolders only the folder's own items")
-        check(!SpotlightJob.accepts("/Users/x/Docs/.git/config", root: r, subfolders: true, includeHidden: false)
-            && SpotlightJob.accepts("/Users/x/Docs/.git/config", root: r, subfolders: true, includeHidden: true), "hidden items only when shown")
-        check(!SpotlightJob.accepts("/Users/x/Docs/Foo.app/Contents/x", root: r, subfolders: true, includeHidden: false)
-            && SpotlightJob.accepts("/Users/x/Docs/Foo.app", root: r, subfolders: true, includeHidden: false), "what is inside a package is not a hit, the package is")
+        check(SpotlightJob.accepts("/Users/x/Docs/a.txt", roots: [r], subfolders: true, includeHidden: false)
+            && SpotlightJob.accepts("/Users/x/Docs/sub/deep/a.txt", roots: [r], subfolders: true, includeHidden: false), "Spotlight hits below the folder count")
+        check(!SpotlightJob.accepts("/Users/x/Docs", roots: [r], subfolders: true, includeHidden: false), "the folder itself is not a hit")
+        check(!SpotlightJob.accepts("/Users/x/Docs/sub/a.txt", roots: [r], subfolders: false, includeHidden: false)
+            && SpotlightJob.accepts("/Users/x/Docs/a.txt", roots: [r], subfolders: false, includeHidden: false), "without subfolders only the folder's own items")
+        check(!SpotlightJob.accepts("/Users/x/Docs/.git/config", roots: [r], subfolders: true, includeHidden: false)
+            && SpotlightJob.accepts("/Users/x/Docs/.git/config", roots: [r], subfolders: true, includeHidden: true), "hidden items only when shown")
+        check(!SpotlightJob.accepts("/Users/x/Docs/Foo.app/Contents/x", roots: [r], subfolders: true, includeHidden: false)
+            && SpotlightJob.accepts("/Users/x/Docs/Foo.app", roots: [r], subfolders: true, includeHidden: false), "what is inside a package is not a hit, the package is")
+
+        check(!SpotlightJob.accepts("/Elsewhere/a.txt", roots: [r], subfolders: true, includeHidden: false)
+            && !SpotlightJob.accepts("/Users/x/Docs2/a.txt", roots: [r], subfolders: true, includeHidden: false), "a path from outside the folder is not a hit")
+        check(SpotlightJob.accepts("/private/tmp/x/a.txt", roots: ["/private/tmp/x", "/tmp/x"], subfolders: true, includeHidden: false)
+            && SpotlightJob.accepts("/tmp/x/a.txt", roots: ["/private/tmp/x", "/tmp/x"], subfolders: true, includeHidden: false), "a folder may be spelled with or without /private")
 
         // a search is an address
         var o = SearchOptions()
@@ -115,6 +120,16 @@ enum SelectSearchTest {
         }
         let list = FileListController()
         list.show(folder, at: dir, selecting: [])
+        // the tags are read off the main thread: the run loop turns until they are in
+        func spin(_ what: String, until done: () -> Bool) {
+            let end = Date().addingTimeInterval(10)
+            while !done() && Date() < end { RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
+            if !done() { check(false, "waited for \(what)") }
+        }
+        var ready = false
+        list.loadTags { ready = true }
+        spin("the tags") { ready }
+        check(list.tagsLoaded, "tags are read off the main thread and then known")
         for mode in [ViewMode.details, .tiles, .cards, .list, .columns] {
             list.setViewMode(mode)
             list.quickSelect(NameTerms.parse("*.jpg"), .replace)
@@ -133,15 +148,30 @@ enum SelectSearchTest {
         }
         list.setViewMode(.details)
         list.filter = "tag:Pilne"
+        spin("the tag filter") { list.folder?.count() == 2 }
         check((0..<Int(list.folder?.count() ?? 0)).compactMap { list.folder?.item(row: UInt32($0))?.name } == ["a.jpg", "d.txt"], "tag:Pilne in the filter box lists only the tagged files")
         list.filter = "tag:Pilne .txt"
+        spin("the tag filter with an extension") { list.folder?.count() == 1 }
         check(list.folder?.count() == 1, "tag: and an extension in the filter box together")
         list.filter = ""
         check(list.folder?.count() == 5, "clearing the filter brings every file back")
 
+        // the Rust walk: tags only, folders only, a quoted phrase
+        func found(_ text: String) -> [String] {
+            let plan = SearchPlan(text: text, options: SearchOptions())
+            let job = SearchJob.start(root: dir.path, query: plan.terms.rustText, includeHidden: false, subfolders: true)
+            while !job.isDone() { Thread.sleep(forTimeInterval: 0.01) }
+            return plan.checked(job.take()).map { URL(fileURLWithPath: $0).lastPathComponent }.sorted()
+        }
+        fm.createFile(atPath: dir.appendingPathComponent("my file.txt").path, contents: Data("x".utf8))
+        try? fm.createDirectory(at: dir.appendingPathComponent("sub/inner"), withIntermediateDirectories: true)
+        check(found("tag:Pilne") == ["a.jpg", "d.txt"], "a search by tag alone finds the tagged files (\(found("tag:Pilne")))")
+        check(found("kind:folder") == ["inner", "sub"], "a search for folders alone finds the folders (\(found("kind:folder")))")
+        check(found("\"my file\"") == ["my file.txt"], "a quoted phrase is found by the rustyfiles search (\(found("\"my file\"")))")
+        check(found("tag:Pilne \"my file\"").isEmpty && found("tag:Pilne .txt") == ["d.txt"], "tags narrow the words and extensions")
+
         // the Rust walk: with subfolders, then without
         let deep = dir.appendingPathComponent("sub/inner")
-        try? fm.createDirectory(at: deep, withIntermediateDirectories: true)
         fm.createFile(atPath: deep.appendingPathComponent("zz-deep.txt").path, contents: Data("x".utf8))
         fm.createFile(atPath: dir.appendingPathComponent("zz-top.txt").path, contents: Data("x".utf8))
         func walk(_ subfolders: Bool) -> [String] {
@@ -163,6 +193,9 @@ enum SelectSearchTest {
         try? "the \(token) is here".write(to: dir.appendingPathComponent("inside.txt"), atomically: true, encoding: .utf8)
         try? "deep \(token)".write(to: dir.appendingPathComponent("sub/deep.md"), atomically: true, encoding: .utf8)
         try? "nothing".write(to: dir.appendingPathComponent("\(token)-name.txt"), atomically: true, encoding: .utf8)
+        // a name with a newline in it is one path, not two
+        let oddName = "\(token)\nbreak.txt"
+        try? "nothing".write(to: dir.appendingPathComponent(oddName), atomically: true, encoding: .utf8)
         var tagged = dir.appendingPathComponent("tagged.txt")
         try? "tagged".write(to: tagged, atomically: true, encoding: .utf8)
         try? (tagged as NSURL).setResourceValue(["PilneTest"], forKey: .tagNamesKey)
@@ -183,7 +216,7 @@ enum SelectSearchTest {
                 let found = Set(hits.map { URL(fileURLWithPath: $0).lastPathComponent })
                 if found.count < 2 && tries < 45 {
                     // Spotlight indexes a few seconds after a file is written; a folder it never gets to is not indexed
-                    if tries == 25, SpotlightJob.indexedCount(job.root) == 0 {
+                    if tries == 25, !SpotlightJob.indexed(job.root) {
                         print("SKIP Spotlight search by contents: \(dir.path) is not indexed")
                         return finish()
                     }
@@ -191,9 +224,9 @@ enum SelectSearchTest {
                 }
                 check(found == ["inside.txt", "deep.md"], "Spotlight finds the word inside files, in subfolders too (\(found.sorted()))")
                 search(dir, token, { $0.scope = .name }) { names in
-                    check(names == ["\(token)-name.txt"], "Spotlight by name finds the name, not the contents (\(names))")
+                    check(names == ["\(token)-name.txt", oddName].sorted(), "Spotlight by name finds the names (a newline in one of them too), not the contents (\(names))")
                     search(dir, token, { $0.scope = .both }) { names in
-                        check(names == ["inside.txt", "deep.md", "\(token)-name.txt"].sorted(), "Spotlight by names and contents finds both (\(names))")
+                        check(names == ["inside.txt", "deep.md", "\(token)-name.txt", oddName].sorted(), "Spotlight by names and contents finds both (\(names))")
                         search(dir, token, { $0.scope = .content; $0.subfolders = false }) { names in
                             check(names == ["inside.txt"], "without subfolders only the folder's own items are found (\(names))")
                             search(dir, "", { $0.tags = ["PilneTest"] }) { names in

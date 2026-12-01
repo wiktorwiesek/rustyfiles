@@ -207,11 +207,11 @@ final class SpotlightJob: SearchRunning, @unchecked Sendable {
     /// Starts `mdfind` under `root` for `query`. Without `subfolders` only the folder's own
     /// items are kept; hidden items and what is inside packages only as the walk does.
     init(root: URL, query: String, subfolders: Bool, includeHidden: Bool) {
-        let real = root.resolvingSymlinksInPath().path
-        self.root = real
+        let roots = Self.spellings(of: root)
+        self.root = roots[0]
         let state = self.state
         Thread.detachNewThread {
-            Self.run(state, root: real, query: query, subfolders: subfolders, includeHidden: includeHidden)
+            Self.run(state, roots: roots, query: query, subfolders: subfolders, includeHidden: includeHidden)
         }
     }
 
@@ -242,21 +242,37 @@ final class SpotlightJob: SearchRunning, @unchecked Sendable {
         return state.done && state.notIndexed
     }
 
-    /// Whether a path `mdfind` reported is a hit: below `root`, and in a direct child when
-    /// subfolders are off, not hidden, not inside a package.
-    static func accepts(_ path: String, root: String, subfolders: Bool, includeHidden: Bool) -> Bool {
-        let base = root.hasSuffix("/") ? root : root + "/"
-        guard path.hasPrefix(base), path.count > base.count else { return path != root }
-        let parts = path.dropFirst(base.count).split(separator: "/")
-        if !subfolders && parts.count != 1 { return false }
-        if !includeHidden && parts.contains(where: { $0.hasPrefix(".") }) { return false }
-        for p in parts.dropLast() {
-            if let dot = p.lastIndex(of: "."), packages.contains(p[p.index(after: dot)...].lowercased()) { return false }
+    /// The ways a folder's path may be written in what `mdfind` reports: the real path first
+    /// (links resolved, `/private` kept), then the others (`/tmp`, as given).
+    static func spellings(of url: URL) -> [String] {
+        var out: [String] = []
+        if let real = realpath(url.path, nil) {
+            out.append(String(cString: real))
+            free(real)
         }
-        return true
+        for p in [url.resolvingSymlinksInPath().path, url.standardizedFileURL.path] where !out.contains(p) { out.append(p) }
+        return out
     }
 
-    private static func run(_ s: State, root: String, query: String, subfolders: Bool, includeHidden: Bool) {
+    /// Whether a path `mdfind` reported is a hit: below one of the `roots` (spellings of the
+    /// folder), and in a direct child when subfolders are off, not hidden, not inside a package.
+    /// A path from anywhere else is not.
+    static func accepts(_ path: String, roots: [String], subfolders: Bool, includeHidden: Bool) -> Bool {
+        for root in roots {
+            let base = root.hasSuffix("/") ? root : root + "/"
+            guard path.hasPrefix(base), path.count > base.count else { continue }
+            let parts = path.dropFirst(base.count).split(separator: "/")
+            if !subfolders && parts.count != 1 { return false }
+            if !includeHidden && parts.contains(where: { $0.hasPrefix(".") }) { return false }
+            for p in parts.dropLast() {
+                if let dot = p.lastIndex(of: "."), packages.contains(p[p.index(after: dot)...].lowercased()) { return false }
+            }
+            return true
+        }
+        return false
+    }
+
+    private static func run(_ s: State, roots: [String], query: String, subfolders: Bool, includeHidden: Bool) {
         defer {
             s.lock.lock()
             s.done = true
@@ -265,7 +281,8 @@ final class SpotlightJob: SearchRunning, @unchecked Sendable {
         let pipe = Pipe()
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/mdfind")
-        p.arguments = ["-onlyin", root, query]
+        // -0: paths end with a NUL, so a name with a newline in it stays one path
+        p.arguments = ["-0", "-onlyin", roots[0], query]
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
         s.lock.lock()
@@ -276,53 +293,77 @@ final class SpotlightJob: SearchRunning, @unchecked Sendable {
         s.process = p
         s.lock.unlock()
         guard (try? p.run()) != nil else { return }
+        // a cancel that came between registering the process and starting it found nothing to stop
+        s.lock.lock()
+        let late = s.cancelled
+        s.lock.unlock()
+        if late { p.terminate() }
         let handle = pipe.fileHandleForReading
         var pending = Data()
         var total = 0
-        func flush(_ lines: [String]) {
-            let kept = lines.filter { accepts($0, root: root, subfolders: subfolders, includeHidden: includeHidden) }
+        func flush(_ paths: [String]) {
+            let kept = paths.filter { accepts($0, roots: roots, subfolders: subfolders, includeHidden: includeHidden) }
             guard !kept.isEmpty else { return }
             s.lock.lock()
+            if s.cancelled {
+                s.lock.unlock()
+                return
+            }
             total += kept.count
             s.hits += kept
             s.lock.unlock()
             if total >= maxHits { s.cancel() }
         }
+        func paths(_ data: Data) -> [String] { data.split(separator: 0).map { String(decoding: $0, as: UTF8.self) } }
         while true {
             let chunk = handle.availableData
             if chunk.isEmpty { break }
             pending.append(chunk)
-            guard let last = pending.lastIndex(of: 0x0A) else { continue }
+            guard let last = pending.lastIndex(of: 0) else { continue }
             let head = pending[pending.startIndex..<last]
             pending = Data(pending[(last + 1)...])
-            flush(String(decoding: head, as: UTF8.self).split(separator: "\n").map(String.init))
+            flush(paths(Data(head)))
         }
-        if !pending.isEmpty { flush([String(decoding: pending, as: UTF8.self)]) }
+        if !pending.isEmpty { flush(paths(pending)) }
         p.waitUntilExit()
         // nothing found: is that the answer, or does the index not cover the folder?
         s.lock.lock()
         let empty = total == 0 && !s.cancelled
         s.lock.unlock()
-        if empty, indexedCount(root) == 0, hasItems(root) {
+        if empty, hasItems(roots[0]), !isIndexed(roots[0], s) {
             s.lock.lock()
             s.notIndexed = true
             s.lock.unlock()
         }
     }
 
-    /// How many items Spotlight knows under `root` (0 when it doesn't index it).
-    static func indexedCount(_ root: String) -> Int {
+    /// Whether Spotlight knows anything under `root`: an `mdfind` for any name, stopped at its first
+    /// answer (the whole count would walk the index for every empty result). `state` lets a cancel stop it.
+    private static func isIndexed(_ root: String, _ s: State?) -> Bool {
         let pipe = Pipe()
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/mdfind")
-        p.arguments = ["-onlyin", root, "-count", "kMDItemFSName == \"*\""]
+        p.arguments = ["-0", "-onlyin", root, "kMDItemFSName == \"*\""]
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return 0 }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        if let s {
+            s.lock.lock()
+            if s.cancelled {
+                s.lock.unlock()
+                return true
+            }
+            s.process = p
+            s.lock.unlock()
+        }
+        guard (try? p.run()) != nil else { return true }
+        let first = pipe.fileHandleForReading.availableData
+        if p.isRunning { p.terminate() }
         p.waitUntilExit()
-        return Int(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        return !first.isEmpty
     }
+
+    /// Whether Spotlight knows anything under `root`.
+    static func indexed(_ root: String) -> Bool { isIndexed(root, nil) }
 
     private static func hasItems(_ root: String) -> Bool {
         ((try? FileManager.default.contentsOfDirectory(atPath: root)) ?? []).contains { !$0.hasPrefix(".") }
