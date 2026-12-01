@@ -68,7 +68,8 @@ final class PreviewTextEditor: NSScrollView, NSTextViewDelegate {
     /// Shows `text` as the file's content, with no changes yet and nothing to undo.
     func load(_ text: String, monospaced: Bool) {
         isDirty = false
-        revision = 0
+        // never back to an earlier number: a save that began before this (a Revert) must not match it
+        revision += 1
         textView.font = monospaced ? NSFont.monospacedSystemFont(ofSize: 11, weight: .regular) : Metrics.textSm
         textView.textColor = Palette.of(self).text
         textView.insertionPointColor = Palette.of(self).text

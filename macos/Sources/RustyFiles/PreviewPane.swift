@@ -512,7 +512,8 @@ final class PreviewPane: FlippedView {
 
     /// Revert: the changes go, the file is read again.
     private func revertEdits() {
-        guard let e = editor, let url = TextFile.currentLocation(of: editRef) ?? shown else { return }
+        // a save in flight would be marked as covering text that is gone
+        guard !saving, let e = editor, let url = TextFile.currentLocation(of: editRef) ?? shown else { return }
         do {
             let file = try TextFile.load(url)
             editFile = file
