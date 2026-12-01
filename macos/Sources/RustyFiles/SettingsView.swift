@@ -320,6 +320,11 @@ extension SettingsContent {
                     get: { AppSettings.confirmDelete.rawValue },
                     set: { AppSettings.confirmDelete = AppSettings.ConfirmDelete(rawValue: $0) ?? .permanent })),
             .card(
+                title: String(localized: "Detect applications when deleting"),
+                detail: String(localized: "Moving an app to the Trash first lists the files it left in your Library (preferences, caches, containers…), so they can go together."),
+                icon: "app-window-mac",
+                control: .toggle(get: { AppSettings.detectAppsOnDelete }, set: { AppSettings.detectAppsOnDelete = $0 })),
+            .card(
                 title: String(localized: "Warn when an extension changes"), detail: nil, icon: "triangle-alert",
                 control: .toggle(get: { AppSettings.warnExtensionChange }, set: { AppSettings.warnExtensionChange = $0 })),
             .card(

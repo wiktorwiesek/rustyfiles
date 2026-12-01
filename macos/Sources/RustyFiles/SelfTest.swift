@@ -17,6 +17,107 @@ enum SelfTest {
         exit(failures == 0 ? 0 : 1)
     }
 
+    /// App Deleter: a fake app and a fake Library with what belongs to it and look-alikes that
+    /// don't; the finder must offer exactly the first, and the Trash and its undo must work.
+    private static func appDeleterChecks(_ root: URL) {
+        let fm = FileManager.default
+        let lib = root.appendingPathComponent("lib"), sys = root.appendingPathComponent("syslib")
+        func make(_ rel: String, in base: URL, file: Bool = false) {
+            let u = base.appendingPathComponent(rel)
+            if file {
+                try? fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? Data(repeating: 1, count: 5000).write(to: u)
+            } else {
+                try? fm.createDirectory(at: u, withIntermediateDirectories: true)
+                try? Data(repeating: 1, count: 5000).write(to: u.appendingPathComponent("data.bin"))
+            }
+        }
+        func app(_ file: String, id: String, name: String, exe: String) -> URL {
+            let a = root.appendingPathComponent("apps/\(file).app")
+            try? fm.createDirectory(at: a.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+            let plist: [String: Any] = ["CFBundleIdentifier": id, "CFBundleName": name, "CFBundleExecutable": exe]
+            (plist as NSDictionary).write(to: a.appendingPathComponent("Contents/Info.plist"), atomically: true)
+            try? Data(repeating: 2, count: 8000).write(to: a.appendingPathComponent("Contents/MacOS/\(exe)"))
+            return a
+        }
+        let id = "com.example.rftestapp", team = "ABCDE12345"
+        let target = app("RF Test App", id: id, name: "RF Test App", exe: "RFTestApp")
+        let shortApp = app("Foo", id: "com.example.foo", name: "Foo", exe: "Foo")
+        let apple = app("Fake Apple", id: "com.apple.faketool", name: "Fake Apple", exe: "FakeApple")
+
+        let mine = [
+            "Application Support/\(id)", "Application Support/RF Test App", "Caches/\(id)", "Caches/RFTestApp",
+            "Logs/RF Test App", "Containers/Com.Example.RFTestApp", "Group Containers/\(team).\(id)",
+            "Group Containers/group.\(id).shared", "Saved Application State/\(id).savedState", "HTTPStorages/\(id)",
+            "HTTPStorages/\(id).binarycookies", "WebKit/\(id)", "Cookies/\(id).binarycookies", "Application Scripts/\(id)",
+            "Caches/com.apple.nsurlsessiond/Downloads/\(id)", "Preferences/\(id).plist",
+            "Preferences/ByHost/\(id).0A1B2C3D-0000-1111-2222-333344445555.plist", "LaunchAgents/\(id).helper.plist",
+            "Caches/\(id).ShipIt", "Preferences/ByHost/\(id).ShipIt.0A1B2C3D-0000-1111-2222-333344445555.plist",
+        ]
+        let decoys = [
+            "Application Support/\(id)2", "Application Support/RF Test", "Application Support/RF Test App Pro",
+            "Application Support/com.example", "Caches/\(id).canary", "Logs/RFTest", "Containers/\(id)2",
+            "Group Containers/\(team).shared", "Group Containers/\(team).Office", "Group Containers/ZZZZZ99999.\(id)",
+            "Group Containers/group.\(id)2", "Saved Application State/\(id)2.savedState", "Preferences/\(id)2.plist",
+            "Preferences/\(id).canary.plist", "Preferences/ByHost/\(id)2.0A1B2C3D-0000-1111-2222-333344445555.plist",
+            "Preferences/ByHost/\(id).canary.0A1B2C3D-0000-1111-2222-333344445555.plist", "LaunchAgents/\(id)2.plist",
+            "HTTPStorages/\(id)2", "WebKit/\(id)2", "Cookies/\(id)2.binarycookies", "Application Scripts/\(id)2",
+            "Caches/com.apple.nsurlsessiond/Downloads/\(id)2",
+            // the short app's folder is not matched by its 3-letter name
+            "Application Support/Foo", "Caches/Foo", "Preferences/com.example.foo.plist",
+        ]
+        for m in mine + decoys { make(m, in: lib, file: m.hasSuffix(".plist") || m.hasSuffix(".binarycookies")) }
+        make("Application Support/\(id)", in: sys)
+        make("Preferences/\(id).plist", in: sys, file: true)
+        make("Application Support/com.apple.faketool", in: lib)
+        make("Preferences/com.apple.faketool.plist", in: lib, file: true)
+        make("Application Support/Fake Apple", in: lib)
+        let roots = AppFinder.Roots(user: lib, system: sys)
+
+        func relative(_ items: [AppItem]) -> Set<String> {
+            Set(items.filter { !$0.isApp }.map { i in
+                let p = i.url.path
+                return p.hasPrefix(lib.path + "/") ? String(p.dropFirst(lib.path.count + 1)) : "sys:" + String(p.dropFirst(sys.path.count + 1))
+            })
+        }
+        var info = AppInfo.read(target)
+        check(info.bundleID == id && info.name == "RF Test App" && info.folderNames == ["RF Test App", "RFTestApp"], "the app's identifier and folder names are read from its Info.plist")
+        info.team = team
+        let found = AppFinder.find(info, roots: roots)
+        let got = relative(found)
+        let want = Set(mine + ["sys:Application Support/\(id)", "sys:Preferences/\(id).plist"])
+        check(found.first?.isApp == true && found.first?.url == target, "the app itself comes first")
+        check(got == want, "the finder proposes exactly the app's own items (missing: \(want.subtracting(got).sorted()), extra: \(got.subtracting(want).sorted()))")
+        check(found.filter { $0.needsAdmin && !$0.isApp }.count == 2 && found.filter { !$0.needsAdmin }.count == 1 + mine.count,
+              "items in /Library need an administrator, the user's own do not")
+        check(!got.contains("Group Containers/\(team).shared") && !got.contains("Application Support/RF Test"), "a look-alike group container or folder is left alone")
+
+        var noTeam = info
+        noTeam.team = nil
+        check(!relative(AppFinder.find(noTeam, roots: roots)).contains("Group Containers/\(team).\(id)"), "without a team the team-prefixed group container is not claimed")
+        let shortFound = relative(AppFinder.find(AppInfo.read(shortApp), roots: roots))
+        check(shortFound == ["Preferences/com.example.foo.plist"], "a name under 4 characters matches nothing by name (\(shortFound.sorted()))")
+        let appleFound = AppFinder.find(AppInfo.read(apple), roots: roots)
+        check(appleFound.count == 1 && appleFound[0].isApp, "an Apple app is offered alone, never its system data")
+        check(AppFinder.refusal(for: URL(fileURLWithPath: "/System/Applications/Calculator.app")) != nil
+            && AppFinder.refusal(for: target) == nil, "an app inside /System is refused")
+        check(AppFinder.groupBelongs("abcde12345.com.example.rftestapp", id: id, team: team.lowercased(), names: []) && !AppFinder.groupBelongs("abcde12345.office", id: id, team: team.lowercased(), names: []),
+              "a group container is matched by its team and identifier only")
+
+        // sizes, then the Trash: the ticked items leave, the look-alikes stay, one undo brings them all back
+        let sized = found.first { $0.url.lastPathComponent == id && $0.url.path.hasPrefix(lib.path) }
+        check(sized.map { AppFinder.size(of: $0.url) > 0 } == true && AppFinder.size(of: target) >= 8000, "the sizes of items and of the app are worked out")
+        let picked = found.filter { !$0.needsAdmin }.map(\.url)
+        let result = AppDeleter.trash(picked)
+        FileUndo.shared.record(.moves(result.pairs), title: String(localized: "Move to Trash"))
+        check(result.failures.isEmpty && result.pairs.count == picked.count, "every ticked item goes to the Trash")
+        check(picked.allSatisfy { !fm.fileExists(atPath: $0.path) }, "the moved items are gone from their places")
+        check(decoys.allSatisfy { fm.fileExists(atPath: lib.appendingPathComponent($0).path) } && fm.fileExists(atPath: sys.appendingPathComponent("Application Support/\(id)").path),
+              "the look-alikes and the administrator's items stay")
+        FileUndo.shared.manager.undo()
+        check(picked.allSatisfy { fm.fileExists(atPath: $0.path) }, "one undo brings the app and all its leftovers back")
+    }
+
     static func run() {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("rf-selftest-\(UUID().uuidString)")
@@ -32,6 +133,8 @@ enum SelfTest {
         tileItem.tile.hovered = true
         tileItem.prepareForReuse()
         check(!tileItem.tile.hovered && tileItem.tile.hoverPoint == nil, "a reused grid tile forgets the old item's hover")
+
+        appDeleterChecks(root)
 
         // 0. the Git look-up ends at the disk's root and finds a repository from inside it (issue 429)
         check(GitRepo.repoRoot(URL(fileURLWithPath: "/")) == nil, "no repository above the root")
