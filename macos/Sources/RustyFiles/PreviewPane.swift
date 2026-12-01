@@ -3,6 +3,7 @@ import AVFoundation
 import AVKit
 import ImageIO
 import Quartz
+import UniformTypeIdentifiers
 
 /// The preview / details pane at the right of the list (preview.rs): a large picture of the
 /// focused item, its name, and its properties. Quick Look draws the picture, so pictures,
@@ -26,6 +27,20 @@ final class PreviewPane: FlippedView {
     private var shown: URL?
     private var properties: [(String, String)] = []
     private var generation = 0
+    /// The strip under the picture: Edit (or why there is none), and Revert / Save / Done while editing.
+    private let actionBar = PreviewActionBar()
+    /// The text editor over the picture while a text file is edited, and what it takes to write it back.
+    private var editor: PreviewTextEditor?
+    private var editFile: TextFile?
+    private let commentKey = NSTextField(labelWithString: String(localized: "Comments"))
+    private var commentField: CommentField?
+    /// A question about unsaved changes is on screen; the item it was asked for waits in `pending`.
+    private var leaving = false
+    private var pending: URL?
+    /// The editor was kept (Cancel): the list should select the edited file again.
+    var onStay: ((URL) -> Void)?
+    /// Panes with unsaved edits, so closing a window or quitting can ask first.
+    private static let all = NSHashTable<PreviewPane>.weakObjects()
     /// The file whose playback last stopped part way, and where (seconds): back on it, the
     /// player is put at that place, so Play goes on from there (issue 326). One for the app,
     /// as the pane of another tab or window may be the one that shows the file next.
@@ -45,7 +60,13 @@ final class PreviewPane: FlippedView {
         empty.alignment = .center
         emptyIcon.image = Icons.named("panel-right")
         emptyIcon.contentTintColor = .tertiaryLabelColor
-        [visualBox, nameLabel, rows].forEach(content.addSubview)
+        [visualBox, nameLabel, rows, actionBar, commentKey].forEach(content.addSubview)
+        commentKey.font = Metrics.textXs
+        actionBar.onEdit = { [weak self] in self?.beginEditing() }
+        actionBar.onSave = { [weak self] in self?.saveEdits() }
+        actionBar.onRevert = { [weak self] in self?.revertEdits() }
+        actionBar.onDone = { [weak self] in self?.finishEditing() }
+        Self.all.add(self)
         scroll.documentView = content
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
@@ -79,17 +100,23 @@ final class PreviewPane: FlippedView {
         layoutContent()
     }
 
-    /// `p_3 gap_3`: the picture 232 high, the name, then the property rows.
+    /// `p_3 gap_3`: the picture 232 high (taller while editing), the strip of edit buttons, the
+    /// name, then the property rows and the comment.
     private func layoutContent() {
         let details = AppSettings.previewDetails
         nameLabel.isHidden = !details
         rows.isHidden = !details
+        let comment = details && shown != nil && commentField != nil
+        commentKey.isHidden = !comment
+        commentField?.isHidden = !comment
         if !details {
-            // only the picture, as large as the pane
+            // only the picture (or the editor), as large as the pane, with the edit strip under it
             let w = scroll.contentSize.width, h = scroll.contentSize.height
-            visualBox.frame = NSRect(x: 12, y: 12, width: w - 24, height: h - 24)
-            quickLook?.frame = visualBox.bounds
-            iconView.frame = NSRect(x: (w - 24 - 96) / 2, y: (h - 24 - 96) / 2, width: 96, height: 96)
+            let barH = actionBar.fit(width: w - 24)
+            let gap: CGFloat = barH > 0 ? 8 : 0
+            visualBox.frame = NSRect(x: 12, y: 12, width: w - 24, height: max(h - 24 - barH - gap, 60))
+            fitVisual()
+            actionBar.frame.origin = NSPoint(x: 12, y: visualBox.frame.maxY + gap)
             content.frame = NSRect(x: 0, y: 0, width: w, height: h)
             return
         }
@@ -97,11 +124,15 @@ final class PreviewPane: FlippedView {
         let w = scroll.contentSize.width
         let inner = w - 24
         var y: CGFloat = 12
-        let visualH: CGFloat = 232
+        let visualH: CGFloat = editor == nil ? 232 : max(232, scroll.contentSize.height - 24 - 90)
         visualBox.frame = NSRect(x: 12, y: y, width: inner, height: visualH)
-        quickLook?.frame = visualBox.bounds
-        iconView.frame = NSRect(x: (inner - 96) / 2, y: (visualH - 96) / 2, width: 96, height: 96)
+        fitVisual()
         y += visualH + 12
+        let barH = actionBar.fit(width: inner)
+        if barH > 0 {
+            actionBar.frame.origin = NSPoint(x: 12, y: y)
+            y += barH + 12
+        }
         nameLabel.preferredMaxLayoutWidth = inner
         let nh = nameLabel.sizeThatFits(NSSize(width: inner, height: 200)).height
         nameLabel.frame = NSRect(x: 12, y: y, width: inner, height: nh)
@@ -109,6 +140,7 @@ final class PreviewPane: FlippedView {
         let rh = layoutRows(width: inner)
         rows.frame = NSRect(x: 12, y: y, width: inner, height: rh)
         y += rh + 12
+        y += layoutComment(x: 12, y: y, width: inner)
         content.frame = NSRect(x: 0, y: 0, width: w, height: max(y, scroll.contentSize.height))
     }
 
@@ -116,15 +148,42 @@ final class PreviewPane: FlippedView {
         let w = scroll.contentSize.width, h = scroll.contentSize.height
         let side = min(h - 24, 320, w * 0.4)
         visualBox.frame = NSRect(x: 12, y: 12, width: side, height: side)
-        quickLook?.frame = visualBox.bounds
-        iconView.frame = NSRect(x: (side - 96) / 2, y: (side - 96) / 2, width: 96, height: 96)
+        fitVisual()
         let x = 12 + side + 16, inner = w - x - 12
         nameLabel.preferredMaxLayoutWidth = inner
         let nh = nameLabel.sizeThatFits(NSSize(width: inner, height: 200)).height
         nameLabel.frame = NSRect(x: x, y: 12, width: inner, height: nh)
+        var y = 12 + nh + 10
+        let barH = actionBar.fit(width: inner)
+        if barH > 0 {
+            actionBar.frame.origin = NSPoint(x: x, y: y)
+            y += barH + 10
+        }
         let rh = layoutRows(width: inner)
-        rows.frame = NSRect(x: x, y: 12 + nh + 10, width: inner, height: rh)
-        content.frame = NSRect(x: 0, y: 0, width: w, height: max(12 + nh + 10 + rh + 12, side + 24, h))
+        rows.frame = NSRect(x: x, y: y, width: inner, height: rh)
+        y += rh + 10
+        y += layoutComment(x: x, y: y, width: inner)
+        content.frame = NSRect(x: 0, y: 0, width: w, height: max(y + 2, side + 24, h))
+    }
+
+    /// Fits the picture, the icon and the editor to the picture's box.
+    private func fitVisual() {
+        let size = visualBox.bounds.size
+        quickLook?.frame = visualBox.bounds
+        editor?.frame = visualBox.bounds
+        iconView.frame = NSRect(x: (size.width - 96) / 2, y: (size.height - 96) / 2, width: 96, height: 96)
+    }
+
+    /// The "Comments" key and its field, like a property row; returns the height taken (with
+    /// the gap after it), 0 when there is no field.
+    private func layoutComment(x: CGFloat, y: CGFloat, width: CGFloat) -> CGFloat {
+        guard let field = commentField, !field.isHidden else { return 0 }
+        let fw = width - 100
+        field.preferredMaxLayoutWidth = fw - 8
+        let fh = max(field.sizeThatFits(NSSize(width: fw, height: 400)).height, 22)
+        commentKey.frame = NSRect(x: x, y: y + 3, width: 92, height: 16)
+        field.frame = NSRect(x: x + 100, y: y, width: fw, height: fh)
+        return fh + 12
     }
 
     /// Key 92 wide in the secondary colour, the value beside it (`prop_row`).
@@ -144,9 +203,16 @@ final class PreviewPane: FlippedView {
 
     // MARK: what it shows
 
-    /// Shows `url` (the focused item), or the empty prompt for nil.
+    /// Shows `url` (the focused item), or the empty prompt for nil. While a text file is being
+    /// edited, a different item is shown only once its changes are saved or let go.
     func show(_ url: URL?) {
         guard url != shown || url == nil else { return }
+        if editor != nil, url != shown {
+            if leaving { pending = url; return }
+            if editor?.isDirty == true { return askToLeave(for: url) }
+            endEditing()
+        }
+        commentField?.commit()
         rememberPlace()
         shown = url
         generation += 1
@@ -154,6 +220,7 @@ final class PreviewPane: FlippedView {
         scroll.isHidden = none
         empty.isHidden = !none
         emptyIcon.isHidden = !none
+        actionBar.set(.hidden)
         guard let url else {
             quickLook?.previewItem = nil
             return
@@ -178,6 +245,21 @@ final class PreviewPane: FlippedView {
             quickLook?.previewItem = url as NSURL
             if let r = Self.resume, r.url == url { putBack(at: r.at, gen: generation, tries: 20) }
         }
+        if let field = commentField {
+            field.show(url)
+        } else {
+            let field = CommentField(url: url)
+            field.onResize = { [weak self] in self?.needsLayout = true }
+            content.addSubview(field)
+            commentField = field
+        }
+        commentField?.isEnabled = FileManager.default.isWritableFile(atPath: url.path)
+        loadProperties(url, folder: folder)
+        if !folder { offerEditing(url) }
+        needsLayout = true
+    }
+
+    private func loadProperties(_ url: URL, folder: Bool) {
         setProperties(Self.quickProperties(url, folder: folder))
         // the slow ones (folder contents, picture size, duration) come when they are known
         let gen = generation
@@ -190,7 +272,6 @@ final class PreviewPane: FlippedView {
                 }
             }
         }
-        needsLayout = true
     }
 
     /// Quick Look's player, when the shown item is a sound or a video it has loaded.
@@ -232,10 +313,205 @@ final class PreviewPane: FlippedView {
 
     /// Forgets what it showed, so the next `show` reads it again (the file changed).
     func reload() {
+        guard editor == nil else { return }
         let u = shown
         shown = nil
         show(u)
     }
+
+    // MARK: quick edit
+
+    /// Whether the pane has edits that are not saved.
+    var hasUnsavedEdits: Bool { editor?.isDirty == true }
+
+    /// Before the app quits or a window closes: true when no pane holds unsaved edits, or the
+    /// user chose to lose them.
+    static func confirmDiscardingEdits(in window: NSWindow? = nil) -> Bool {
+        guard let pane = all.allObjects.first(where: { $0.hasUnsavedEdits && (window == nil || $0.window === window || $0.window == nil) }),
+            let name = pane.shown.map({ FileManager.default.displayName(atPath: $0.path) })
+        else { return true }
+        let alert = NSAlert()
+        alert.messageText = String(localized: "“\(name)” has changes that aren’t saved.")
+        alert.informativeText = String(localized: "They will be lost if you go on.")
+        alert.addButton(withTitle: String(localized: "Cancel"))
+        alert.addButton(withTitle: String(localized: "Discard Changes"))
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    /// For a file that is not a folder: Edit when it is text that can be written, else why not.
+    private func offerEditing(_ url: URL) {
+        let gen = generation
+        DispatchQueue.global(qos: .userInitiated).async {
+            let a = TextFile.availability(url)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard gen == self.generation, self.editor == nil else { return }
+                    switch a {
+                    case .notText: self.actionBar.set(.hidden)
+                    case .blocked(let why): self.actionBar.set(.blocked(why))
+                    case .editable: self.actionBar.set(.canEdit)
+                    }
+                    self.needsLayout = true
+                }
+            }
+        }
+    }
+
+    /// Proportional type for prose, monospaced for code, data and everything unknown.
+    private static func wantsMonospace(_ url: URL) -> Bool {
+        guard let type = try? url.resourceValues(forKeys: [.contentTypeKey]).contentType else { return true }
+        let prose: [UTType] = [.plainText, .utf8PlainText, .utf16PlainText, .rtf]
+        return !(prose.contains(type) || type.identifier == "net.daringfireball.markdown")
+    }
+
+    /// Edit: reads the file (off the main thread) and puts the editor over the picture.
+    private func beginEditing() {
+        guard let url = shown, editor == nil else { return }
+        let gen = generation
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try TextFile.load(url) }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard gen == self.generation, self.editor == nil else { return }
+                    switch result {
+                    case .success(let file): self.startEditor(file, url)
+                    case .failure(let error): self.actionBar.set(.blocked(error.localizedDescription))
+                    }
+                    self.needsLayout = true
+                }
+            }
+        }
+    }
+
+    /// Development aid (RF_DEMO_EDIT): presses Edit, and RF_DEMO_COMMENT types that comment.
+    func demoEdit() {
+        if let text = ProcessInfo.processInfo.environment["RF_DEMO_COMMENT"], let field = commentField {
+            field.stringValue = text
+            field.commit()
+        }
+        beginEditing()
+        if let text = ProcessInfo.processInfo.environment["RF_DEMO_EDIT_APPEND"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.demoAppend(text) }
+        }
+    }
+
+    /// Development aid (RF_DEMO_EDIT_APPEND): types `text` at the end of what is being edited.
+    func demoAppend(_ text: String) { editor?.demoAppend(text) }
+
+    private func startEditor(_ file: TextFile, _ url: URL) {
+        let e = PreviewTextEditor(frame: visualBox.bounds)
+        e.load(file.text, monospaced: Self.wantsMonospace(url))
+        e.onChange = { [weak self] in self?.editChanged() }
+        e.onSave = { [weak self] in self?.saveEdits() }
+        visualBox.addSubview(e)
+        editor = e
+        editFile = file
+        quickLook?.isHidden = true
+        iconView.isHidden = true
+        editChanged()
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+        e.focus()
+    }
+
+    private func editChanged() {
+        guard let e = editor, let f = editFile else { return }
+        var info = f.encodingName + " · " + f.newline.name
+        if f.mixedNewlines { info += " · " + String(localized: "mixed line endings become \(f.newline.name)") }
+        actionBar.set(.editing(info: info, dirty: e.isDirty))
+        needsLayout = true
+    }
+
+    private func fail(_ error: Error) {
+        if let window { NSAlert(error: error).beginSheetModal(for: window) } else { NSAlert(error: error).runModal() }
+    }
+
+    /// Save (⌘S): writes the file in its own encoding and line endings; the editor stays open.
+    @discardableResult
+    private func saveEdits() -> Bool {
+        guard let e = editor, let file = editFile, let url = shown, e.isDirty else { return true }
+        let text = e.text
+        do {
+            try file.save(text, to: url)
+        } catch {
+            fail(error)
+            return false
+        }
+        e.markSaved(text)
+        quickLook?.refreshPreviewItem()
+        loadProperties(url, folder: false)
+        return true
+    }
+
+    /// Revert: the changes go, the file is read again.
+    private func revertEdits() {
+        guard let e = editor, let url = shown else { return }
+        do {
+            let file = try TextFile.load(url)
+            editFile = file
+            e.load(file.text, monospaced: Self.wantsMonospace(url))
+            editChanged()
+            e.focus()
+        } catch { fail(error) }
+    }
+
+    /// Done: back to the picture, after asking when there are unsaved changes.
+    private func finishEditing() {
+        if editor?.isDirty == true { return askToLeave(for: shown) }
+        endEditing()
+    }
+
+    private func endEditing() {
+        guard let e = editor else { return }
+        e.removeFromSuperview()
+        editor = nil
+        editFile = nil
+        if shown != nil {
+            quickLook?.isHidden = false
+            quickLook?.refreshPreviewItem()
+            actionBar.set(.canEdit)
+            window?.makeFirstResponder(nil)
+        }
+        needsLayout = true
+    }
+
+    /// Unsaved changes with another item (or nothing) about to be shown, or Done pressed
+    /// (`target` is the shown file then): Save, Don't Save or Cancel.
+    private func askToLeave(for target: URL?) {
+        guard let name = shown.map({ FileManager.default.displayName(atPath: $0.path) }) else { return }
+        let stayingHere = target == shown
+        leaving = true
+        pending = stayingHere ? nil : target
+        let alert = NSAlert()
+        alert.messageText = String(localized: "Save the changes to “\(name)”?")
+        alert.informativeText = String(localized: "Your changes will be lost if you don’t save them.")
+        alert.addButton(withTitle: String(localized: "Save"))
+        alert.addButton(withTitle: String(localized: "Don’t Save"))
+        alert.addButton(withTitle: String(localized: "Cancel"))
+        let answered: (NSApplication.ModalResponse) -> Void = { [weak self] r in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.leaving = false
+                let next = self.pending
+                self.pending = nil
+                switch r {
+                case .alertFirstButtonReturn:
+                    guard self.saveEdits() else { return self.stay() }
+                    self.endEditing()
+                    if !stayingHere { self.show(next) }
+                case .alertSecondButtonReturn:
+                    self.endEditing()
+                    if !stayingHere { self.show(next) }
+                default:
+                    self.stay()
+                }
+            }
+        }
+        if let window { alert.beginSheetModal(for: window, completionHandler: answered) } else { answered(alert.runModal()) }
+    }
+
+    /// Stays on the edited file: the list is asked to select it again.
+    private func stay() { if let u = shown { onStay?(u) } }
 
     private func setProperties(_ list: [(String, String)]) {
         properties = list

@@ -139,12 +139,29 @@ enum ListColumn: String, CaseIterable {
     /// More columns (Windows' "More columns…", prop_chooser.rs): the file's own properties,
     /// read from Spotlight.
     case dimensions, duration, artist, album, title, camera
+    /// ForkLift 4.5's additions: Finder comments, when the item came to this Mac and was last
+    /// opened, an app's version, a song's rating / genre / year, a document's pages, a
+    /// recording's bit rate, and the address a download came from.
+    case comments, dateAdded, lastOpened, version, rating, genre, year, pages, bitRate, whereFrom
 
     /// The columns that can be turned on or off (Settings › Layout › Details columns).
-    static let optional: [ListColumn] = [.modified, .created, .type, .size, .tags, .git, .dimensions, .duration, .artist, .album, .title, .camera]
+    static let optional: [ListColumn] = [
+        .modified, .created, .dateAdded, .lastOpened, .type, .size, .tags, .comments, .git,
+        .dimensions, .duration, .artist, .album, .title, .camera, .version, .rating, .genre, .year, .pages, .bitRate, .whereFrom,
+    ]
 
-    /// The Spotlight properties.
-    var isProperty: Bool { [.dimensions, .duration, .artist, .album, .title, .camera].contains(self) }
+    /// The columns whose text is read from the file's metadata, not from the listing.
+    private static let propertyColumns: Set<ListColumn> = [
+        .dimensions, .duration, .artist, .album, .title, .camera, .comments, .dateAdded, .lastOpened, .version, .rating, .genre,
+        .year, .pages, .bitRate, .whereFrom,
+    ]
+
+    /// The metadata columns.
+    var isProperty: Bool { Self.propertyColumns.contains(self) }
+
+    /// In the header menu's own list rather than under "More columns": the ones every folder
+    /// can have a use for.
+    var isCommon: Bool { !isProperty || self == .comments || self == .dateAdded || self == .lastOpened }
 
     var title: String {
         switch self {
@@ -162,6 +179,16 @@ enum ListColumn: String, CaseIterable {
         case .album: String(localized: "Album")
         case .title: String(localized: "Title")
         case .camera: String(localized: "Camera")
+        case .comments: String(localized: "Comments")
+        case .dateAdded: String(localized: "Date added")
+        case .lastOpened: String(localized: "Last opened")
+        case .version: String(localized: "Version")
+        case .rating: String(localized: "Rating")
+        case .genre: String(localized: "Genre")
+        case .year: String(localized: "Year")
+        case .pages: String(localized: "Pages")
+        case .bitRate: String(localized: "Bit rate")
+        case .whereFrom: String(localized: "Downloaded from")
         }
     }
 
@@ -175,7 +202,11 @@ enum ListColumn: String, CaseIterable {
         case .folder: 240
         case .dimensions: 110
         case .duration: 80
-        case .artist, .album, .title, .camera: 140
+        case .artist, .album, .title, .camera, .genre, .whereFrom: 140
+        case .dateAdded, .lastOpened: 150
+        case .comments: 200
+        case .version, .rating, .bitRate: 90
+        case .year, .pages: 70
         }
     }
 
@@ -184,11 +215,11 @@ enum ListColumn: String, CaseIterable {
 
     var sort: SortColumn {
         switch self {
-        case .name, .tags, .git, .folder, .dimensions, .duration, .artist, .album, .title, .camera: .name
         case .modified: .modified
         case .created: .created
         case .type: .kind
         case .size: .size
+        default: .name
         }
     }
 
@@ -284,11 +315,11 @@ final class ListHeaderView: HoverView {
     /// "More columns…": the file properties are in it too).
     override func menu(for event: NSEvent) -> NSMenu? {
         let b = MenuBuilder()
-        for c in ListColumn.optional where !c.isProperty {
+        for c in ListColumn.optional where c.isCommon {
             b.add(c.title, checked: AppSettings.showsColumn(c)) { AppSettings.setShowsColumn(c, !AppSettings.showsColumn(c)) }
         }
         b.sub(String(localized: "More columns"), "columns-3") { m in
-            for c in ListColumn.optional where c.isProperty {
+            for c in ListColumn.optional where !c.isCommon {
                 m.add(c.title, checked: AppSettings.showsColumn(c)) { AppSettings.setShowsColumn(c, !AppSettings.showsColumn(c)) }
             }
         }
