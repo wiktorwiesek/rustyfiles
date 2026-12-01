@@ -1280,5 +1280,9 @@
 "They stay in the Trash.": "Zostają w Koszu.",
 "Nothing was renamed.": "Nic nie zostało zmienione.",
 "Some items could not be put back under their old names; ⌘Z puts them back.": "Nie wszystkie elementy udało się przywrócić do starych nazw; ⌘Z je przywróci.",
-"Reading tags…": "Wczytywanie tagów…"
+"Reading tags…": "Wczytywanie tagów…",
+"“%@” was not moved: the name is already taken": "„%@” nie został przeniesiony: ta nazwa jest już zajęta",
+"“%@” could not be put back from the Trash: %@": "Nie udało się przywrócić „%1$@” z Kosza: %2$@",
+"“%@” could not be put back from the Trash: something is in its place": "Nie udało się przywrócić „%@” z Kosza: jego miejsce jest zajęte",
+"“%@” could not be removed: %@": "Nie udało się usunąć „%1$@”: %2$@"
 }
