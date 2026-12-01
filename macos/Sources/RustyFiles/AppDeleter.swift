@@ -8,8 +8,10 @@ import Security
 /// What counts as "the app's" is deliberately narrow. The bundle identifier must match
 /// exactly (ignoring case); the team identifier only opens Group Containers whose name also
 /// names this app; a folder named like the app counts only in the three folders apps really
-/// name that way. Nothing under 4 characters is matched by name, nothing outside the folders
-/// listed in `AppFinder`, and Apple's own apps never get their system data offered.
+/// name that way, and is never ticked by itself. Nothing under 4 characters is matched by
+/// name, nothing outside the folders listed in `AppFinder`, and Apple's own apps never get
+/// their system data offered. When another copy of the app is installed (an old version, a
+/// beta, the same app on a disk image), what the copies share is listed but left unticked.
 
 // MARK: - the app
 
@@ -17,10 +19,12 @@ struct AppInfo: Sendable {
     let url: URL
     /// What the Finder shows: the file name without ".app".
     let name: String
+    /// As written in the Info.plist (the search ignores its case, the lookups keep it).
     let bundleID: String?
     /// The code signature's team, which prefixes the app's Group Containers.
     var team: String?
     /// The names the app's folders may carry (Application Support/<name>), 4 characters or more.
+    /// The executable's name is left out: every channel of an app (Firefox, Nightly…) has the same one.
     let folderNames: [String]
 
     /// Apple's own apps keep their data in the system's care: only the app itself is offered.
@@ -29,16 +33,16 @@ struct AppInfo: Sendable {
     /// Names too common to say whose folder it is.
     private static let generic: Set<String> = ["electron", "python", "java", "node", "chrome", "chromium"]
 
-    nonisolated static func read(_ app: URL) -> AppInfo {
+    nonisolated static func read(_ app: URL, withTeam: Bool = true) -> AppInfo {
         let plist = NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist")) as? [String: Any] ?? [:]
         let id = (plist["CFBundleIdentifier"] as? String).flatMap { $0.count >= 4 ? $0 : nil }
         let base = app.deletingPathExtension().lastPathComponent
         var names: [String] = []
-        for n in [base, plist["CFBundleName"] as? String, plist["CFBundleDisplayName"] as? String, plist["CFBundleExecutable"] as? String] {
+        for n in [base, plist["CFBundleName"] as? String, plist["CFBundleDisplayName"] as? String] {
             guard let n, n.count >= 4, !generic.contains(n.lowercased()), !names.contains(where: { $0.caseInsensitiveCompare(n) == .orderedSame }) else { continue }
             names.append(n)
         }
-        return AppInfo(url: app, name: base, bundleID: id, team: team(of: app), folderNames: names)
+        return AppInfo(url: app, name: base, bundleID: id, team: withTeam ? team(of: app) : nil, folderNames: names)
     }
 
     /// The signature's team identifier (nil for an unsigned or ad-hoc signed app).
@@ -53,10 +57,26 @@ struct AppInfo: Sendable {
 
 /// One thing the sheet offers: the app itself or something it left.
 struct AppItem: Sendable {
+    /// Why an item is not ticked, or not offered at all.
+    enum Flag: Sendable {
+        /// Ticked.
+        case none
+        /// In /Library, or the app itself is not ours to change: shown, but not offered.
+        case admin
+        /// Its app can't be moved, so what it left stays too.
+        case blocked
+        /// Found only because a folder carries the app's name: could be someone else's.
+        case nameOnly
+        /// Another copy of the app may still use it.
+        case shared
+    }
+
     let url: URL
     let isApp: Bool
-    /// In /Library, or the app's own folder is not ours to change: shown, but not offered.
-    let needsAdmin: Bool
+    let flag: Flag
+
+    var disabled: Bool { flag == .admin || flag == .blocked }
+    var ticked: Bool { flag == .none }
 }
 
 // MARK: - the search
@@ -81,48 +101,111 @@ enum AppFinder {
             : nil
     }
 
-    /// The app and what it left, quickly: only the folders below, one level deep.
-    nonisolated static func find(_ info: AppInfo, roots: Roots) -> [AppItem] {
+    nonisolated static func canonical(_ u: URL) -> String { u.resolvingSymlinksInPath().standardizedFileURL.path }
+
+    /// The apps in the usual folders (one level deep): where other copies of an app are likely to be.
+    nonisolated static func appsInStandardFolders() -> [URL] {
         let fm = FileManager.default
-        var found = [AppItem(url: info.url, isApp: true, needsAdmin: !fm.isDeletableFile(atPath: info.url.path))]
-        guard !info.isApple, let id = info.bundleID?.lowercased() else { return found }
+        return [URL(fileURLWithPath: "/Applications"), fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications")].flatMap { dir in
+            ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [])) ?? []).filter { $0.pathExtension.lowercased() == "app" }
+        }
+    }
+
+    /// The other apps among `candidates` that share the app's bundle identifier or one of its
+    /// folder names. Apps in `selected` (being deleted too), inside the Trash or inside another
+    /// app do not count.
+    nonisolated static func siblings(of info: AppInfo, among candidates: [URL], excluding selected: Set<String>) -> [AppInfo] {
+        let id = info.bundleID?.lowercased()
         let names = Set(info.folderNames.map { $0.lowercased() })
+        var seen: Set<String> = [canonical(info.url)]
+        var out: [AppInfo] = []
+        for c in candidates {
+            let p = canonical(c)
+            let inner = p.components(separatedBy: "/").dropLast().contains { $0.lowercased().hasSuffix(".app") }
+            guard !selected.contains(p), !inner, !p.contains("/.Trash/"), seen.insert(p).inserted else { continue }
+            let other = AppInfo.read(c, withTeam: false)
+            let sameID = id != nil && other.bundleID?.lowercased() == id
+            if sameID || !names.isDisjoint(with: other.folderNames.map { $0.lowercased() }) { out.append(other) }
+        }
+        return out
+    }
+
+    /// The app and what it left, quickly: only the folders below, one level deep. `siblings` are
+    /// other copies of the app that stay, whose shared items come out unticked.
+    nonisolated static func find(_ info: AppInfo, roots: Roots, siblings: [AppInfo] = []) -> [AppItem] {
+        let fm = FileManager.default
+        let appFlag: AppItem.Flag = fm.isDeletableFile(atPath: info.url.path) ? .none : .admin
+        var found = [AppItem(url: info.url, isApp: true, flag: appFlag)]
+        guard !info.isApple, let idRaw = info.bundleID else { return found }
+        let id = idRaw.lowercased()
+        let names = Set(info.folderNames.map { $0.lowercased() })
+        let sharedID = siblings.contains { $0.bundleID?.lowercased() == id }
+        let sharedNames = Set(siblings.flatMap { $0.folderNames.map { $0.lowercased() } }).intersection(names)
         var seen = Set([info.url.standardizedFileURL.path])
 
-        func add(_ dir: URL, admin: Bool, _ matches: (String) -> Bool, exact: [String]) {
-            for name in entries(in: dir, exact: exact).sorted() where matches(name.lowercased()) {
+        /// `byID` says it is the app's by identifier; `byName` by a name only (never ticked).
+        func add(_ dir: URL, admin: Bool, byID: (String) -> Bool, byName: (String) -> Bool = { _ in false },
+                 nameShared: (String) -> Bool = { _ in false }, exact: [String]) {
+            for name in entries(in: dir, exact: exact).sorted() {
+                let low = name.lowercased()
+                var flag: AppItem.Flag
+                if byID(low) {
+                    flag = sharedID ? .shared : .none
+                } else if byName(low) {
+                    flag = nameShared(low) ? .shared : .nameOnly
+                } else {
+                    continue
+                }
+                // what is not ours to move outranks the rest
+                if admin { flag = .admin } else if appFlag != .none { flag = .blocked }
                 let u = dir.appendingPathComponent(name)
-                if seen.insert(u.standardizedFileURL.path).inserted { found.append(AppItem(url: u, isApp: false, needsAdmin: admin)) }
+                if seen.insert(u.standardizedFileURL.path).inserted { found.append(AppItem(url: u, isApp: false, flag: flag)) }
             }
         }
         /// Named exactly like the identifier plus one of the endings.
         func ids(_ endings: [String]) -> (String) -> Bool { { n in endings.contains { n == id + $0 } } }
+        let inNames: (String) -> Bool = { names.contains($0) }
+        let nameIsShared: (String) -> Bool = { sharedNames.contains($0) }
+        let nameFolders = info.folderNames
         // per-host preferences: <id>.<host UUID>.plist, and the same for the Squirrel updater's ".ShipIt"
         let uuid = try? NSRegularExpression(pattern: "^" + NSRegularExpression.escapedPattern(for: id) + "(\\.shipit)?\\.[0-9a-f-]{8,}\\.plist$")
 
         for (root, admin) in [(roots.user, false), (roots.system, true)] {
-            add(root.appendingPathComponent("Application Support"), admin: admin, { $0 == id || names.contains($0) }, exact: [id] + info.folderNames)
-            add(root.appendingPathComponent("Caches"), admin: admin, { $0 == id || $0 == id + ".shipit" || names.contains($0) }, exact: [id] + info.folderNames)
-            add(root.appendingPathComponent("Preferences"), admin: admin, ids([".plist"]), exact: [id + ".plist"])
-            add(root.appendingPathComponent("Logs"), admin: admin, { $0 == id || names.contains($0) }, exact: [id] + info.folderNames)
+            add(root.appendingPathComponent("Application Support"), admin: admin, byID: { $0 == id }, byName: inNames, nameShared: nameIsShared, exact: [idRaw] + nameFolders)
+            add(root.appendingPathComponent("Caches"), admin: admin, byID: { $0 == id || $0 == id + ".shipit" }, byName: inNames, nameShared: nameIsShared, exact: [idRaw] + nameFolders)
+            add(root.appendingPathComponent("Preferences"), admin: admin, byID: ids([".plist"]), exact: [idRaw + ".plist"])
+            add(root.appendingPathComponent("Logs"), admin: admin, byID: { $0 == id }, byName: inNames, nameShared: nameIsShared, exact: [idRaw] + nameFolders)
             // com.example.app.plist and its helpers' com.example.app.helper.plist
-            add(root.appendingPathComponent("LaunchAgents"), admin: admin, { $0 == id + ".plist" || ($0.hasPrefix(id + ".") && $0.hasSuffix(".plist")) }, exact: [id + ".plist"])
+            add(root.appendingPathComponent("LaunchAgents"), admin: admin, byID: { $0 == id + ".plist" || ($0.hasPrefix(id + ".") && $0.hasSuffix(".plist")) }, exact: [idRaw + ".plist"])
             if admin { continue }
-            add(root.appendingPathComponent("Preferences/ByHost"), admin: false, { n in
+            add(root.appendingPathComponent("Preferences/ByHost"), admin: false, byID: { n in
                 uuid?.firstMatch(in: n, range: NSRange(n.startIndex..., in: n)) != nil
             }, exact: [])
-            add(root.appendingPathComponent("Containers"), admin: false, { $0 == id }, exact: [id])
-            add(root.appendingPathComponent("Saved Application State"), admin: false, ids([".savedstate"]), exact: [id + ".savedState"])
-            add(root.appendingPathComponent("HTTPStorages"), admin: false, ids(["", ".binarycookies"]), exact: [id, id + ".binarycookies"])
-            add(root.appendingPathComponent("WebKit"), admin: false, ids([""]), exact: [id])
-            add(root.appendingPathComponent("Cookies"), admin: false, ids([".binarycookies"]), exact: [id + ".binarycookies"])
-            add(root.appendingPathComponent("Application Scripts"), admin: false, ids([""]), exact: [id])
-            add(root.appendingPathComponent("Caches/com.apple.nsurlsessiond/Downloads"), admin: false, ids([""]), exact: [id])
+            add(root.appendingPathComponent("Containers"), admin: false, byID: { $0 == id }, exact: [idRaw])
+            add(root.appendingPathComponent("Saved Application State"), admin: false, byID: ids([".savedstate"]), exact: [idRaw + ".savedState"])
+            add(root.appendingPathComponent("HTTPStorages"), admin: false, byID: ids(["", ".binarycookies"]), exact: [idRaw, idRaw + ".binarycookies"])
+            add(root.appendingPathComponent("WebKit"), admin: false, byID: ids([""]), exact: [idRaw])
+            add(root.appendingPathComponent("Cookies"), admin: false, byID: ids([".binarycookies"]), exact: [idRaw + ".binarycookies"])
+            add(root.appendingPathComponent("Application Scripts"), admin: false, byID: ids([""]), exact: [idRaw])
+            add(root.appendingPathComponent("Caches/com.apple.nsurlsessiond/Downloads"), admin: false, byID: ids([""]), exact: [idRaw])
             let groups = root.appendingPathComponent("Group Containers")
-            add(groups, admin: false, { groupBelongs($0, id: id, team: info.team?.lowercased(), names: names)
-                || groupMetadataBelongs(groups.appendingPathComponent($0), id: id, team: info.team?.lowercased(), names: names) }, exact: [])
+            let team = info.team?.lowercased()
+            add(groups, admin: false, byID: { groupBelongs($0, id: id, team: team, names: [])
+                || groupMetadataBelongs(groups.appendingPathComponent($0), id: id, team: team, names: []) },
+                byName: { groupBelongs($0, id: id, team: team, names: names) },
+                nameShared: { _ in !sharedNames.isEmpty }, exact: [])
         }
         return found
+    }
+
+    /// An item two selected apps would both offer is listed once, under the first.
+    nonisolated static func dedupe(_ reports: [AppReport]) -> [AppReport] {
+        var seen = Set(reports.map { $0.info.url.standardizedFileURL.path })
+        return reports.map { r in
+            var report = r
+            report.items = r.items.filter { $0.isApp || seen.insert($0.url.standardizedFileURL.path).inserted }
+            return report
+        }
     }
 
     /// The names inside `dir`. A folder macOS keeps closed (Containers without Full Disk
@@ -178,7 +261,16 @@ enum AppFinder {
 /// What the search found for one app.
 struct AppReport: Sendable {
     let info: AppInfo
-    let items: [AppItem]
+    var items: [AppItem]
+    /// Other copies of the app that stay.
+    var siblings: [AppInfo] = []
+}
+
+/// What the sheet's Move to Trash sends: the apps, each with the leftovers ticked for it (which
+/// stay in place if the app itself can't be moved), and whatever else was selected.
+struct TrashPlan: Sendable {
+    var others: [URL]
+    var apps: [(app: URL?, leftovers: [URL])] = []
 }
 
 @MainActor
@@ -208,38 +300,45 @@ enum AppDeleter {
         let others = urls.filter { u in !refusedApps.contains(u) && !checked.contains(u) && !checked.contains { u.path.hasPrefix($0.path + "/") } }
         guard !checked.isEmpty else {
             guard !others.isEmpty else { return done(false) }
-            return move(others, done: done)
+            // the sheet isn't there to ask, so "Ask before deleting: Always" still does
+            if AppSettings.confirmDelete == .always, !FileListController.confirmTrash(others) { return done(false) }
+            return move(TrashPlan(others: others), done: done)
         }
+        let selected = Set(checked.map { AppFinder.canonical($0) })
         Task.detached(priority: .userInitiated) {
-            let reports = checked.map { a -> AppReport in
+            let installed = AppFinder.appsInStandardFolders()
+            let reports = AppFinder.dedupe(checked.map { a -> AppReport in
                 var info = AppInfo.read(a)
                 if let team { info.team = team }
-                return AppReport(info: info, items: AppFinder.find(info, roots: roots))
-            }
+                let candidates = (info.bundleID.map { NSWorkspace.shared.urlsForApplications(withBundleIdentifier: $0) } ?? []) + installed
+                let siblings = AppFinder.siblings(of: info, among: candidates, excluding: selected)
+                return AppReport(info: info, items: AppFinder.find(info, roots: roots, siblings: siblings), siblings: siblings)
+            })
             await MainActor.run {
-                let running = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.standardizedFileURL.path })
-                AppDeleterSheet.show(reports, others: others, running: running, over: window) { chosen in
-                    guard let chosen else { return done(false) }
-                    move(chosen, done: done)
+                AppDeleterSheet.show(reports, others: others, over: window) { plan in
+                    guard let plan else { return done(false) }
+                    move(plan, done: done)
                 }
             }
         }
     }
 
-    /// Sends `urls` to the Trash one by one, so one that can't go doesn't hold back the rest;
+    /// Sends the plan to the Trash one by one, so one that can't go doesn't hold back the rest;
     /// what went is one undo step.
-    static func move(_ urls: [URL], done: @escaping (Bool) -> Void) {
+    static func move(_ plan: TrashPlan, done: @escaping (Bool) -> Void) {
         Task.detached(priority: .userInitiated) {
-            let result = trash(urls)
+            let result = trash(plan)
             await MainActor.run {
-                if !result.pairs.isEmpty { FileUndo.shared.record(.moves(result.pairs), title: String(localized: "Move to Trash")) }
+                if !result.pairs.isEmpty { FileUndo.shared.record(.movesSkippingTaken(result.pairs), title: String(localized: "Move to Trash")) }
                 if let first = result.failures.first {
                     let alert = NSAlert(error: first.error)
                     alert.messageText = String(localized: "Couldn’t move “\(first.url.lastPathComponent)” to the Trash.")
+                    var more: [String] = [first.error.localizedDescription]
                     let count = result.failures.count
-                    if count > 1 {
-                        alert.informativeText = first.error.localizedDescription + "\n" + String(localized: "\(count - 1) more items could not be moved either.")
-                    }
+                    if count > 1 { more.append(String(localized: "\(count - 1) more items could not be moved either.")) }
+                    let n = result.skipped.count
+                    if n > 0 { more.append(String(localized: "\(n) related files were left in place, because the app itself could not be moved.")) }
+                    alert.informativeText = more.joined(separator: "\n")
                     alert.runModal()
                 }
                 done(true)
@@ -247,14 +346,23 @@ enum AppDeleter {
         }
     }
 
-    /// The Trash path of every other delete (`FileOps.trash`), item by item.
-    nonisolated static func trash(_ urls: [URL]) -> (pairs: [(from: URL, to: URL)], failures: [(url: URL, error: Error)]) {
+    /// The Trash path of every other delete (`FileOps.trash`), item by item. An app's
+    /// leftovers are not touched when the app itself failed to go.
+    nonisolated static func trash(_ plan: TrashPlan) -> (pairs: [(from: URL, to: URL)], failures: [(url: URL, error: Error)], skipped: [URL]) {
         var pairs: [(from: URL, to: URL)] = []
         var failures: [(url: URL, error: Error)] = []
-        for u in urls {
-            do { pairs += try FileOps.trash([u]) } catch { failures.append((url: u, error: error)) }
+        var skipped: [URL] = []
+        func go(_ u: URL) -> Bool {
+            do { pairs += try FileOps.trash([u]); return true } catch { failures.append((url: u, error: error)); return false }
         }
-        return (pairs, failures)
+        for u in plan.others { _ = go(u) }
+        for group in plan.apps {
+            let appWent = group.app.map(go) ?? true
+            for l in group.leftovers {
+                if appWent { _ = go(l) } else { skipped.append(l) }
+            }
+        }
+        return (pairs, failures, skipped)
     }
 }
 
@@ -267,8 +375,8 @@ final class AppDeleterSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     private static var open: [AppDeleterSheet] = []
 
     /// Opens the sheet; `done` gets what to move to the Trash, or nil when cancelled.
-    static func show(_ reports: [AppReport], others: [URL], running: Set<String>, over window: NSWindow?, done: @escaping ([URL]?) -> Void) {
-        let s = AppDeleterSheet(reports: reports, others: others, running: running, done: done)
+    static func show(_ reports: [AppReport], others: [URL], over window: NSWindow?, done: @escaping (TrashPlan?) -> Void) {
+        let s = AppDeleterSheet(reports: reports, others: others, done: done)
         open.append(s)
         if let window {
             window.beginSheet(s.panel) { _ in open.removeAll { $0 === s } }
@@ -282,28 +390,38 @@ final class AppDeleterSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     private final class Entry {
         let url: URL
         let isApp: Bool
-        let needsAdmin: Bool
+        let flag: AppItem.Flag
+        /// The index of the app (report) it belongs to.
+        let owner: Int
         var size: Int64?
         var selected: Bool
-        init(_ i: AppItem) {
+        var disabled: Bool { flag == .admin || flag == .blocked }
+        init(_ i: AppItem, owner: Int) {
             url = i.url
             isApp = i.isApp
-            needsAdmin = i.needsAdmin
-            selected = !i.needsAdmin
+            flag = i.flag
+            self.owner = owner
+            selected = i.ticked
         }
     }
 
     private enum Row {
-        case group(AppInfo, running: Bool)
+        case group(AppInfo, owner: Int)
         case item(Entry)
     }
 
     private let reports: [AppReport]
     private let others: [URL]
-    private let done: ([URL]?) -> Void
+    private let done: (TrashPlan?) -> Void
     private var rows: [Row] = []
     private var entries: [Entry] = []
     private var sizeTask: Task<Void, Never>?
+    /// The running processes of each app, by the app's index; the sheet stays shut to Move while any is.
+    private var running: [Int: [NSRunningApplication]] = [:]
+    private var observers: [NSObjectProtocol] = []
+    private let warnLine = NSStackView()
+    private let warnText = NSTextField(wrappingLabelWithString: "")
+    private let quit = NSButton(title: String(localized: "Quit"), target: nil, action: nil)
 
     private let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 620, height: 480), styleMask: [.titled], backing: .buffered, defer: false)
     private let table = NSTableView()
@@ -312,28 +430,67 @@ final class AppDeleterSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
 
     private static let rowHeight: CGFloat = 46
 
-    private init(reports: [AppReport], others: [URL], running: Set<String>, done: @escaping ([URL]?) -> Void) {
+    private init(reports: [AppReport], others: [URL], done: @escaping (TrashPlan?) -> Void) {
         self.reports = reports
         self.others = others
         self.done = done
         super.init()
-        for r in reports {
-            let isRunning = running.contains(r.info.url.standardizedFileURL.path)
+        for (n, r) in reports.enumerated() {
             // a single app is named by the title; several get a heading each
-            if reports.count > 1 { rows.append(.group(r.info, running: isRunning)) }
+            if reports.count > 1 { rows.append(.group(r.info, owner: n)) }
             for i in r.items {
-                let e = Entry(i)
+                let e = Entry(i, owner: n)
                 entries.append(e)
                 rows.append(.item(e))
             }
         }
-        build(running: running)
+        build()
+        refreshRunning()
+        // an app quit (or started) while the sheet is open changes the warning at once
+        for name in [NSWorkspace.didTerminateApplicationNotification, NSWorkspace.didLaunchApplicationNotification] {
+            observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshRunning() }
+            })
+        }
+    }
+
+    // MARK: running apps
+
+    /// The processes of the app: those of its bundle identifier, wherever they run from (an app
+    /// opened from Downloads runs from a translocated path), and those running from its path.
+    private func processes(of info: AppInfo) -> [NSRunningApplication] {
+        let own = ProcessInfo.processInfo.processIdentifier
+        let path = info.url.standardizedFileURL.path
+        var found = info.bundleID.map { NSRunningApplication.runningApplications(withBundleIdentifier: $0) } ?? []
+        for a in NSWorkspace.shared.runningApplications where a.bundleURL?.standardizedFileURL.path == path && !found.contains(a) { found.append(a) }
+        return found.filter { !$0.isTerminated && $0.processIdentifier != own }
+    }
+
+    /// Looks again at what is running: the warning line, the headings and whether Move is open.
+    private func refreshRunning() {
+        running = [:]
+        for (n, r) in reports.enumerated() {
+            let p = processes(of: r.info)
+            if !p.isEmpty { running[n] = p }
+        }
+        let names = running.keys.sorted().map { reports[$0].info.name }
+        warnLine.isHidden = names.isEmpty
+        if names.count == 1 {
+            warnText.stringValue = String(localized: "“\(names[0])” is running. Quit it before moving it to the Trash, or it may write its files again.")
+        } else if names.count > 1 {
+            warnText.stringValue = String(localized: "\(names.joined(separator: ", ")) are running. Quit them before moving them to the Trash, or they may write their files again.")
+        }
+        table.reloadData()
         refreshSummary()
+    }
+
+    @objc private func quitRunning() {
+        for p in running.values.joined() { p.terminate() }
     }
 
     // MARK: view
 
-    private func build(running: Set<String>) {
+    private func build() {
         let root = NSView()
         panel.contentView = root
 
@@ -349,6 +506,8 @@ final class AppDeleterSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
         let apple = reports.contains { $0.info.isApple }
         let detail = NSTextField(wrappingLabelWithString: apple
             ? String(localized: "Apple apps keep their data in the system’s care: only the app itself is listed.")
+            : reports.contains { !$0.siblings.isEmpty }
+            ? String(localized: "Another copy of this app is installed. What the copies may share is not ticked. You can put everything back with ⌘Z.")
             : leftovers == 0
             ? String(localized: "No files left in your Library were found.")
             : String(localized: "Untick what you want to keep. You can put everything back with ⌘Z."))
@@ -365,22 +524,20 @@ final class AppDeleterSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
         top.spacing = 14
 
         var blocks: [NSView] = [top]
-        let runningNames = reports.filter { running.contains($0.info.url.standardizedFileURL.path) }.map(\.info.name)
-        if !runningNames.isEmpty {
-            let warn = NSTextField(wrappingLabelWithString: runningNames.count == 1
-                ? String(localized: "“\(runningNames[0])” is running. Quit it first, or it may write its files again.")
-                : String(localized: "\(runningNames.joined(separator: ", ")) are running. Quit them first, or they may write their files again."))
-            warn.font = .systemFont(ofSize: 12)
-            warn.textColor = .systemOrange
-            let sign = NSImageView(image: NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil) ?? NSImage())
-            sign.contentTintColor = .systemOrange
-            sign.setContentHuggingPriority(.required, for: .horizontal)
-            let line = NSStackView(views: [sign, warn])
-            line.orientation = .horizontal
-            line.alignment = .top
-            line.spacing = 6
-            blocks.append(line)
-        }
+        warnText.font = .systemFont(ofSize: 12)
+        warnText.textColor = .systemOrange
+        let sign = NSImageView(image: NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil) ?? NSImage())
+        sign.contentTintColor = .systemOrange
+        sign.setContentHuggingPriority(.required, for: .horizontal)
+        quit.target = self
+        quit.action = #selector(quitRunning)
+        quit.controlSize = .small
+        quit.setContentHuggingPriority(.required, for: .horizontal)
+        warnLine.setViews([sign, warnText, quit], in: .leading)
+        warnLine.orientation = .horizontal
+        warnLine.alignment = .top
+        warnLine.spacing = 6
+        blocks.append(warnLine)
 
         let column = NSTableColumn(identifier: .init("item"))
         column.resizingMask = .autoresizingMask
@@ -467,13 +624,13 @@ final class AppDeleterSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
 
     private func refreshSummary() {
         let picked = entries.filter(\.selected)
-        let selectable = entries.filter { !$0.needsAdmin }.count
+        let selectable = entries.filter { !$0.disabled }.count
         let known = picked.allSatisfy { $0.size != nil }
         let n = picked.count, count = selectable
         let selected = String(localized: "\(n) of \(count) selected")
         summary.stringValue = known ? selected + " · " + formatSize(bytes: UInt64(picked.reduce(Int64(0)) { $0 + ($1.size ?? 0) }))
             : selected + " · " + String(localized: "Calculating…")
-        move.isEnabled = !picked.isEmpty || !others.isEmpty
+        move.isEnabled = (!picked.isEmpty || !others.isEmpty) && running.isEmpty
     }
 
     // MARK: table
@@ -492,13 +649,13 @@ final class AppDeleterSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         switch rows[row] {
-        case .group(let info, let running):
+        case .group(let info, let owner):
             let cell = GroupCell()
-            cell.set(info, running: running)
+            cell.set(info, running: running[owner] != nil)
             return cell
         case .item(let e):
             let cell = ItemCell()
-            cell.set(e.url, isApp: e.isApp, needsAdmin: e.needsAdmin, selected: e.selected, size: e.size)
+            cell.set(e.url, flag: e.flag, selected: e.selected, size: e.size)
             cell.onToggle = { [weak self] on in
                 e.selected = on
                 self?.refreshSummary()
@@ -511,6 +668,8 @@ final class AppDeleterSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
 
     private func close() {
         sizeTask?.cancel()
+        for o in observers { NSWorkspace.shared.notificationCenter.removeObserver(o) }
+        observers = []
         if let parent = panel.sheetParent { parent.endSheet(panel) } else { panel.orderOut(nil) }
         Self.open.removeAll { $0 === self }
     }
@@ -521,9 +680,16 @@ final class AppDeleterSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     }
 
     @objc private func moved() {
-        let chosen = entries.filter(\.selected).map(\.url)
+        // looked at again: the app may have been started since the sheet opened
+        refreshRunning()
+        guard running.isEmpty else { return NSSound.beep() }
+        var plan = TrashPlan(others: others)
+        for (n, _) in reports.enumerated() {
+            let mine = entries.filter { $0.owner == n && $0.selected }
+            plan.apps.append((app: mine.first { $0.isApp }?.url, leftovers: mine.filter { !$0.isApp }.map(\.url)))
+        }
         close()
-        done(others + chosen)
+        done(plan)
     }
 }
 
@@ -595,20 +761,27 @@ private final class ItemCell: NSView {
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    func set(_ url: URL, isApp: Bool, needsAdmin: Bool, selected: Bool, size bytes: Int64?) {
+    func set(_ url: URL, flag: AppItem.Flag, selected: Bool, size bytes: Int64?) {
+        let disabled = flag == .admin || flag == .blocked
         icon.image = NSWorkspace.shared.icon(forFile: url.path)
         name.stringValue = url.lastPathComponent
         let shown = (url.path as NSString).abbreviatingWithTildeInPath
         path.stringValue = shown
         path.toolTip = url.path
         check.state = selected ? .on : .off
-        check.isEnabled = !needsAdmin
+        check.isEnabled = !disabled
         check.setAccessibilityLabel(shown)
-        note.stringValue = needsAdmin ? String(localized: "Needs an administrator") : ""
-        note.isHidden = !needsAdmin
-        name.textColor = needsAdmin ? .secondaryLabelColor : .labelColor
+        switch flag {
+        case .admin: note.stringValue = String(localized: "Needs an administrator")
+        case .blocked: note.stringValue = String(localized: "The app can’t be moved")
+        case .nameOnly: note.stringValue = String(localized: "Found by name only")
+        case .shared: note.stringValue = String(localized: "May be used by another copy")
+        case .none: note.stringValue = ""
+        }
+        note.isHidden = flag == .none
+        name.textColor = disabled ? .secondaryLabelColor : .labelColor
         size.stringValue = bytes.map { formatSize(bytes: UInt64($0)) } ?? "…"
-        icon.alphaValue = needsAdmin ? 0.5 : 1
+        icon.alphaValue = disabled ? 0.5 : 1
     }
 
     @objc private func toggled() { onToggle?(check.state == .on) }

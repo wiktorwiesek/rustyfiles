@@ -46,7 +46,7 @@ enum SelfTest {
         let apple = app("Fake Apple", id: "com.apple.faketool", name: "Fake Apple", exe: "FakeApple")
 
         let mine = [
-            "Application Support/\(id)", "Application Support/RF Test App", "Caches/\(id)", "Caches/RFTestApp",
+            "Application Support/\(id)", "Application Support/RF Test App", "Caches/\(id)",
             "Logs/RF Test App", "Containers/Com.Example.RFTestApp", "Group Containers/\(team).\(id)",
             "Group Containers/group.\(id).shared", "Saved Application State/\(id).savedState", "HTTPStorages/\(id)",
             "HTTPStorages/\(id).binarycookies", "WebKit/\(id)", "Cookies/\(id).binarycookies", "Application Scripts/\(id)",
@@ -65,6 +65,8 @@ enum SelfTest {
             "Caches/com.apple.nsurlsessiond/Downloads/\(id)2",
             // the short app's folder is not matched by its 3-letter name
             "Application Support/Foo", "Caches/Foo", "Preferences/com.example.foo.plist",
+            // the executable's name says nothing: every channel of an app has the same one
+            "Caches/RFTestApp",
         ]
         for m in mine + decoys { make(m, in: lib, file: m.hasSuffix(".plist") || m.hasSuffix(".binarycookies")) }
         make("Application Support/\(id)", in: sys)
@@ -81,15 +83,18 @@ enum SelfTest {
             })
         }
         var info = AppInfo.read(target)
-        check(info.bundleID == id && info.name == "RF Test App" && info.folderNames == ["RF Test App", "RFTestApp"], "the app's identifier and folder names are read from its Info.plist")
+        check(info.bundleID == id && info.name == "RF Test App" && info.folderNames == ["RF Test App"], "the app's identifier and folder names are read from its Info.plist")
         info.team = team
         let found = AppFinder.find(info, roots: roots)
         let got = relative(found)
         let want = Set(mine + ["sys:Application Support/\(id)", "sys:Preferences/\(id).plist"])
         check(found.first?.isApp == true && found.first?.url == target, "the app itself comes first")
         check(got == want, "the finder proposes exactly the app's own items (missing: \(want.subtracting(got).sorted()), extra: \(got.subtracting(want).sorted()))")
-        check(found.filter { $0.needsAdmin && !$0.isApp }.count == 2 && found.filter { !$0.needsAdmin }.count == 1 + mine.count,
+        check(found.filter { $0.flag == .admin && !$0.isApp }.count == 2 && found.filter { !$0.disabled }.count == 1 + mine.count,
               "items in /Library need an administrator, the user's own do not")
+        let byName: Set<String> = ["Application Support/RF Test App", "Logs/RF Test App"]
+        let ticked = relative(found.filter(\.ticked))
+        check(ticked == Set(mine).subtracting(byName) && found.filter(\.ticked).contains { $0.isApp }, "what was found by a name only is not ticked (\(ticked.symmetricDifference(Set(mine).subtracting(byName)).sorted()))")
         check(!got.contains("Group Containers/\(team).shared") && !got.contains("Application Support/RF Test"), "a look-alike group container or folder is left alone")
 
         var noTeam = info
@@ -104,18 +109,89 @@ enum SelfTest {
         check(AppFinder.groupBelongs("abcde12345.com.example.rftestapp", id: id, team: team.lowercased(), names: []) && !AppFinder.groupBelongs("abcde12345.office", id: id, team: team.lowercased(), names: []),
               "a group container is matched by its team and identifier only")
 
+        // another copy of the app that stays: what the copies may share is offered unticked
+        let copy = root.appendingPathComponent("apps2/RF Test App.app")
+        try? fm.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? fm.copyItem(at: target, to: copy)
+        let sameName = root.appendingPathComponent("apps2/Other.app")
+        try? fm.createDirectory(at: sameName.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        ([ "CFBundleIdentifier": "com.example.other", "CFBundleName": "RF Test App" ] as NSDictionary).write(to: sameName.appendingPathComponent("Contents/Info.plist"), atomically: true)
+        let unrelated = app("Unrelated", id: "com.example.unrelated", name: "Unrelated Thing", exe: "Unrelated")
+        let candidates = [target, copy, sameName, unrelated, shortApp]
+        let sibs = AppFinder.siblings(of: info, among: candidates, excluding: [])
+        check(Set(sibs.map(\.url.lastPathComponent)) == ["RF Test App.app", "Other.app"] && !sibs.contains { $0.url == target }, "other copies are found by identifier and by name, not the app itself or strangers")
+        check(AppFinder.siblings(of: info, among: candidates, excluding: [AppFinder.canonical(copy), AppFinder.canonical(sameName)]).isEmpty, "copies that are deleted too do not count")
+        let withCopy = AppFinder.find(info, roots: roots, siblings: sibs.filter { $0.url == copy })
+        check(withCopy.filter(\.ticked).count == 1 && withCopy.filter { $0.flag == .shared }.count == mine.count, "with another copy installed nothing but the app is ticked")
+        let withName = AppFinder.find(info, roots: roots, siblings: sibs.filter { $0.url == sameName })
+        check(Set(withName.filter { $0.flag == .shared }.map { $0.url.lastPathComponent }) == ["RF Test App"] && withName.filter { $0.flag == .nameOnly }.isEmpty
+              && withName.filter(\.ticked).count == 1 + mine.count - 2, "a stranger sharing only the name makes the name's folders shared, not the identifier's")
+
+        // two selected apps that would offer the same item: it is listed once
+        let copyInfo = { var i = AppInfo.read(copy); i.team = team; return i }()
+        let twin = AppFinder.dedupe([AppReport(info: info, items: found), AppReport(info: copyInfo, items: AppFinder.find(copyInfo, roots: roots))])
+        let twinPaths = twin.flatMap { $0.items.map(\.url.path) }
+        check(Set(twinPaths).count == twinPaths.count && twin[0].items.count == found.count && twin[1].items.count == 1, "an item two apps share is listed once, under the first")
+
+        // names keep their case when a folder can't be listed and the items are looked up one by one
+        let id3 = "com.example.RFMixed"
+        let mixed = app("RF Mixed", id: id3, name: "RF Mixed", exe: "RFMixed")
+        let lib3 = root.appendingPathComponent("lib3")
+        make("Containers/\(id3)", in: lib3)
+        make("Preferences/\(id3).plist", in: lib3, file: true)
+        for d in ["Containers", "Preferences"] { chmod(lib3.appendingPathComponent(d).path, 0o111) }
+        let mixedFound = Set(AppFinder.find(AppInfo.read(mixed), roots: AppFinder.Roots(user: lib3, system: sys)).filter { !$0.isApp }.map(\.url.lastPathComponent))
+        for d in ["Containers", "Preferences"] { chmod(lib3.appendingPathComponent(d).path, 0o755) }
+        check(mixedFound == [id3, id3 + ".plist"], "items looked up without a listing keep the identifier's case (\(mixedFound.sorted()))")
+
+        // an app that can't be moved keeps its leftovers: they are blocked, and the Trash step leaves them
+        let lockedDir = root.appendingPathComponent("lockedapps")
+        let locked = app("Locked App", id: "com.example.locked", name: "Locked App", exe: "LockedApp")
+        try? fm.createDirectory(at: lockedDir, withIntermediateDirectories: true)
+        try? fm.moveItem(at: locked, to: lockedDir.appendingPathComponent("Locked App.app"))
+        let lockedApp = lockedDir.appendingPathComponent("Locked App.app")
+        make("Caches/com.example.locked", in: lib)
+        make("Preferences/com.example.locked.plist", in: lib, file: true)
+        chmod(lockedDir.path, 0o555)
+        let lockedFound = AppFinder.find(AppInfo.read(lockedApp), roots: roots)
+        check(lockedFound.first?.flag == .admin && lockedFound.dropFirst().count == 2 && lockedFound.dropFirst().allSatisfy { $0.flag == .blocked }, "the leftovers of an app that can't be moved are blocked")
+        let lockedResult = AppDeleter.trash(TrashPlan(others: [], apps: [(app: lockedApp, leftovers: lockedFound.dropFirst().map(\.url))]))
+        chmod(lockedDir.path, 0o755)
+        check(lockedResult.failures.count == 1 && lockedResult.skipped.count == 2 && lockedResult.pairs.isEmpty
+              && fm.fileExists(atPath: lockedApp.path) && lockedFound.dropFirst().allSatisfy { fm.fileExists(atPath: $0.url.path) }, "when the app fails to go, its leftovers are not touched")
+
         // sizes, then the Trash: the ticked items leave, the look-alikes stay, one undo brings them all back
         let sized = found.first { $0.url.lastPathComponent == id && $0.url.path.hasPrefix(lib.path) }
         check(sized.map { AppFinder.size(of: $0.url) > 0 } == true && AppFinder.size(of: target) >= 8000, "the sizes of items and of the app are worked out")
-        let picked = found.filter { !$0.needsAdmin }.map(\.url)
-        let result = AppDeleter.trash(picked)
-        FileUndo.shared.record(.moves(result.pairs), title: String(localized: "Move to Trash"))
-        check(result.failures.isEmpty && result.pairs.count == picked.count, "every ticked item goes to the Trash")
+        let picked = found.filter { !$0.disabled }.map(\.url)
+        let plan = TrashPlan(others: [], apps: [(app: target, leftovers: found.filter { !$0.disabled && !$0.isApp }.map(\.url))])
+        let result = AppDeleter.trash(plan)
+        FileUndo.shared.record(.movesSkippingTaken(result.pairs), title: String(localized: "Move to Trash"))
+        check(result.failures.isEmpty && result.skipped.isEmpty && result.pairs.count == picked.count, "every ticked item goes to the Trash")
         check(picked.allSatisfy { !fm.fileExists(atPath: $0.path) }, "the moved items are gone from their places")
         check(decoys.allSatisfy { fm.fileExists(atPath: lib.appendingPathComponent($0).path) } && fm.fileExists(atPath: sys.appendingPathComponent("Application Support/\(id)").path),
               "the look-alikes and the administrator's items stay")
         FileUndo.shared.manager.undo()
         check(picked.allSatisfy { fm.fileExists(atPath: $0.path) }, "one undo brings the app and all its leftovers back")
+
+        // the app starts again and recreates a folder before the undo: that one is reported and the rest still comes back
+        let again = AppDeleter.trash(plan)
+        FileUndo.shared.record(.movesSkippingTaken(again.pairs), title: String(localized: "Move to Trash"))
+        let recreated = lib.appendingPathComponent("Caches/\(id)")
+        make("Caches/\(id)", in: lib)
+        try? fm.removeItem(at: recreated.appendingPathComponent("data.bin"))
+        var skipped: [URL] = []
+        FileUndo.shared.onSkipped = { skipped = $0 }
+        FileUndo.shared.manager.undo()
+        FileUndo.shared.onSkipped = nil
+        let rest = picked.filter { $0.path != recreated.path }
+        check(rest.allSatisfy { fm.fileExists(atPath: $0.path) }, "an undo with one place taken still brings back everything else")
+        check(skipped.map(\.path) == [recreated.path] && !fm.fileExists(atPath: recreated.appendingPathComponent("data.bin").path), "the item whose place was taken is reported and left in the Trash")
+        if let t = again.pairs.first(where: { $0.to.path == recreated.path })?.from { try? fm.removeItem(at: t) }
+        FileUndo.shared.manager.redo()
+        check(rest.allSatisfy { !fm.fileExists(atPath: $0.path) }, "a redo sends back to the Trash what the undo brought back")
+        FileUndo.shared.manager.undo()
+        check(rest.allSatisfy { fm.fileExists(atPath: $0.path) }, "and the undo again returns them")
     }
 
     static func run() {
