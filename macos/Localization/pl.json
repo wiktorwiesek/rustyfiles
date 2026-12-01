@@ -1267,5 +1267,15 @@
 "A file left unchecked stays out of this commit and stays staged for the next one.": "Plik bez zaznaczenia nie wchodzi do tego zatwierdzenia i zostaje przygotowany do następnego.",
 "Unstaging would lose the only copy": "Cofnięcie przygotowania utraci jedyną kopię",
 "These files were staged and then deleted from disk, so the staged version exists only in Git’s index:": "Te pliki zostały przygotowane, a potem usunięte z dysku, więc przygotowana wersja istnieje tylko w indeksie Gita:",
-"Unstage anyway": "Cofnij mimo to"
+"Unstage anyway": "Cofnij mimo to",
+"“%@” is running. Quit it before moving it to the Trash, or it may write its files again.": "„%@” jest uruchomiona. Zakończ ją przed przeniesieniem do Kosza, bo może znowu zapisać swoje pliki.",
+"%@ are running. Quit them before moving them to the Trash, or they may write their files again.": "Uruchomione aplikacje: %@. Zakończ je przed przeniesieniem do Kosza, bo mogą znowu zapisać swoje pliki.",
+"Quit": "Zakończ",
+"Another copy of this app is installed. What the copies may share is not ticked. You can put everything back with ⌘Z.": "Zainstalowana jest inna kopia tej aplikacji. To, co kopie mogą współdzielić, nie jest zaznaczone. Wszystko cofniesz przez ⌘Z.",
+"The app can’t be moved": "Aplikacji nie można przenieść",
+"Found by name only": "Znaleziono tylko po nazwie",
+"May be used by another copy": "Może używać go inna kopia",
+"%lld related files were left in place, because the app itself could not be moved.": "Powiązane pliki (%lld) zostały na miejscu, bo nie udało się przenieść samej aplikacji.",
+"%lld items could not be put back because something is already in their place.": "Nie udało się przywrócić elementów (%lld), bo w ich miejscu coś już jest.",
+"They stay in the Trash.": "Zostają w Koszu."
 }

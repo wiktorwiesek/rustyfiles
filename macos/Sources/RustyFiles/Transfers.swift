@@ -9,12 +9,35 @@ import Darwin
 enum FileOp: Sendable {
     case moves([(from: URL, to: URL)])
     case trash([URL])
+    /// Like `moves`, but an item whose destination is taken stays where it is and is reported,
+    /// instead of stopping the rest (a batch of many items, such as an app and its files).
+    case movesSkippingTaken([(from: URL, to: URL)])
     indirect case group([FileOp])
+
+    /// Does it, and returns what undoes it with the items left alone because their place was taken.
+    func performReporting() throws -> (inverse: FileOp, skipped: [URL]) {
+        guard case .movesSkippingTaken(let pairs) = self else { return (try perform(), []) }
+        let fm = FileManager.default
+        var done: [(from: URL, to: URL)] = []
+        var skipped: [URL] = []
+        for p in pairs where fm.fileExists(atPath: p.from.path) {
+            do {
+                guard !fm.fileExists(atPath: p.to.path) else { throw CocoaError(.fileWriteFileExists) }
+                try fm.createDirectory(at: p.to.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.moveItem(at: p.from, to: p.to)
+                done.append((from: p.to, to: p.from))
+            } catch {
+                skipped.append(p.to)
+            }
+        }
+        return (.movesSkippingTaken(done.reversed()), skipped)
+    }
 
     /// Does it, and returns what undoes it.
     func perform() throws -> FileOp {
         let fm = FileManager.default
         switch self {
+        case .movesSkippingTaken: return try performReporting().inverse
         case .moves(let pairs):
             var done: [(from: URL, to: URL)] = []
             for p in pairs where fm.fileExists(atPath: p.from.path) {
@@ -60,18 +83,34 @@ final class FileUndo: NSObject {
         manager.endUndoGrouping()
     }
 
+    /// Told which items an undo or redo had to leave alone (their place was taken); by default
+    /// an alert, the self-test listens instead.
+    var onSkipped: (([URL]) -> Void)?
+
     private func run(_ op: FileOp, title: String) {
         do {
-            let inverse = try op.perform()
+            let (inverse, skipped) = try op.performReporting()
             // registered while undoing, this becomes the redo (and the other way round)
             manager.registerUndo(withTarget: self) { me in me.run(inverse, title: title) }
             manager.setActionName(title)
+            if !skipped.isEmpty { reportSkipped(skipped) }
         } catch {
             NSAlert(error: error).runModal()
         }
     }
 }
 
+extension FileUndo {
+    fileprivate func reportSkipped(_ skipped: [URL]) {
+        if let onSkipped { return onSkipped(skipped) }
+        let n = skipped.count
+        let alert = NSAlert()
+        alert.messageText = String(localized: "\(n) items could not be put back because something is already in their place.")
+        alert.informativeText = skipped.prefix(6).map { ($0.path as NSString).abbreviatingWithTildeInPath }.joined(separator: "\n")
+            + (skipped.count > 6 ? "\n…" : "") + "\n" + String(localized: "They stay in the Trash.")
+        alert.runModal()
+    }
+}
 
 // MARK: - the queue
 
