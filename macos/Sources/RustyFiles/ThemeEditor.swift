@@ -77,7 +77,11 @@ final class ThemeEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     }
 
     private let window: NSWindow
+    /// Every colour of both looks, as shown in the wells: the theme's own and, for the rest, the app's.
     private var file: ThemeFile
+    /// What is saved and previewed: only the colours the theme had or that were changed, so a minimal
+    /// theme stays minimal and a one-look theme stays one-look.
+    private var kept: ThemeFile
     private var dark: Bool
     /// The custom theme being changed in place (its folder name); nil for a new one or a copy.
     private let editing: String?
@@ -92,7 +96,10 @@ final class ThemeEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private var starts: [ThemeStore.Entry] = []
 
     private init(_ entry: ThemeStore.Entry?) {
-        var f = entry?.file ?? ThemeFile()
+        // a new theme starts as a copy of the app's own colours
+        let own = entry?.file ?? ThemeStore.appColours()
+        kept = own
+        var f = own
         // every colour is there to change; what the theme left out starts as the app's own
         for isDark in [true, false] {
             let base = ThemeStore.baseColours(dark: isDark)
@@ -233,11 +240,12 @@ final class ThemeEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// Every window shows the work in progress, in the look being edited.
     func applyPreview() {
         ThemeStore.previewLook = dark
-        ThemeStore.preview = file
+        ThemeStore.preview = kept
     }
 
     private func set(_ k: ThemeKey, _ c: RGBA) {
         file[dark: dark][k] = c
+        kept[dark: dark][k] = c
         refresh()
         applyPreview()
     }
@@ -254,6 +262,7 @@ final class ThemeEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let k = ThemeKey.allCases[sender.tag]
         let c = RGBA(sender.color)
         file[dark: dark][k] = c
+        kept[dark: dark][k] = c
         wells[k]?.hex.stringValue = c.hex
         refreshSample()
         applyPreview()
@@ -273,9 +282,10 @@ final class ThemeEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let i = startFrom.indexOfSelectedItem
         defer { startFrom.selectItem(at: 0) }
         guard i >= 1 else { return }
+        kept = i >= 2 ? starts[i - 2].file : ThemeStore.appColours()
         for isDark in [true, false] {
             var t = ThemeStore.baseColours(dark: isDark)
-            if i >= 2 { for (k, c) in starts[i - 2].file[dark: isDark] { t[k] = c } }
+            for (k, c) in kept[dark: isDark] { t[k] = c }
             file[dark: isDark] = t
         }
         refresh()
@@ -285,10 +295,11 @@ final class ThemeEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     @objc private func saveTapped() {
         let name = ThemeStore.folderName(nameField.stringValue)
         guard !name.isEmpty else { return NSSound.beep() }
-        let target = editing == name ? name : ThemeStore.freeName(name)
+        // a theme keeps its folder when only the letter case of its name changes
+        let target = editing?.lowercased() == name.lowercased() ? name : ThemeStore.freeName(name)
         do {
-            let id = try ThemeStore.save(file, name: target)
-            if let editing, editing != id { ThemeStore.delete(editing) }
+            if let editing, editing != target { try ThemeStore.rename(editing, to: target) }
+            let id = try ThemeStore.save(kept, name: target)
             saved = true
             finish()
             AppSettings.themeFolder = id
