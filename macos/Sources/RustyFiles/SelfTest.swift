@@ -8,6 +8,7 @@ enum SelfTest {
 
     private static func check(_ ok: Bool, _ what: String) {
         print((ok ? "PASS " : "FAIL ") + what)
+        fflush(stdout)
         if !ok { failures += 1 }
     }
 
@@ -156,7 +157,7 @@ enum SelfTest {
                             ArchiveDrag.current = nil
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                                 check(fm.fileExists(atPath: d.appendingPathComponent("inner/note.txt").path), "a folder dragged out of an archive arrives whole")
-                                unreadable(root) { links(root) { conflicts(root) { failures(root) { queue(root) { log(root) { finish(root) } } } } } }
+                                unreadable(root) { links(root) { conflicts(root) { failures(root) { safety(root) { queue(root) { log(root) { finish(root) } } } } } } }
                             }
                         }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
@@ -489,6 +490,116 @@ enum SelfTest {
         }
     }
 
+    private final class Counter: @unchecked Sendable { var n = 0 }
+
+    /// 15b. a move never loses a file: its source goes file by file, so when removing fails half-way (a locked file,
+    /// a read-only subfolder) and the answer is Skip, every file is still somewhere; a stop between the copy and the
+    /// removal leaves no orphan copy and puts a replaced item back; Retry after a bad copy copies again.
+    private static func safety(_ root: URL, then done: @escaping () -> Void) {
+        Task { @MainActor in
+            let fm = FileManager.default, um = FileUndo.shared.manager
+            um.removeAllActions()
+            let image = root.appendingPathComponent("safe.dmg"), volume = root.appendingPathComponent("safevol")
+            try? fm.createDirectory(at: volume, withIntermediateDirectories: true)
+            guard hdiutil(["create", "-size", "8m", "-fs", "ExFAT", "-volname", "RFSAFE", image.path]),
+                  hdiutil(["attach", "-nobrowse", "-mountpoint", volume.path, image.path]) else {
+                check(false, "a test disk image mounts")
+                return done()
+            }
+            func has(_ u: URL) -> Bool { fm.fileExists(atPath: u.path) }
+            let skipAll = ScriptedPrompts(failure: { _ in FailureDecision(answer: .skip, all: true) })
+
+            // a locked file (immutable flag) in the source: it can't be removed
+            let locked = root.appendingPathComponent("lockdir")
+            put(locked.appendingPathComponent("a.txt"), "a")
+            put(locked.appendingPathComponent("c.txt"), "c")
+            put(locked.appendingPathComponent("sub/b.txt"), "b")
+            put(locked.appendingPathComponent("sub/locked.txt"), "L")
+            _ = chflags(locked.appendingPathComponent("sub/locked.txt").path, UInt32(UF_IMMUTABLE))
+            Transfer.prompts = skipAll
+            var sum = await perform(Transfer(.move, [locked], into: volume))
+            var there = volume.appendingPathComponent("lockdir")
+            check(["a.txt", "c.txt", "sub/b.txt", "sub/locked.txt"].allSatisfy { has(there.appendingPathComponent($0)) },
+                  "a move whose source removal fails half-way keeps the destination copy of every file")
+            check(has(locked.appendingPathComponent("sub/locked.txt")) && !has(locked.appendingPathComponent("a.txt"))
+                  && !has(locked.appendingPathComponent("sub/b.txt")), "... and only the locked file stays in the source")
+            check(sum.skipped.count == 1 && sum.skipped[0].url.lastPathComponent == "locked.txt" && sum.failure == nil, "the file that stayed is reported")
+            um.undo()
+            check(text(locked.appendingPathComponent("a.txt")) == "a" && text(locked.appendingPathComponent("sub/b.txt")) == "b"
+                  && text(locked.appendingPathComponent("sub/locked.txt")) == "L" && !has(there), "undo of that partial move puts the files back and leaves no copy")
+            _ = chflags(locked.appendingPathComponent("sub/locked.txt").path, 0)
+
+            // a read-only subfolder in the source: its files can't be removed
+            let ro = root.appendingPathComponent("rodir")
+            put(ro.appendingPathComponent("x.txt"), "x")
+            put(ro.appendingPathComponent("ro/y.txt"), "y")
+            try? fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: ro.appendingPathComponent("ro").path)
+            Transfer.prompts = ScriptedPrompts(failure: { _ in FailureDecision(answer: .skip, all: true) })
+            sum = await perform(Transfer(.move, [ro], into: volume))
+            there = volume.appendingPathComponent("rodir")
+            check(text(there.appendingPathComponent("x.txt")) == "x" && text(there.appendingPathComponent("ro/y.txt")) == "y"
+                  && text(ro.appendingPathComponent("ro/y.txt")) == "y" && !has(ro.appendingPathComponent("x.txt")) && sum.skipped.count == 1,
+                  "a read-only subfolder that can't be emptied keeps its file in the source, and every file is somewhere")
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: ro.appendingPathComponent("ro").path)
+
+            // (the next ones on an APFS image: an exFAT disk reports a file's size late, and these compare sizes)
+            _ = hdiutil(["detach", volume.path])
+            let vol2 = root.appendingPathComponent("safeapfs")
+            try? fm.createDirectory(at: vol2, withIntermediateDirectories: true)
+            guard hdiutil(["create", "-size", "20m", "-fs", "APFS", "-volname", "RFSAFE2", root.appendingPathComponent("safe2.dmg").path]),
+                  hdiutil(["attach", "-nobrowse", "-mountpoint", vol2.path, root.appendingPathComponent("safe2.dmg").path]) else {
+                check(false, "a test APFS image mounts")
+                return done()
+            }
+            // Stop after the copy checks out, before the source goes: no orphan copy, the replaced item is back
+            let one = root.appendingPathComponent("stopv/doc.txt"), existing = vol2.appendingPathComponent("doc.txt")
+            put(one, "incoming")
+            put(existing, "existing")
+            Transfer.prompts = ScriptedPrompts(conflict: { _ in ConflictDecision(answer: .replace) })
+            Transfer.afterCopy = { t, _ in t.cancelled = true }
+            sum = await perform(Transfer(.move, [one], into: vol2))
+            check(sum.cancelled && text(one) == "incoming" && text(existing) == "existing"
+                  && (try? fm.contentsOfDirectory(atPath: vol2.path).filter { $0.hasPrefix("doc") }) == ["doc.txt"],
+                  "a stop between the copy and the removal keeps the source, leaves no copy, and puts the replaced item back")
+
+            // Stop at "the copy does not match" (the copy is damaged after it is made)
+            let damage: (Transfer, URL) -> Void = { _, target in try? Data("x".utf8).write(to: target) }
+            Transfer.afterCopy = damage
+            Transfer.prompts = ScriptedPrompts(conflict: { _ in ConflictDecision(answer: .replace) }, failure: { _ in FailureDecision(answer: .stop) })
+            sum = await perform(Transfer(.move, [one], into: vol2))
+            check(sum.failure != nil && text(one) == "incoming" && text(existing) == "existing", "Stop at a copy that does not match leaves no orphan and restores what was replaced (\(String(describing: sum.failure)), \(text(one) ?? "nil"), \(text(existing) ?? "nil"), \(sum.cancelled))")
+
+            // Retry at a copy that does not match copies again (the first copy is damaged, the second is not)
+            let tries = Counter()
+            Transfer.afterCopy = { t, target in
+                tries.n += 1
+                if tries.n == 1 { damage(t, target) }
+            }
+            let retrying = ScriptedPrompts(conflict: { _ in ConflictDecision(answer: .replace) }, failure: { _ in FailureDecision(answer: .retry) })
+            Transfer.prompts = retrying
+            sum = await perform(Transfer(.move, [one], into: vol2))
+            check(text(existing) == "incoming" && !has(one) && tries.n == 2 && retrying.failures.count == 1 && sum.skipped.isEmpty,
+                  "Retry at a copy that does not match copies again, and then the move goes through")
+            Transfer.afterCopy = nil
+            um.undo()
+            check(text(one) == "incoming" && text(existing) == "existing", "undo of that move brings the source and the replaced item back")
+
+            // a move that skips on a taken name says what stayed (Skip, and Replace Older with a newer existing item)
+            let (s, d) = scene(root, "moveskip")
+            put(s.appendingPathComponent("x.txt"), "incoming", date: Date(timeIntervalSince1970: 1_600_000_000))
+            put(d.appendingPathComponent("x.txt"), "existing", date: Date(timeIntervalSince1970: 1_700_000_000))
+            for answer in [ConflictAnswer.skip, .replaceOlder] {
+                Transfer.prompts = ScriptedPrompts(conflict: { _ in ConflictDecision(answer: answer) })
+                sum = await perform(Transfer(.move, [s.appendingPathComponent("x.txt")], into: d))
+                check(sum.skipped.count == 1 && text(s.appendingPathComponent("x.txt")) == "incoming" && sum.failure == nil && !sum.cancelled,
+                      "a move that skips an item on a taken name reports it stayed (\(answer))")
+            }
+            _ = hdiutil(["detach", vol2.path])
+            Transfer.prompts = ScriptedPrompts()
+            done()
+        }
+    }
+
     /// 16. with "one at a time" on, transfers wait as cards, can be moved up and down and cancelled, and run in order.
     private static func queue(_ root: URL, then done: @escaping () -> Void) {
         Task { @MainActor in
@@ -497,12 +608,13 @@ enum SelfTest {
             AppSettings.queueTransfers = true
             let (s, d) = scene(root, "queue")
             var order: [String] = []
+            var finishedNames: [String] = []
             @MainActor
             func start(_ name: String, paused: Bool = false) -> Transfer {
                 put(s.appendingPathComponent(name), name)
                 let t = Transfer(.copy, [s.appendingPathComponent(name)], into: d)
                 t.paused = paused
-                t.start(window: nil, finished: { _ in }, ended: { _ in order.append(name) })
+                t.start(window: nil, finished: { _ in finishedNames.append(name) }, ended: { _ in order.append(name) })
                 return t
             }
             @MainActor
@@ -528,6 +640,7 @@ enum SelfTest {
             check(fm.fileExists(atPath: d.appendingPathComponent("q4").path) && fm.fileExists(atPath: d.appendingPathComponent("q2").path)
                   && !fm.fileExists(atPath: d.appendingPathComponent("q3").path), "a cancelled transfer never ran")
             check(!StatusCenter.shared.cards.contains { $0.state == .waiting || $0.state == .running }, "nothing is left waiting")
+            check(!finishedNames.contains("q3") && finishedNames.contains("q1"), "a queued transfer cancelled before it started reports nothing finished (so the Shelf stays)")
             if let was { UserDefaults.standard.set(was, forKey: "queueTransfers") } else { UserDefaults.standard.removeObject(forKey: "queueTransfers") }
             done()
         }
