@@ -6377,13 +6377,16 @@ dependencies = [
  "dirs 6.0.0",
  "embed-resource",
  "env_logger",
+ "flate2",
  "futures",
  "gpui-kit",
  "gpui-pre-windows",
  "image",
  "log",
  "mail-parser",
+ "memchr",
  "parking_lot",
+ "png 0.18.1",
  "raw-window-handle",
  "resvg 0.46.0",
  "rf-archive",
@@ -6406,6 +6409,7 @@ dependencies = [
  "velopack",
  "windows 0.62.2",
  "windows-registry 0.6.1",
+ "zstd",
 ]
 
 [[package]]
