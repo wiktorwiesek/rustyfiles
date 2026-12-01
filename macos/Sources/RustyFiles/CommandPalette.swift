@@ -200,10 +200,10 @@ final class CommandPalette: NSObject, NSTextFieldDelegate, NSTableViewDataSource
     /// each group to open as tabs.
     private func favoriteEntries() -> [PaletteEntry] {
         Self.favoriteEntries(FavoritesStore.shared, go: { [weak controller] in controller?.navigate(to: $0) },
-                             openTab: { [weak controller] in controller?.openTab($0) })
+                             openTabs: { [weak controller] in controller?.openTabs($0) })
     }
 
-    static func favoriteEntries(_ store: FavoritesStore, go: @escaping @MainActor (URL) -> Void, openTab: @escaping @MainActor (URL) -> Void) -> [PaletteEntry] {
+    static func favoriteEntries(_ store: FavoritesStore, go: @escaping @MainActor (URL) -> Void, openTabs: @escaping @MainActor ([URL]) -> Void) -> [PaletteEntry] {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let fm = FileManager.default
         var out: [PaletteEntry] = []
@@ -217,7 +217,7 @@ final class CommandPalette: NSObject, NSTextFieldDelegate, NSTableViewDataSource
             }
             if let g = block.group, !there.isEmpty {
                 out.append(PaletteEntry(title: String(localized: "Open group “\(g.name)” in tabs"), detail: there.map(\.lastPathComponent).joined(separator: ", "),
-                                        icon: "folders", hint: "") { for url in there { openTab(url) } })
+                                        icon: "folders", hint: "") { openTabs(there) })
             }
         }
         return out
