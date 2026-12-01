@@ -215,6 +215,8 @@ enum RenameEngine {
             }
             return p
         }
+        // one formatter for every {date} of the pattern rules, not one per file
+        let dayFormatter = rules.contains { $0.kind == .pattern } ? formatter("yyyy-MM-dd", context) : nil
         var missing: [Int: Int] = [:]
         var names: [String] = []
         names.reserveCapacity(files.count)
@@ -222,7 +224,7 @@ enum RenameEngine {
             let s = split(file.name, isDir: file.isDir)
             var parts = Parts(stem: s.stem, ext: s.ext)
             for (r, p) in prepared.enumerated() where p.error == nil {
-                apply(p, to: &parts, file: file, index: index, context: context, missing: &missing[r, default: 0])
+                apply(p, to: &parts, file: file, index: index, context: context, day: dayFormatter, missing: &missing[r, default: 0])
             }
             names.append(parts.joined)
         }
@@ -234,7 +236,7 @@ enum RenameEngine {
 
     /// Applies one rule; false when the file had no value for it (counted in `missing`).
     @discardableResult
-    private static func apply(_ p: Prepared, to parts: inout Parts, file: RenameFile, index: Int, context: RenameContext, missing: inout Int) -> Bool {
+    private static func apply(_ p: Prepared, to parts: inout Parts, file: RenameFile, index: Int, context: RenameContext, day: DateFormatter?, missing: inout Int) -> Bool {
         let rule = p.rule
         switch rule.kind {
         case .changeCase:
@@ -284,7 +286,7 @@ enum RenameEngine {
         case .pattern:
             let n = rule.start &+ rule.step &* index
             let whole = rule.target == .both
-            let body = expand(rule.pattern, n: n, name: whole ? parts.joined : parts.stem, ext: parts.ext, file: file, context: context)
+            let body = expand(rule.pattern, n: n, name: whole ? parts.joined : parts.stem, ext: parts.ext, file: file, context: context, day: day)
             if whole {
                 let s = split(body, isDir: file.isDir)
                 parts = Parts(stem: s.stem, ext: s.ext)
@@ -350,7 +352,8 @@ enum RenameEngine {
 
     private static func padded(_ n: Int, _ digits: Int) -> String {
         let w = min(max(digits, 0), 18)
-        let body = String(abs(n))
+        // magnitude: abs(Int.min) would trap
+        let body = String(n.magnitude)
         let zeros = String(repeating: "0", count: max(0, w - body.count))
         return (n < 0 ? "-" : "") + zeros + body
     }
@@ -387,7 +390,7 @@ enum RenameEngine {
 
     /// `{name}` `{ext}` `{n}` `{n:03}` `{date}` (modified) `{created}` `{today}`; an unknown
     /// word in braces is kept as typed, so a typo shows in the result instead of vanishing.
-    private static func expand(_ pattern: String, n: Int, name: String, ext: String, file: RenameFile, context: RenameContext) -> String {
+    private static func expand(_ pattern: String, n: Int, name: String, ext: String, file: RenameFile, context: RenameContext, day formatter: DateFormatter?) -> String {
         var out = ""
         var rest = pattern[...]
         while let open = rest.firstIndex(of: "{") {
@@ -398,7 +401,7 @@ enum RenameEngine {
                 return out
             }
             let tok = String(after[..<close])
-            func day(_ d: Date?) -> String? { d.map { formatter("yyyy-MM-dd", context).string(from: $0) } }
+            func day(_ d: Date?) -> String? { d.flatMap { d in formatter?.string(from: d) } }
             var text: String?
             switch tok {
             case "name": text = name
@@ -553,9 +556,36 @@ struct RenamePresetStore {
 
     static let shared = RenamePresetStore()
 
-    var all: [RenamePreset] {
-        get { defaults.data(forKey: key).flatMap { try? JSONDecoder().decode([RenamePreset].self, from: $0) } ?? [] }
-        nonmutating set { defaults.set(try? JSONEncoder().encode(newValue), forKey: key) }
+    /// The stored list entry by entry: the presets that read, and the entries that do not (kept
+    /// as they are, so one bad entry never costs the others). nil: what is stored is not a list
+    /// at all.
+    private func stored() -> (good: [RenamePreset], unreadable: [Any])? {
+        guard let data = defaults.data(forKey: key) else { return ([], []) }
+        guard let list = (try? JSONSerialization.jsonObject(with: data)) as? [Any] else { return nil }
+        var good: [RenamePreset] = []
+        var bad: [Any] = []
+        for entry in list {
+            if JSONSerialization.isValidJSONObject(entry), let d = try? JSONSerialization.data(withJSONObject: entry),
+                let p = try? JSONDecoder().decode(RenamePreset.self, from: d)
+            {
+                good.append(p)
+            } else {
+                bad.append(entry)
+            }
+        }
+        return (good, bad)
+    }
+
+    var all: [RenamePreset] { stored()?.good ?? [] }
+
+    /// Writes `list` back with the unreadable entries still in it; does nothing when the stored
+    /// value could not be read at all (it is left for whoever can).
+    private func write(_ list: [RenamePreset]) {
+        guard let current = stored(), let data = try? JSONEncoder().encode(list),
+            let objects = try? JSONSerialization.jsonObject(with: data) as? [Any],
+            let out = try? JSONSerialization.data(withJSONObject: objects + current.unreadable)
+        else { return }
+        defaults.set(out, forKey: key)
     }
 
     /// Saves `rules` as `name`; a preset of that name (case aside) is replaced.
@@ -565,11 +595,11 @@ struct RenamePresetStore {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if let i = list.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }) {
             list[i].rules = rules
-            all = list
+            write(list)
             return list[i]
         }
         let p = RenamePreset(name: clean, rules: rules)
-        all = list + [p]
+        write(list + [p])
         return p
     }
 
@@ -578,8 +608,47 @@ struct RenamePresetStore {
         guard !clean.isEmpty else { return }
         var list = all
         if let i = list.firstIndex(where: { $0.id == id }) { list[i].name = clean }
-        all = list
+        write(list)
     }
 
-    func delete(_ id: UUID) { all = all.filter { $0.id != id } }
+    func delete(_ id: UUID) { write(all.filter { $0.id != id }) }
+}
+
+// MARK: - doing the renames
+
+/// A rename that failed part-way. By then it has put back what it had done; `undo` is only
+/// there when some item could not be put back (⌘Z then puts it back).
+struct RenameFailure: LocalizedError {
+    let underlying: Error
+    let undo: FileOp?
+    var errorDescription: String? {
+        underlying.localizedDescription + "\n"
+            + (undo == nil ? String(localized: "Nothing was renamed.") : String(localized: "Some items could not be put back under their old names; ⌘Z puts them back."))
+    }
+}
+
+enum RenameRunner {
+    /// Renames `pairs` (names in `dir`) in an order that never overwrites (a name another item
+    /// still has goes through a temporary one first) and returns what undoes them all. If a step
+    /// fails, the steps already done are taken back, so no item is left under a temporary
+    /// `.rf-rename-…` name. `move` does one rename (the file manager's, unless a test says otherwise).
+    static func run(_ pairs: [(from: String, to: String)], in dir: URL, move: (URL, URL) throws -> Void = { try FileManager.default.moveItem(at: $0, to: $1) }) throws -> FileOp {
+        let steps = renamePlan(pairs: pairs.map { RenameStep(from: $0.from, to: $0.to) })
+        var done: [(from: URL, to: URL)] = []
+        for s in steps {
+            let from = dir.appendingPathComponent(s.from), to = dir.appendingPathComponent(s.to)
+            do {
+                try move(from, to)
+                done.append((from: from, to: to))
+            } catch {
+                // back, the last step first; a step that will not go back stays for ⌘Z
+                var stuck: [(from: URL, to: URL)] = []
+                for d in done.reversed() {
+                    do { try move(d.to, d.from) } catch { stuck.append(d) }
+                }
+                throw RenameFailure(underlying: error, undo: stuck.isEmpty ? nil : .moves(stuck.map { (from: $0.to, to: $0.from) }))
+            }
+        }
+        return .moves(done.reversed().map { (from: $0.to, to: $0.from) })
+    }
 }

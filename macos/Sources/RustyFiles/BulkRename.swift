@@ -27,13 +27,6 @@ final class BulkRenameSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
         }
     }
 
-    /// The renames as one operation, in an order that never overwrites (a name another item
-    /// still has goes through a temporary one first): one step for ⌘Z. `pairs` are names in `dir`.
-    static func operation(_ pairs: [(from: String, to: String)], in dir: URL) -> FileOp {
-        let steps = renamePlan(pairs: pairs.map { RenameStep(from: $0.from, to: $0.to) })
-        return .moves(steps.map { (from: dir.appendingPathComponent($0.from), to: dir.appendingPathComponent($0.to)) })
-    }
-
     static func message(_ p: RenameProblem) -> String {
         switch p {
         case .empty: String(localized: "The name would be empty")
@@ -427,18 +420,20 @@ final class BulkRenameSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
 
     @objc private func applied() {
         let pairs = zip(files, rows).filter { $0.0.name != $0.1.name }.map { (from: $0.0.name, to: $0.1.name) }
-        let op = Self.operation(pairs, in: dir)
         let names = pairs.map(\.to)
         let done = self.done
+        let dir = self.dir
         close()
         Task.detached(priority: .userInitiated) {
-            let result = Result { try op.perform() }
+            let result = Result { try RenameRunner.run(pairs, in: dir) }
             await MainActor.run {
                 switch result {
                 case .success(let undo):
                     FileUndo.shared.record(undo, title: String(localized: "Bulk Rename"))
                     done(names)
                 case .failure(let e):
+                    // what could not be put back after a failure is still undoable
+                    if let undo = (e as? RenameFailure)?.undo { FileUndo.shared.record(undo, title: String(localized: "Bulk Rename")) }
                     NSAlert(error: e).runModal()
                     done([])
                 }

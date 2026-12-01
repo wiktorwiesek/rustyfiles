@@ -95,6 +95,10 @@ enum RenameSelfTest {
         check(seq(.fromStart, digits: 2, n: 1) == names(["a.txt", "b.txt", "c.txt"].map { file($0) }, [rule(.addSequence) { $0.position = .end; $0.digits = 2 }]), "a position beyond a one-letter name is the end")
         check(seq(.end, start: 2, step: -1, digits: 2) == ["a_02.txt", "b_01.txt", "c_00.txt"] && seq(.end, start: 0, step: -2, digits: 2)[2] == "c_-04.txt", "a counting-down sequence, with a sign for negatives")
 
+        check(names([file("a.txt")], [rule(.addSequence) { $0.start = Int.min; $0.digits = 2; $0.position = .end }]) == ["a_-9223372036854775808.txt"], "a sequence number of Int.min does not crash")
+        check(names([file("a.txt"), file("b.txt")], [rule(.addSequence) { $0.start = Int.max; $0.step = Int.max; $0.position = .end }]).count == 2, "a sequence that overflows wraps instead of crashing")
+        check(names([file("a.txt")], [rule(.pattern) { $0.pattern = "{n:99}"; $0.start = Int.min }]).count == 1, "a pattern counter of Int.min does not crash")
+
         // metadata values: text is made safe for a name, dates take the format
         let meta: [RenameMeta: RenameMetaValue] = [.title: .text("AC/DC: Live?"), .dimensions: .text("4032x3024"), .contentCreated: .date(taken)]
         check(names([file("t.mp3", meta: meta)], [rule(.metadata) { $0.meta = .title; $0.position = .end }]) == ["t_AC-DC- Live-.mp3"], "a title from metadata loses the characters a name cannot have")
@@ -136,6 +140,20 @@ enum RenameSelfTest {
         check(store.all.map(\.name) == ["Pictures"], "a preset is deleted")
         let old = try? JSONDecoder().decode(RenameRule.self, from: Data(#"{"kind":"addText","text":"x","future":1}"#.utf8))
         check(old?.kind == .addText && old?.text == "x" && old?.position == .end && old?.separator == "_", "a saved rule missing settings reads back with defaults")
+        // one entry that does not read costs the others nothing, and is not dropped by a save
+        let good = (try? JSONEncoder().encode(store.all)) ?? Data()
+        var raw = (try? JSONSerialization.jsonObject(with: good) as? [Any]) ?? []
+        raw.insert(["name": 5, "rules": "junk"] as [String: Any], at: 0)
+        defaults.set(try? JSONSerialization.data(withJSONObject: raw), forKey: "renamePresets")
+        check(store.all.map(\.name) == ["Pictures"], "a preset entry that does not read is skipped, the others stay")
+        store.save(name: "Docs", rules: [tail])
+        let after = (defaults.data(forKey: "renamePresets").flatMap { try? JSONSerialization.jsonObject(with: $0) as? [Any] }) ?? []
+        check(store.all.map(\.name) == ["Pictures", "Docs"] && after.count == 3, "saving keeps the entry that did not read (\(after.count) stored)")
+        let garbage = Data("not a list".utf8)
+        defaults.set(garbage, forKey: "renamePresets")
+        store.save(name: "X", rules: [tail])
+        store.delete(first.id)
+        check(defaults.data(forKey: "renamePresets") == garbage && store.all.isEmpty, "a stored value that cannot be read is never written over")
         defaults.removePersistentDomain(forName: suite)
 
         // metadata of a real picture (EXIF made here), read the way the window reads it
@@ -187,7 +205,7 @@ enum RenameSelfTest {
         check(new3 == ["2.txt", "1.txt", "photo.txt"] && judged.allSatisfy { $0 == nil }, "a swap of two names and a case change are not conflicts (\(new3))")
         let pairs = zip(old3, new3).filter { $0 != $1 }.map { (from: $0, to: $1) }
         do {
-            let undo = try BulkRenameSheet.operation(pairs, in: work).perform()
+            let undo = try RenameRunner.run(pairs, in: work)
             FileUndo.shared.record(undo, title: "Bulk Rename")
             func read(_ n: String) -> String? { try? String(contentsOf: work.appendingPathComponent(n), encoding: .utf8) }
             let listed = ((try? fm.contentsOfDirectory(atPath: work.path)) ?? []).sorted()
@@ -202,5 +220,37 @@ enum RenameSelfTest {
         } catch {
             check(false, "the real rename ran: \(error)")
         }
+
+        // a rename that fails part-way is taken back: nothing under a temporary name, nothing renamed
+        let fail = dir.appendingPathComponent("fail")
+        try? fm.createDirectory(at: fail, withIntermediateDirectories: true)
+        for (n, body) in [("a.txt", "A"), ("b.txt", "B"), ("c.txt", "C")] { try? body.write(to: fail.appendingPathComponent(n), atomically: true, encoding: .utf8) }
+        let rotate = [(from: "a.txt", to: "b.txt"), (from: "b.txt", to: "c.txt"), (from: "c.txt", to: "a.txt")]
+        for failingStep in 1...6 {
+            var calls = 0
+            // the failing call is the one in the plan; the calls that take steps back all succeed
+            let mover: (URL, URL) throws -> Void = { from, to in
+                calls += 1
+                if calls == failingStep { throw CocoaError(.fileWriteNoPermission) }
+                try fm.moveItem(at: from, to: to)
+            }
+            var failed = false
+            do { _ = try RenameRunner.run(rotate, in: fail, move: mover) } catch let e as RenameFailure { failed = e.undo == nil } catch {}
+            let left = ((try? fm.contentsOfDirectory(atPath: fail.path)) ?? []).sorted()
+            func body(_ n: String) -> String? { try? String(contentsOf: fail.appendingPathComponent(n), encoding: .utf8) }
+            check(failed && left == ["a.txt", "b.txt", "c.txt"] && body("a.txt") == "A" && body("b.txt") == "B" && body("c.txt") == "C", "a rename failing at step \(failingStep) is taken back whole, no temporary names (\(left))")
+        }
+        // a step that will not go back stays undoable
+        var calls = 0
+        let stubborn: (URL, URL) throws -> Void = { from, to in
+            calls += 1
+            if calls == 3 || calls == 4 { throw CocoaError(.fileWriteNoPermission) }
+            try fm.moveItem(at: from, to: to)
+        }
+        var undoLeft: FileOp?
+        do { _ = try RenameRunner.run(rotate, in: fail, move: stubborn) } catch let e as RenameFailure { undoLeft = e.undo } catch {}
+        if let undoLeft { _ = try? undoLeft.perform() }
+        let healed = ((try? fm.contentsOfDirectory(atPath: fail.path)) ?? []).sorted()
+        check(undoLeft != nil && healed == ["a.txt", "b.txt", "c.txt"], "what could not be put back is handed over as an undo, and it works (\(healed))")
     }
 }
