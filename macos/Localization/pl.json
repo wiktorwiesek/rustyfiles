@@ -1284,5 +1284,10 @@
 "“%@” was not moved: the name is already taken": "„%@” nie został przeniesiony: ta nazwa jest już zajęta",
 "“%@” could not be put back from the Trash: %@": "Nie udało się przywrócić „%1$@” z Kosza: %2$@",
 "“%@” could not be put back from the Trash: something is in its place": "Nie udało się przywrócić „%@” z Kosza: jego miejsce jest zajęte",
-"“%@” could not be removed: %@": "Nie udało się usunąć „%1$@”: %2$@"
+"“%@” could not be removed: %@": "Nie udało się usunąć „%1$@”: %2$@",
+"The saved presets could not be read": "Nie udało się odczytać zapisanych szablonów",
+"A new list was started with this preset. The old data is kept in the settings under “renamePresets.unreadable”.": "Rozpoczęto nową listę z tym szablonem. Stare dane pozostały w ustawieniach pod kluczem „renamePresets.unreadable”.",
+"Search stopped at %@ hits · narrow it to see the rest": "Wyszukiwanie zatrzymane na %@ trafieniach · zawęź je, żeby zobaczyć resztę",
+"“%@” was not moved: it has no checked copy at the destination": "„%@” nie został przeniesiony: nie ma sprawdzonej kopii w miejscu docelowym",
+"“%@” could not be removed after its contents were moved": "Nie udało się usunąć „%@” po przeniesieniu jego zawartości"
 }
