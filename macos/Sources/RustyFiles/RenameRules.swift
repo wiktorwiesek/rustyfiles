@@ -578,12 +578,30 @@ struct RenamePresetStore {
 
     var all: [RenamePreset] { stored()?.good ?? [] }
 
-    /// Writes `list` back with the unreadable entries still in it; does nothing when the stored
-    /// value could not be read at all (it is left for whoever can).
+    private let noticeKey = "renamePresetsResetNotice"
+
+    /// True once after a save found the stored presets unreadable and started a new list (the
+    /// old value is kept under another key): the window tells the user then.
+    func takeResetNotice() -> Bool {
+        let was = defaults.bool(forKey: noticeKey)
+        defaults.removeObject(forKey: noticeKey)
+        return was
+    }
+
+    /// Writes `list` back with the unreadable entries still in it. A stored value that is not a
+    /// list at all is first kept under another key, then a new list starts.
     private func write(_ list: [RenamePreset]) {
-        guard let current = stored(), let data = try? JSONEncoder().encode(list),
-            let objects = try? JSONSerialization.jsonObject(with: data) as? [Any],
-            let out = try? JSONSerialization.data(withJSONObject: objects + current.unreadable)
+        var unreadable: [Any] = []
+        if let current = stored() {
+            unreadable = current.unreadable
+        } else if let raw = defaults.data(forKey: key) {
+            var backup = "\(key).unreadable"
+            if defaults.object(forKey: backup) != nil { backup += ".\(Int(Date().timeIntervalSince1970))" }
+            defaults.set(raw, forKey: backup)
+            defaults.set(true, forKey: noticeKey)
+        }
+        guard let data = try? JSONEncoder().encode(list), let objects = try? JSONSerialization.jsonObject(with: data) as? [Any],
+            let out = try? JSONSerialization.data(withJSONObject: objects + unreadable)
         else { return }
         defaults.set(out, forKey: key)
     }
@@ -607,11 +625,15 @@ struct RenamePresetStore {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
         var list = all
-        if let i = list.firstIndex(where: { $0.id == id }) { list[i].name = clean }
+        guard let i = list.firstIndex(where: { $0.id == id }) else { return }
+        list[i].name = clean
         write(list)
     }
 
-    func delete(_ id: UUID) { write(all.filter { $0.id != id }) }
+    func delete(_ id: UUID) {
+        let list = all
+        if list.contains(where: { $0.id == id }) { write(list.filter { $0.id != id }) }
+    }
 }
 
 // MARK: - doing the renames
