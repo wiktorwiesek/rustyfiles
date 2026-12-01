@@ -221,6 +221,7 @@ enum Icons {
         "send": "paperplane",
         "server": "server.rack",
         "settings": "gearshape",
+        "sliders-horizontal": "slider.horizontal.3",
         "share-2": "square.and.arrow.up",
         "shield-check": "checkmark.shield",
         "sparkles": "sparkles",

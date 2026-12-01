@@ -61,6 +61,7 @@ server
 settings
 share-2
 shield-check
+sliders-horizontal
 sparkles
 square-arrow-out-up-right
 square-chevron-right

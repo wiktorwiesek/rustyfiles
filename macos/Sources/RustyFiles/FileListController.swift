@@ -659,6 +659,51 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         selectionChanged()
     }
 
+    // MARK: Quick Select
+
+    /// What Quick Select does with the rows that match.
+    enum SelectionChange { case replace, add, remove }
+
+    /// The tags of this listing's items, read the first time a tag is asked about (a new listing starts over).
+    private var tagLookup = TagLookup()
+
+    /// Tags may have changed since the listing was read.
+    func forgetTags() { tagLookup = TagLookup() }
+
+    /// The rows of the view (in whichever style) whose items match `terms`; rows hidden in a folded group are not.
+    func rows(matching terms: NameTerms) -> IndexSet {
+        guard let folder, !terms.isEmpty else { return [] }
+        let m = terms.matcher()
+        var rows = IndexSet()
+        for r in 0..<Int(folder.count()) where !foldedRows.contains(r) {
+            guard let item = folder.item(row: UInt32(r)) else { continue }
+            let path = m.needsTags ? folder.childPath(row: UInt32(r)) : nil
+            if m.matches(name: item.name, isDir: item.isDir, tags: { path.map { tagLookup.tags(of: $0) } ?? [] }) { rows.insert(r) }
+        }
+        return rows
+    }
+
+    /// Selects the matching items instead of the selection, in addition to it, or takes them out of it.
+    func quickSelect(_ terms: NameTerms, _ change: SelectionChange) {
+        let matched = rows(matching: terms)
+        let now = selectedRows
+        let result: IndexSet
+        switch change {
+        case .replace: result = matched
+        case .add: result = now.union(matched)
+        case .remove: result = now.subtracting(matched)
+        }
+        selectRows(result, scrollToFirst: false)
+        // the first match comes into view (a removal leaves the view where it is)
+        if change != .remove, let first = matched.first {
+            switch viewMode {
+            case .details, .columns: table.scrollRowToVisible(first)
+            case .tiles, .cards, .list: tiles.scrollToItems(at: [gridPath(first)], scrollPosition: .nearestHorizontalEdge)
+            }
+        }
+        selectionChanged()
+    }
+
     private func reloadItems() {
         computeGroups()
         listWidths = nil
@@ -839,6 +884,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         // another folder: a rename left open here is over (its cell is reset when reused)
         if !same { renaming = nil }
         self.folder = folder
+        tagLookup = TagLookup()
         self.url = url
         self.archive = archive
         if isGathered != columnsGathered { rebuildColumns() }
@@ -2674,7 +2720,10 @@ extension FileListController {
         let column = groupBy.column?.sort ?? sortKey.sort
         let first = [.date, .name].contains(groupBy) ? false : foldersFirst
         let asc = groupBy == .date ? false : (groupBy == .none ? ascending : (groupBy.column == sortKey ? ascending : groupBy.column?.startsAscending ?? true))
-        folder.arrange(column: column, ascending: asc, foldersFirst: first, showHidden: showHidden, filter: filter)
+        // `tag:Red` in the filter is checked on the files' tags; the rest is for the name filter
+        let tagged = NameTerms.splitTags(filter)
+        folder.arrange(column: column, ascending: asc, foldersFirst: first, showHidden: showHidden, filter: tagged?.rest ?? filter)
+        if let groups = tagged?.groups { dropUntagged(folder, groups) }
         foldGroups(folder)
         // the header marks the column the list is really sorted by
         header.sortKey = groupBy.column ?? sortKey
@@ -2745,6 +2794,20 @@ extension FileListController {
         if allGroupsFolded { collapsedGroups.subtract(groupCounts.keys) } else { collapsedGroups.formUnion(groupCounts.keys) }
         rearrange()
         updateCommands()
+    }
+
+    /// Takes the rows whose items lack the tags out of the rows shown. Runs right after `Folder.arrange`.
+    private func dropUntagged(_ folder: Folder, _ groups: [[String]]) {
+        var terms = NameTerms()
+        terms.tagGroups = groups
+        let m = terms.matcher()
+        var drop: [UInt32] = []
+        for r in 0..<folder.count() {
+            guard let item = folder.item(row: r) else { continue }
+            let path = folder.childPath(row: r)
+            if !m.matchesExtras(name: item.name, isDir: item.isDir, tags: { path.map { tagLookup.tags(of: $0) } ?? [] }) { drop.append(r) }
+        }
+        folder.fold(rows: drop)
     }
 
     /// Counts the groups and takes the items of folded ones out of the rows shown, all but each

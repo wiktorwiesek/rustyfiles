@@ -29,9 +29,10 @@ pub struct SearchJob {
 #[uniffi::export]
 impl SearchJob {
     /// Starts looking under `root` for names matching `query`. Hidden items (a leading dot)
-    /// only with `include_hidden`; other disks mounted inside the folder are not walked.
+    /// only with `include_hidden`; other disks mounted inside the folder are not walked, and
+    /// no folder at all without `subfolders` (only `root`'s own items are looked at).
     #[uniffi::constructor]
-    pub fn start(root: String, query: String, include_hidden: bool) -> Arc<Self> {
+    pub fn start(root: String, query: String, include_hidden: bool, subfolders: bool) -> Arc<Self> {
         let job = Arc::new(SearchJob {
             hits: Arc::new(Mutex::new(Vec::new())),
             done: Arc::new(AtomicBool::new(false)),
@@ -45,7 +46,7 @@ impl SearchJob {
             .spawn(move || {
                 let root = Path::new(&root);
                 let dev = std::fs::metadata(root).map(|m| m.dev()).unwrap_or(0);
-                let w = Walk { q, include_hidden, dev, hits, cancelled, folders };
+                let w = Walk { q, include_hidden, subfolders, dev, hits, cancelled, folders };
                 w.walk(root);
                 done.store(true, Ordering::Release);
             })
@@ -82,6 +83,7 @@ impl Drop for SearchJob {
 struct Walk {
     q: Query,
     include_hidden: bool,
+    subfolders: bool,
     dev: u64,
     hits: Arc<Mutex<Vec<String>>>,
     cancelled: Arc<AtomicBool>,
@@ -114,7 +116,7 @@ impl Walk {
                 if PACKAGES.contains(&ext.as_str()) {
                     continue;
                 }
-                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.dev() == self.dev) {
+                if self.subfolders && std::fs::symlink_metadata(&path).is_ok_and(|m| m.dev() == self.dev) {
                     below.push(path);
                 }
             }
@@ -146,7 +148,7 @@ mod tests {
             std::fs::write(d.join(p), b"x").unwrap();
         }
         let run = |q: &str, hidden: bool| {
-            let job = SearchJob::start(d.display().to_string(), q.into(), hidden);
+            let job = SearchJob::start(d.display().to_string(), q.into(), hidden, true);
             while !job.is_done() {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
@@ -158,6 +160,12 @@ mod tests {
         assert_eq!(run("rapor 2024", false), ["Rapor 2024.pdf"]);
         assert_eq!(run("*.pdf", false), ["Rapor 2024.pdf"]);
         assert_eq!(run("*.pdf", true), ["Rapor 2024.pdf", "rapor.pdf"]);
+        // without subfolders only the folder's own items are looked at
+        let flat = SearchJob::start(d.display().to_string(), "a".into(), false, false);
+        while !flat.is_done() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(flat.take().len(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

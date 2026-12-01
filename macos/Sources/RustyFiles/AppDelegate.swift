@@ -70,6 +70,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        // RF_DEMO_QSELECT=<text>[|select|add|deselect][;<text>|…] (development): Quick Select open with that text
+        // typed; with an action it is applied too, and the next step follows
+        if let spec = ProcessInfo.processInfo.environment["RF_DEMO_QSELECT"] {
+            let steps = spec.split(separator: ";").map { $0.split(separator: "|", omittingEmptySubsequences: false).map(String.init) }
+            for (i, step) in steps.enumerated() {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8 + Double(i) * 0.8) { [weak self] in
+                    guard let c = self?.controllers.first else { return }
+                    QuickSelectPanel.show(over: c)
+                    QuickSelectPanel.demoType(step[0])
+                    if step.count > 1 { QuickSelectPanel.demoApply(step[1]) }
+                }
+            }
+        }
+        // RF_DEMO_SEARCH_MENU (development): the search field open with its options menu
+        if ProcessInfo.processInfo.environment["RF_DEMO_SEARCH_MENU"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in self?.controllers.first?.demoSearchMenu() }
+        }
         // RF_DEMO_LAYOUT (development): the Layout flyout open
         if ProcessInfo.processInfo.environment["RF_DEMO_LAYOUT"] != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
@@ -233,7 +250,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else if let env, env.hasPrefix("search:") {
                 // RF_START=search:<folder>:<query>
                 let parts = env.split(separator: ":", maxSplits: 2).map(String.init)
-                openWindow(at: BrowserTab.searchURL(root: URL(fileURLWithPath: parts[1]), query: parts.count > 2 ? parts[2] : ""))
+                // RF_DEMO_SEARCH_OPTS=spotlight,content|both,flat,kind=image,ext=pdf,tag=Red (development): the search's options
+                var options = SearchOptions()
+                for item in (ProcessInfo.processInfo.environment["RF_DEMO_SEARCH_OPTS"] ?? "").split(separator: ",") {
+                    let kv = item.split(separator: "=", maxSplits: 1).map(String.init)
+                    switch kv[0] {
+                    case "spotlight": options.engine = .spotlight
+                    case "content": options.scope = .content
+                    case "both": options.scope = .both
+                    case "flat": options.subfolders = false
+                    case "kind": options.kind = kv.count > 1 ? SearchKind(rawValue: kv[1]) : nil
+                    case "ext": if kv.count > 1 { options.exts.append(kv[1]) }
+                    case "tag": if kv.count > 1 { options.tags.append(kv[1]) }
+                    default: break
+                    }
+                }
+                openWindow(at: BrowserTab.searchURL(root: URL(fileURLWithPath: parts[1]), query: parts.count > 2 ? parts[2] : "", options: options.normalized))
             } else if let start = env.map(URL.init(fileURLWithPath:)) {
                 application(NSApp, open: [start])
             } else {
