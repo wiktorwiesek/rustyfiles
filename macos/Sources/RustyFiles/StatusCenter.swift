@@ -11,6 +11,8 @@ final class StatusCenter {
     static let shared = StatusCenter()
 
     enum State: Equatable {
+        /// Queued (Settings › Advanced › Copying › Run transfers one at a time): not started yet.
+        case waiting
         case running, done, cancelled
         case failed(String)
     }
@@ -22,7 +24,9 @@ final class StatusCenter {
         let folder: URL?
         private(set) var done: UInt64 = 0
         private(set) var total: UInt64 = 0
-        private(set) var state: State = .running
+        fileprivate(set) var state: State = .running
+        /// What a finished card says besides "Done": something was skipped (first line, second line).
+        private(set) var warning: (String, String)?
         let cancel: (() -> Void)?
         /// A command-line tool's card (DevTools.swift): what the card says while it runs, what
         /// it printed so far, and how it ended.
@@ -32,7 +36,7 @@ final class StatusCenter {
         /// Pauses (true) or resumes the work; nil: it can't be paused.
         var pause: ((Bool) -> Void)?
         private(set) var isPaused = false
-        let started = Date()
+        private(set) var started = Date()
         private(set) var ended: Date?
         /// Bytes a second, smoothed so the number does not jump about.
         private(set) var speed: Double = 0
@@ -103,13 +107,27 @@ final class StatusCenter {
             return Double(done - first.done) / seconds
         }
 
-        @MainActor func succeed() { state = .done; ended = Date(); if total > 0 { done = total }; StatusCenter.shared.changed() }
-        @MainActor func cancelled() { state = .cancelled; ended = Date(); StatusCenter.shared.changed() }
+        /// A queued card's turn has come.
+        @MainActor func begin() {
+            guard state == .waiting else { return }
+            state = .running
+            started = Date()
+            StatusCenter.shared.changed()
+        }
+
+        @MainActor func succeed(warning: (String, String)? = nil) {
+            state = .done
+            self.warning = warning
+            ended = Date()
+            if total > 0 { done = total }
+            StatusCenter.shared.settle(self)
+        }
+        @MainActor func cancelled() { state = .cancelled; ended = Date(); StatusCenter.shared.settle(self) }
         @MainActor func fail(_ message: String) {
             ended = Date()
             state = .failed(message)
             StatusCenter.shared.unseenFailure = true
-            StatusCenter.shared.changed()
+            StatusCenter.shared.settle(self)
         }
     }
 
@@ -117,7 +135,7 @@ final class StatusCenter {
     /// A failure nobody has looked at yet: the button shows ⚠ until the Status Center opens.
     var unseenFailure = false
 
-    var isBusy: Bool { cards.contains { $0.state == .running } }
+    var isBusy: Bool { cards.contains { $0.state == .running || $0.state == .waiting } }
 
     /// How far all running operations are, together (nil: nothing measurable runs).
     var overallProgress: Double? {
@@ -135,11 +153,41 @@ final class StatusCenter {
         return f.string(from: max(t, 1)) ?? ""
     }
 
-    func add(title: String, folder: URL?, cancel: (() -> Void)?) -> Card {
+    /// A new card goes on top; a waiting one joins the queue behind the running and waiting cards.
+    func add(title: String, folder: URL?, waiting: Bool = false, cancel: (() -> Void)?) -> Card {
         let c = Card(title: title, folder: folder, cancel: cancel)
-        cards.insert(c, at: 0)
+        if waiting {
+            c.state = .waiting
+            cards.insert(c, at: (cards.lastIndex { $0.state == .running || $0.state == .waiting }.map { $0 + 1 }) ?? 0)
+        } else {
+            cards.insert(c, at: 0)
+        }
         changed()
         return c
+    }
+
+    /// A card that has ended goes below the ones still running or waiting, so the queue stays together on top.
+    func settle(_ card: Card) {
+        if let i = cards.firstIndex(where: { $0 === card }) {
+            cards.remove(at: i)
+            cards.insert(card, at: cards.firstIndex { $0.state != .running && $0.state != .waiting } ?? cards.count)
+        }
+        changed()
+    }
+
+    /// Where a waiting card is in the queue (0 is next) and how many wait.
+    func queuePlace(of card: Card) -> (place: Int, count: Int)? {
+        let waiting = cards.filter { $0.state == .waiting }
+        guard let i = waiting.firstIndex(where: { $0 === card }) else { return nil }
+        return (i, waiting.count)
+    }
+
+    /// Moves a waiting card one place up (-1) or down (+1) in the queue.
+    func moveWaiting(_ card: Card, by step: Int) {
+        let slots = cards.indices.filter { cards[$0].state == .waiting }
+        guard let i = slots.firstIndex(where: { cards[$0] === card }), slots.indices.contains(i + step) else { return }
+        cards.swapAt(slots[i], slots[i + step])
+        changed()
     }
 
     func failed(title: String, message: String) {
@@ -163,7 +211,7 @@ final class StatusCenter {
     }
 
     func clearFinished() {
-        cards.removeAll { $0.state != .running }
+        cards.removeAll { $0.state != .running && $0.state != .waiting }
         changed()
     }
 
@@ -176,13 +224,25 @@ final class StatusCenter {
 @MainActor
 final class StatusCenterView: FlippedView {
     private var rows: [StatusCardView] = []
+    /// The cards scroll under the header when there are more than fit.
+    private let scroll = NSScrollView()
+    private let list = FlippedView()
     private let clear = PlainLinkButton(String(localized: "Clear finished"))
+    private let log = PlainLinkButton(String(localized: "Log"))
     var onResize: ((NSSize) -> Void)?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         clear.action = { StatusCenter.shared.clearFinished() }
+        log.action = { LogWindow.show() }
+        scroll.documentView = list
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.verticalScrollElasticity = .none
+        addSubview(scroll)
         addSubview(clear)
+        addSubview(log)
         NotificationCenter.default.addObserver(self, selector: #selector(reload), name: .rfStatusCenterChanged, object: nil)
         reload()
     }
@@ -207,14 +267,14 @@ final class StatusCenterView: FlippedView {
                 if let r = kept[c.id] { return r }
                 let r = StatusCardView(c)
                 if animate { r.alphaValue = 0 }
-                addSubview(r)
+                list.addSubview(r)
                 return r
             }
             // a new card appears in its place (it fades in there)
             for (r, f) in zip(rows, frames()) where r.alphaValue == 0 { r.frame = f }
         }
         rows.forEach { $0.needsDisplay = true; $0.needsLayout = true }
-        clear.isHidden = !cards.contains { $0.state != .running }
+        clear.isHidden = !cards.contains { $0.state != .running && $0.state != .waiting }
         guard animate, !leaving.isEmpty || rows.contains(where: { $0.alphaValue < 1 }) else {
             leaving.forEach { $0.removeFromSuperview() }
             return resize(animated: false)
@@ -240,11 +300,17 @@ final class StatusCenterView: FlippedView {
 
     private func height() -> CGFloat { min(max(CGFloat(rows.count) * 86 + 16 + 40, 120), 520) }
 
+    /// The list is as tall as its cards, and the scroll view shows as much of it as the popover has room for.
+    private func fitList() {
+        list.frame = NSRect(x: 0, y: 0, width: bounds.width, height: max(CGFloat(rows.count) * 86 + 16, scroll.bounds.height))
+    }
+
     private func resize(animated: Bool) {
         let size = NSSize(width: 360, height: height())
         guard animated else {
             setFrameSize(size)
             onResize?(size)
+            layoutSubtreeIfNeeded()
             needsLayout = true
             needsDisplay = true
             return
@@ -256,6 +322,7 @@ final class StatusCenterView: FlippedView {
             c.allowsImplicitAnimation = true
             onResize?(size)
             setFrameSize(size)
+            layoutSubtreeIfNeeded()
             for (r, f) in zip(rows, frames()) {
                 r.animator().frame = f
                 r.animator().alphaValue = 1
@@ -267,14 +334,17 @@ final class StatusCenterView: FlippedView {
     }
 
     private func frames() -> [NSRect] {
-        rows.indices.map { NSRect(x: 12, y: 40 + CGFloat($0) * 86, width: bounds.width - 24, height: 78) }
+        rows.indices.map { NSRect(x: 12, y: 8 + CGFloat($0) * 86, width: bounds.width - 24, height: 78) }
     }
 
     override func layout() {
         super.layout()
+        scroll.frame = NSRect(x: 0, y: 40, width: bounds.width, height: max(bounds.height - 40, 0))
+        fitList()
         if !animating { for (r, f) in zip(rows, frames()) { r.frame = f } }
-        let cw = clear.intrinsicContentSize.width
-        clear.frame = NSRect(x: bounds.width - 12 - cw, y: 10, width: cw, height: 24)
+        let lw = log.intrinsicContentSize.width, cw = clear.intrinsicContentSize.width
+        log.frame = NSRect(x: bounds.width - 12 - lw, y: 10, width: lw, height: 24)
+        clear.frame = NSRect(x: log.frame.minX - cw, y: 10, width: cw, height: 24)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -296,6 +366,9 @@ final class StatusCardView: HoverView {
     private let pauseButton = IconButton(icon: "pause", size: NSSize(width: 28, height: 28), iconSize: 14)
     /// A tool's output in a window of its own.
     private let outputButton = IconButton(icon: "scroll-text", size: NSSize(width: 28, height: 28), iconSize: 14)
+    /// A queued transfer moves up or down the queue.
+    private let upButton = IconButton(icon: "chevron-up", size: NSSize(width: 28, height: 28), iconSize: 14)
+    private let downButton = IconButton(icon: "chevron-down", size: NSSize(width: 28, height: 28), iconSize: 14)
 
     init(_ card: StatusCenter.Card) {
         self.card = card
@@ -314,6 +387,16 @@ final class StatusCardView: HoverView {
         outputButton.action = { [weak self] _ in
             if let card = self?.card { ToolOutputWindow.show(card) }
         }
+        for (b, step) in [(upButton, -1), (downButton, 1)] {
+            b.tint = { $0.textSecondary }
+            b.action = { [weak self] _ in
+                guard let self else { return }
+                StatusCenter.shared.moveWaiting(self.card, by: step)
+            }
+            addSubview(b)
+        }
+        upButton.toolTip = String(localized: "Move up in the queue")
+        downButton.toolTip = String(localized: "Move down in the queue")
         addSubview(button)
         addSubview(pauseButton)
         addSubview(outputButton)
@@ -322,15 +405,17 @@ final class StatusCardView: HoverView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    /// The buttons at the right take room from the text: the output button, the pause button.
+    /// The buttons at the right take room from the text: the output button, the pause button,
+    /// a waiting transfer's up and down buttons.
     private var buttonsWidth: CGFloat {
+        if card.state == .waiting { return 104 }
         let running = card.state == .running
         return (running && card.pause != nil ? 74 : 44) + (card.output != nil ? 30 : 0)
     }
 
     private func act() {
         switch card.state {
-        case .running: card.cancel?()
+        case .running, .waiting: card.cancel?()
         default:
             if let folder = card.folder { NSWorkspace.shared.open(folder) }
         }
@@ -343,12 +428,19 @@ final class StatusCardView: HoverView {
         outputButton.frame = button.isHidden ? button.frame : button.frame.offsetBy(dx: -30, dy: 0)
         outputButton.isHidden = card.output == nil
         pauseButton.isHidden = card.state != .running || card.pause == nil
+        let place = StatusCenter.shared.queuePlace(of: card)
+        upButton.isHidden = place == nil
+        downButton.isHidden = place == nil
+        upButton.frame = button.frame.offsetBy(dx: -60, dy: 0)
+        downButton.frame = button.frame.offsetBy(dx: -30, dy: 0)
+        upButton.isEnabled = (place?.place ?? 0) > 0
+        downButton.isEnabled = place.map { $0.place < $0.count - 1 } ?? false
         pauseButton.icon = card.isPaused ? "play" : "pause"
         pauseButton.toolTip = card.isPaused ? String(localized: "Resume") : String(localized: "Pause")
         switch card.state {
-        case .running:
+        case .running, .waiting:
             button.icon = "x"
-            button.toolTip = String(localized: "Stop")
+            button.toolTip = card.state == .waiting ? String(localized: "Cancel") : String(localized: "Stop")
             button.isHidden = card.cancel == nil
         default:
             button.icon = "folder-open"
@@ -371,6 +463,12 @@ final class StatusCardView: HoverView {
         var color = p.textSecondary
         let speed = card.speed > 0 ? formatSize(bytes: UInt64(card.speed)) + "/s" : ""
         switch card.state {
+        case .waiting:
+            first = String(localized: "Waiting in the queue")
+            if let place = StatusCenter.shared.queuePlace(of: card) {
+                let n = place.place + 1
+                second = n == 1 ? String(localized: "Next in line") : String(localized: "Place in the queue: \(n)")
+            }
         case .running:
             let bar = NSRect(x: 12, y: 32, width: textW, height: 4)
             Draw.roundedRect(bar, radius: 2, fill: p.pressed)
@@ -398,6 +496,12 @@ final class StatusCardView: HoverView {
             first = card.total > 0 ? String(localized: "Done · \(formatSize(bytes: card.total))") : String(localized: "Done")
             let avg = card.averageSpeed.map { formatSize(bytes: UInt64($0)) + "/s" } ?? ""
             second = String(localized: "in \(StatusCenter.duration(card.elapsed))") + (avg.isEmpty ? "" : " · " + String(localized: "\(avg) on average"))
+            // something was skipped: said first, in colour, with what and where it stayed
+            if let warning = card.warning {
+                first = warning.0
+                second = warning.1
+                color = .systemOrange
+            }
         case .cancelled:
             first = String(localized: "Stopped")
             if card.total > 0 { second = String(localized: "\(formatSize(bytes: card.done)) of \(formatSize(bytes: card.total)) had arrived") }

@@ -66,6 +66,8 @@ enum FileOps {
             if let r = result as URL? { out.append((from: r, to: u)) }
         }
         TrashBin.remember(out)
+        let n = urls.count
+        Log.record(.trash, n == 1 ? String(localized: "Moved “\(urls[0].lastPathComponent)” to the Trash") : String(localized: "Moved \(n) items to the Trash"))
         return out
     }
 
@@ -79,6 +81,7 @@ enum FileOps {
             throw Failure(message: String(localized: "There is already an item named “\(name)”."))
         }
         try FileManager.default.moveItem(at: url, to: dest)
+        Log.record(.rename, String(localized: "Renamed “\(url.lastPathComponent)” to “\(name)”"))
         return dest
     }
 }

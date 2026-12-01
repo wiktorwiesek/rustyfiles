@@ -127,6 +127,9 @@ enum SelfTest {
         try? Data(repeating: 7, count: 3_000_000).write(to: a.appendingPathComponent("big.bin"))
         try? "hello".write(to: a.appendingPathComponent("folder/inner/note.txt"), atomically: true, encoding: .utf8)
         let um = FileUndo.shared.manager
+        // what the self-test logs goes to its own file, and a transfer that has to ask answers Stop (as it always did)
+        Log.url = root.appendingPathComponent("rustyfiles.log")
+        Transfer.prompts = ScriptedPrompts()
 
         RenameSelfTest.run(root: root, check: check)
 
@@ -263,7 +266,7 @@ enum SelfTest {
                             ArchiveDrag.current = nil
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                                 check(fm.fileExists(atPath: d.appendingPathComponent("inner/note.txt").path), "a folder dragged out of an archive arrives whole")
-                                unreadable(root) { links(root) { finish(root) } }
+                                unreadable(root) { links(root) { conflicts(root) { failures(root) { queue(root) { log(root) { finish(root) } } } } } }
                             }
                         }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
@@ -364,5 +367,298 @@ enum SelfTest {
                 done()
             }
         }
+    }
+
+    // MARK: conflicts, errors, the queue and the log
+
+    /// Answers a transfer's questions from a script (so no dialog opens), and remembers what was asked.
+    final class ScriptedPrompts: TransferPrompts, @unchecked Sendable {
+        private let lock = NSLock()
+        private var _conflicts: [ConflictInfo] = []
+        private var _failures: [FailureInfo] = []
+        var conflicts: [ConflictInfo] { lock.withLock { _conflicts } }
+        var failures: [FailureInfo] { lock.withLock { _failures } }
+        private let onConflict: @Sendable (ConflictInfo) -> ConflictDecision
+        private let onFailure: @Sendable (FailureInfo) -> FailureDecision
+
+        init(conflict: @escaping @Sendable (ConflictInfo) -> ConflictDecision = { _ in ConflictDecision(answer: .stop) },
+             failure: @escaping @Sendable (FailureInfo) -> FailureDecision = { _ in FailureDecision(answer: .stop) }) {
+            onConflict = conflict
+            onFailure = failure
+        }
+
+        func conflict(_ info: ConflictInfo) -> ConflictDecision {
+            lock.withLock { _conflicts.append(info) }
+            return onConflict(info)
+        }
+
+        func failure(_ info: FailureInfo) -> FailureDecision {
+            lock.withLock { _failures.append(info) }
+            return onFailure(info)
+        }
+    }
+
+    private static func perform(_ t: Transfer) async -> Transfer.Summary {
+        await withCheckedContinuation { c in t.start(window: nil, finished: { _ in }, ended: { c.resume(returning: $0) }) }
+    }
+
+    private static func put(_ url: URL, _ text: String, date: Date? = nil, mode: Int = 0o644) {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        fm.createFile(atPath: url.path, contents: Data(text.utf8))
+        var attrs: [FileAttributeKey: Any] = [.posixPermissions: mode]
+        if let date { attrs[.modificationDate] = date }
+        try? fm.setAttributes(attrs, ofItemAtPath: url.path)
+    }
+
+    private static func text(_ url: URL) -> String? { try? String(contentsOf: url, encoding: .utf8) }
+
+    private static func scene(_ root: URL, _ name: String) -> (src: URL, dst: URL) {
+        let fm = FileManager.default
+        let base = root.appendingPathComponent(name)
+        try? fm.removeItem(at: base)
+        try? fm.createDirectory(at: base.appendingPathComponent("src"), withIntermediateDirectories: true)
+        try? fm.createDirectory(at: base.appendingPathComponent("dst"), withIntermediateDirectories: true)
+        return (base.appendingPathComponent("src"), base.appendingPathComponent("dst"))
+    }
+
+    /// 14. every answer to a taken name, on scratch files: Replace Older both ways (the dates set), Replace, Keep Both,
+    /// Skip, Stop, "Apply to all" asking once, Merge of two folders with an inner clash settled by "Apply to all".
+    private static func conflicts(_ root: URL, then done: @escaping () -> Void) {
+        Task { @MainActor in
+            let fm = FileManager.default, um = FileUndo.shared.manager
+            let old = Date(timeIntervalSince1970: 1_600_000_000), new = Date(timeIntervalSince1970: 1_700_000_000)
+            @MainActor
+            func answering(_ a: ConflictAnswer, all: Bool = false) -> ScriptedPrompts {
+                let p = ScriptedPrompts(conflict: { _ in ConflictDecision(answer: a, all: all) })
+                Transfer.prompts = p
+                return p
+            }
+
+            // Replace Older: the incoming one is newer, so it replaces; undo brings the old one back from the Trash
+            var (s, d) = scene(root, "older")
+            put(s.appendingPathComponent("x.txt"), "new", date: new)
+            put(d.appendingPathComponent("x.txt"), "old", date: old)
+            var p = answering(.replaceOlder)
+            var sum = await perform(Transfer(.copy, [s.appendingPathComponent("x.txt")], into: d))
+            check(text(d.appendingPathComponent("x.txt")) == "new" && p.conflicts.count == 1 && sum.made.count == 1,
+                  "Replace Older replaces an older existing item with the newer one")
+            um.undo()
+            check(text(d.appendingPathComponent("x.txt")) == "old", "undo of a replace brings the old item back from the Trash")
+            // ... and the other way: the existing one is newer, so it stays and the incoming one is skipped
+            put(s.appendingPathComponent("x.txt"), "older", date: old)
+            put(d.appendingPathComponent("x.txt"), "newer", date: new)
+            sum = await perform(Transfer(.copy, [s.appendingPathComponent("x.txt")], into: d))
+            check(text(d.appendingPathComponent("x.txt")) == "newer" && sum.made.isEmpty && sum.failure == nil && !sum.cancelled,
+                  "Replace Older keeps an existing item that is newer and skips the incoming one")
+            // (a skipped copy leaves the original, of course)
+            check(text(s.appendingPathComponent("x.txt")) == "older", "a skipped copy leaves its original")
+
+            // Replace, Keep Both, Skip
+            (s, d) = scene(root, "plain")
+            put(s.appendingPathComponent("x.txt"), "incoming", date: old)
+            put(d.appendingPathComponent("x.txt"), "existing", date: new)
+            _ = answering(.replace)
+            _ = await perform(Transfer(.copy, [s.appendingPathComponent("x.txt")], into: d))
+            check(text(d.appendingPathComponent("x.txt")) == "incoming", "Replace puts the incoming item in place whatever the dates")
+            um.undo()
+            _ = answering(.keepBoth)
+            sum = await perform(Transfer(.copy, [s.appendingPathComponent("x.txt")], into: d))
+            check(text(d.appendingPathComponent("x.txt")) == "existing" && text(d.appendingPathComponent("x (2).txt")) == "incoming"
+                  && sum.made.map(\.lastPathComponent) == ["x (2).txt"], "Keep Both keeps the existing item and adds the incoming one beside it")
+            _ = answering(.skip)
+            sum = await perform(Transfer(.copy, [s.appendingPathComponent("x.txt")], into: d))
+            check(sum.made.isEmpty && text(d.appendingPathComponent("x.txt")) == "existing", "Skip leaves the existing item and copies nothing")
+
+            // Stop ends the whole operation: the item after the clash is not copied, what came before stays
+            (s, d) = scene(root, "stop")
+            put(s.appendingPathComponent("a.txt"), "a")
+            put(s.appendingPathComponent("b.txt"), "b")
+            put(s.appendingPathComponent("c.txt"), "c")
+            put(d.appendingPathComponent("b.txt"), "old b")
+            _ = answering(.stop)
+            sum = await perform(Transfer(.copy, [s.appendingPathComponent("a.txt"), s.appendingPathComponent("b.txt"), s.appendingPathComponent("c.txt")], into: d))
+            check(sum.cancelled && text(d.appendingPathComponent("a.txt")) == "a" && text(d.appendingPathComponent("b.txt")) == "old b"
+                  && !fm.fileExists(atPath: d.appendingPathComponent("c.txt").path), "Stop ends the operation where the clash is")
+
+            // "Apply to all": one question for three clashing files
+            (s, d) = scene(root, "all")
+            for n in ["1", "2", "3"] {
+                put(s.appendingPathComponent(n + ".txt"), "new " + n)
+                put(d.appendingPathComponent(n + ".txt"), "old " + n)
+            }
+            p = answering(.replace, all: true)
+            _ = await perform(Transfer(.copy, ["1", "2", "3"].map { s.appendingPathComponent($0 + ".txt") }, into: d))
+            check(p.conflicts.count == 1 && ["1", "2", "3"].allSatisfy { text(d.appendingPathComponent($0 + ".txt")) == "new " + $0 },
+                  "Apply to all asks once for all the clashing files (asked \(p.conflicts.count))")
+            check(p.conflicts.first?.existing.size == 5 && p.conflicts.first?.incoming.size == 5, "the question carries both items' sizes")
+
+            // Merge: two folder trees; the folder is asked (Merge, for all folders), an inner file clash is asked
+            // again (Replace, for all files), and the inner folder is merged without asking
+            (s, d) = scene(root, "merge")
+            put(s.appendingPathComponent("tree/a.txt"), "A new")
+            put(s.appendingPathComponent("tree/sub/b.txt"), "B new")
+            put(s.appendingPathComponent("tree/sub/c.txt"), "C new")
+            put(s.appendingPathComponent("tree/only-src.txt"), "S")
+            put(d.appendingPathComponent("tree/a.txt"), "A old")
+            put(d.appendingPathComponent("tree/sub/b.txt"), "B old")
+            put(d.appendingPathComponent("tree/only-dst.txt"), "D")
+            let merging = ScriptedPrompts(conflict: { info in
+                info.bothFolders ? ConflictDecision(answer: .merge, all: true) : ConflictDecision(answer: .replace, all: true)
+            })
+            Transfer.prompts = merging
+            sum = await perform(Transfer(.copy, [s.appendingPathComponent("tree")], into: d))
+            let t = d.appendingPathComponent("tree")
+            check(text(t.appendingPathComponent("a.txt")) == "A new" && text(t.appendingPathComponent("sub/b.txt")) == "B new"
+                  && text(t.appendingPathComponent("sub/c.txt")) == "C new" && text(t.appendingPathComponent("only-src.txt")) == "S"
+                  && text(t.appendingPathComponent("only-dst.txt")) == "D", "Merge combines two folder trees and replaces what clashes inside")
+            check(merging.conflicts.count == 2 && merging.conflicts[0].bothFolders && !merging.conflicts[1].bothFolders,
+                  "Merge asks about the folder, then about the file inside it (\(merging.conflicts.count) questions)")
+            check(sum.made == [t] && sum.failure == nil, "a merge reports the folder as the new item")
+            um.undo()
+            check(text(t.appendingPathComponent("a.txt")) == "A old" && text(t.appendingPathComponent("sub/b.txt")) == "B old"
+                  && !fm.fileExists(atPath: t.appendingPathComponent("sub/c.txt").path) && !fm.fileExists(atPath: t.appendingPathComponent("only-src.txt").path)
+                  && text(t.appendingPathComponent("only-dst.txt")) == "D", "undo of a merge takes back only what it brought and restores what it replaced")
+
+            // a move merges folders on the same disk too, and leaves nothing of the source behind
+            _ = answering(.merge, all: true)
+            sum = await perform(Transfer(.move, [s.appendingPathComponent("tree")], into: d))
+            check(!fm.fileExists(atPath: s.appendingPathComponent("tree").path) && text(t.appendingPathComponent("sub/c.txt")) == "C new"
+                  && text(t.appendingPathComponent("a.txt")) == "A new", "a move merges two folders on one disk and removes the emptied source")
+            Transfer.prompts = ScriptedPrompts()
+            done()
+        }
+    }
+
+    /// 15. an error asks Skip / Retry / Stop: a move to another disk (an exFAT image) with a file nobody may read.
+    /// Skip moves the rest and keeps that one where it was; Retry (after it was made readable) moves it too.
+    private static func failures(_ root: URL, then done: @escaping () -> Void) {
+        Task { @MainActor in
+            let fm = FileManager.default
+            let image = root.appendingPathComponent("fail.dmg"), volume = root.appendingPathComponent("failvol")
+            try? fm.createDirectory(at: volume, withIntermediateDirectories: true)
+            guard hdiutil(["create", "-size", "8m", "-fs", "ExFAT", "-volname", "RFFAIL", image.path]),
+                  hdiutil(["attach", "-nobrowse", "-mountpoint", volume.path, image.path]) else {
+                check(false, "a test disk image mounts")
+                return done()
+            }
+            @MainActor
+            func pack(_ name: String) -> URL {
+                let p = root.appendingPathComponent(name)
+                put(p.appendingPathComponent("a.txt"), "a")
+                put(p.appendingPathComponent("locked.txt"), "L", mode: 0)
+                put(p.appendingPathComponent("sub/ok.txt"), "ok")
+                return p
+            }
+            // Skip, for all: the readable files arrive and leave, the unreadable one stays
+            var src = pack("skipme")
+            var prompts = ScriptedPrompts(failure: { _ in FailureDecision(answer: .skip, all: true) })
+            Transfer.prompts = prompts
+            var sum = await perform(Transfer(.move, [src], into: volume))
+            let there = volume.appendingPathComponent("skipme")
+            check(text(there.appendingPathComponent("a.txt")) == "a" && text(there.appendingPathComponent("sub/ok.txt")) == "ok"
+                  && !fm.fileExists(atPath: there.appendingPathComponent("locked.txt").path), "a move that skips an unreadable file moves the rest")
+            check(fm.fileExists(atPath: src.appendingPathComponent("locked.txt").path) && !fm.fileExists(atPath: src.appendingPathComponent("a.txt").path)
+                  && !fm.fileExists(atPath: src.appendingPathComponent("sub").path), "... and keeps that source where it was, and only that")
+            check(sum.skipped.count == 1 && sum.skipped[0].url.lastPathComponent == "locked.txt" && sum.failure == nil && !sum.cancelled
+                  && prompts.failures.count == 1 && prompts.failures[0].move, "the skipped item is reported, and asked about once")
+            let card = StatusCenter.shared.cards.first { $0.title.contains("skipme") }
+            check(card?.state == .done && card?.warning != nil, "its card says it was done with an item skipped")
+            try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: src.appendingPathComponent("locked.txt").path)
+
+            // a copy skips the same way
+            src = pack("copyme")
+            Transfer.prompts = ScriptedPrompts(failure: { _ in FailureDecision(answer: .skip) })
+            sum = await perform(Transfer(.copy, [src], into: volume))
+            check(sum.skipped.count == 1 && text(volume.appendingPathComponent("copyme/sub/ok.txt")) == "ok"
+                  && fm.fileExists(atPath: src.appendingPathComponent("locked.txt").path), "a copy that skips an unreadable file copies the rest")
+            try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: src.appendingPathComponent("locked.txt").path)
+
+            // Retry: the file is made readable while the question is open, so the retry moves it
+            src = pack("retryme")
+            let locked = src.appendingPathComponent("locked.txt")
+            prompts = ScriptedPrompts(failure: { _ in
+                try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: locked.path)
+                return FailureDecision(answer: .retry)
+            })
+            Transfer.prompts = prompts
+            sum = await perform(Transfer(.move, [src], into: volume))
+            check(text(volume.appendingPathComponent("retryme/locked.txt")) == "L" && !fm.fileExists(atPath: src.path) && sum.skipped.isEmpty
+                  && prompts.failures.count == 1, "Retry moves the file once it can be read, and the source goes")
+
+            // Stop ends it with the error; the unreadable source stays
+            src = pack("stopme")
+            Transfer.prompts = ScriptedPrompts(failure: { _ in FailureDecision(answer: .stop) })
+            sum = await perform(Transfer(.move, [src], into: volume))
+            check(sum.failure?.contains("locked.txt") == true && fm.fileExists(atPath: src.appendingPathComponent("locked.txt").path),
+                  "Stop ends the move with the error and keeps the unreadable source")
+            try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: src.appendingPathComponent("locked.txt").path)
+            _ = hdiutil(["detach", volume.path])
+            Transfer.prompts = ScriptedPrompts()
+            done()
+        }
+    }
+
+    /// 16. with "one at a time" on, transfers wait as cards, can be moved up and down and cancelled, and run in order.
+    private static func queue(_ root: URL, then done: @escaping () -> Void) {
+        Task { @MainActor in
+            let fm = FileManager.default
+            let was = UserDefaults.standard.object(forKey: "queueTransfers")
+            AppSettings.queueTransfers = true
+            let (s, d) = scene(root, "queue")
+            var order: [String] = []
+            @MainActor
+            func start(_ name: String, paused: Bool = false) -> Transfer {
+                put(s.appendingPathComponent(name), name)
+                let t = Transfer(.copy, [s.appendingPathComponent(name)], into: d)
+                t.paused = paused
+                t.start(window: nil, finished: { _ in }, ended: { _ in order.append(name) })
+                return t
+            }
+            @MainActor
+            func card(_ name: String) -> StatusCenter.Card? { StatusCenter.shared.cards.first { $0.title.contains(name) } }
+            @MainActor
+            func waiting() -> [String] { StatusCenter.shared.cards.filter { $0.state == .waiting }.compactMap { c in ["q2", "q3", "q4"].first { c.title.contains($0) } } }
+            let first = start("q1", paused: true)
+            _ = start("q2")
+            _ = start("q3")
+            _ = start("q4")
+            check(card("q1")?.state == .running && waiting() == ["q2", "q3", "q4"], "a transfer started while another runs waits, in the order it was started (\(waiting()))")
+            check(!fm.fileExists(atPath: d.appendingPathComponent("q2").path), "a waiting transfer has copied nothing")
+            if let c = card("q4") { StatusCenter.shared.moveWaiting(c, by: -1) }
+            check(waiting() == ["q2", "q4", "q3"], "a waiting transfer moves up (\(waiting()))")
+            if let c = card("q2") { StatusCenter.shared.moveWaiting(c, by: 1) }
+            check(waiting() == ["q4", "q2", "q3"], "a waiting transfer moves down (\(waiting()))")
+            card("q3")?.cancel?()
+            check(card("q3")?.state == .cancelled && order == ["q3"], "a waiting transfer can be cancelled before it starts")
+            first.paused = false
+            let began = Date()
+            while order.count < 4 && Date().timeIntervalSince(began) < 15 { try? await Task.sleep(for: .milliseconds(50)) }
+            check(order == ["q3", "q1", "q4", "q2"], "the rest run one after the other in queue order (\(order))")
+            check(fm.fileExists(atPath: d.appendingPathComponent("q4").path) && fm.fileExists(atPath: d.appendingPathComponent("q2").path)
+                  && !fm.fileExists(atPath: d.appendingPathComponent("q3").path), "a cancelled transfer never ran")
+            check(!StatusCenter.shared.cards.contains { $0.state == .waiting || $0.state == .running }, "nothing is left waiting")
+            if let was { UserDefaults.standard.set(was, forKey: "queueTransfers") } else { UserDefaults.standard.removeObject(forKey: "queueTransfers") }
+            done()
+        }
+    }
+
+    /// 17. the log: what was done and what failed, newest first, and capped in size.
+    private static func log(_ root: URL, then done: @escaping () -> Void) {
+        let entries = Log.entries()
+        check(entries.contains { $0.kind == .copy && $0.text.contains("Copied") }, "copies are logged")
+        check(entries.contains { $0.kind == .move && $0.text.contains("Moved") }, "moves are logged")
+        check(entries.contains { $0.kind == .error && $0.text.contains("Skipped") }, "skipped items are logged as errors")
+        check(entries.contains { $0.kind == .rename } && entries.contains { $0.kind == .trash }, "renames and Trash are logged")
+        check(zip(entries, entries.dropFirst()).allSatisfy { $0.date >= $1.date }, "the log reads newest first")
+        let line = String(repeating: "x", count: 180)
+        for i in 0..<4000 { Log.record(.copy, "filler \(i) " + line) }
+        Log.record(.error, "last line")
+        let after = Log.entries()
+        let size = (try? FileManager.default.attributesOfItem(atPath: Log.url.path)[.size] as? Int) ?? 0
+        check(size <= Log.maxBytes && after.first?.text == "last line" && after.count > 1000, "the log file is cut to its newest part when it grows too big (\(size) bytes)")
+        Log.clear()
+        check(Log.entries().isEmpty, "Clear empties the log")
+        done()
     }
 }
