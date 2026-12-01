@@ -17,14 +17,14 @@ enum GitRepo {
 
     /// Runs git in `dir`; (exit status, output, error output). `input` goes to its standard
     /// input (a commit message), else it reads nothing.
-    static func run(_ args: [String], in dir: URL, input: Data? = nil) -> (Int32, String, String) {
+    static func run(_ args: [String], in dir: URL, input: Data? = nil, env: [String: String] = [:]) -> (Int32, String, String) {
         guard let git = program else { return (-1, "", "git could not be started") }
         let p = Process()
         p.executableURL = git
         p.arguments = args
         p.currentDirectoryURL = dir
         // never a password prompt nobody can answer
-        p.environment = ProcessInfo.processInfo.environment.merging(["GIT_TERMINAL_PROMPT": "0"]) { $1 }
+        p.environment = ProcessInfo.processInfo.environment.merging(["GIT_TERMINAL_PROMPT": "0"]) { $1 }.merging(env) { $1 }
         let out = Pipe(), err = Pipe(), inp = Pipe()
         p.standardOutput = out
         p.standardError = err
@@ -109,7 +109,7 @@ extension FileListController {
         }
         b.separator()
         let n = info.staged
-        b.add(String(localized: "Stage all changes"), "plus") { [weak self] in self?.gitStageAll(info) }
+        b.add(String(localized: "Stage all tracked changes"), "plus") { [weak self] in self?.gitStageAll(info) }
         b.add(String(localized: "Unstage all"), "minus", enabled: n > 0) { [weak self] in self?.gitUnstageAll(info) }
         b.add(n > 0 ? String(localized: "Commit… (\(n) staged)") : String(localized: "Commit…"), "git-commit-horizontal") { [weak self] in
             self?.showCommitSheet()
