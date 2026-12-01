@@ -130,6 +130,16 @@ enum AppFinder {
         return out
     }
 
+    /// Whether a process running from `bundle` is the app that is being deleted: it is at the
+    /// app's path, or it is a translocated copy of it (macOS runs an app opened from Downloads
+    /// from /AppTranslocation/…/<same name>.app). One of the copies that `keeping` stays never is.
+    nonisolated static func runsFromApp(_ bundle: URL, app: URL, keeping: [URL]) -> Bool {
+        let p = canonical(bundle)
+        if keeping.contains(where: { canonical($0) == p }) { return false }
+        if p == canonical(app) { return true }
+        return p.contains("/AppTranslocation/") && bundle.lastPathComponent == app.lastPathComponent
+    }
+
     /// The app and what it left, quickly: only the folders below, one level deep. `siblings` are
     /// other copies of the app that stay, whose shared items come out unticked.
     nonisolated static func find(_ info: AppInfo, roots: Roots, siblings: [AppInfo] = []) -> [AppItem] {
@@ -456,21 +466,25 @@ final class AppDeleterSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
 
     // MARK: running apps
 
-    /// The processes of the app: those of its bundle identifier, wherever they run from (an app
-    /// opened from Downloads runs from a translocated path), and those running from its path.
-    private func processes(of info: AppInfo) -> [NSRunningApplication] {
+    /// The processes of the app being deleted: those of its bundle identifier that run from its
+    /// path or from a translocated copy of it. A process of a copy that stays is not in the way.
+    private func processes(of report: AppReport) -> [NSRunningApplication] {
         let own = ProcessInfo.processInfo.processIdentifier
-        let path = info.url.standardizedFileURL.path
-        var found = info.bundleID.map { NSRunningApplication.runningApplications(withBundleIdentifier: $0) } ?? []
-        for a in NSWorkspace.shared.runningApplications where a.bundleURL?.standardizedFileURL.path == path && !found.contains(a) { found.append(a) }
-        return found.filter { !$0.isTerminated && $0.processIdentifier != own }
+        let candidates = (report.info.bundleID.map { NSRunningApplication.runningApplications(withBundleIdentifier: $0) } ?? [])
+            + NSWorkspace.shared.runningApplications
+        var found: [NSRunningApplication] = []
+        for a in candidates where !a.isTerminated && a.processIdentifier != own && !found.contains(a) {
+            guard let url = a.bundleURL else { continue }
+            if AppFinder.runsFromApp(url, app: report.info.url, keeping: report.siblings.map(\.url)) { found.append(a) }
+        }
+        return found
     }
 
     /// Looks again at what is running: the warning line, the headings and whether Move is open.
     private func refreshRunning() {
         running = [:]
         for (n, r) in reports.enumerated() {
-            let p = processes(of: r.info)
+            let p = processes(of: r)
             if !p.isEmpty { running[n] = p }
         }
         let names = running.keys.sorted().map { reports[$0].info.name }

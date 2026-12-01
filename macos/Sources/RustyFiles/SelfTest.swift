@@ -128,6 +128,14 @@ enum SelfTest {
         check(Set(withName.filter { $0.flag == .shared }.map { $0.url.lastPathComponent }) == ["RF Test App"] && withName.filter { $0.flag == .nameOnly }.isEmpty
               && withName.filter(\.ticked).count == 1 + mine.count - 2, "a stranger sharing only the name makes the name's folders shared, not the identifier's")
 
+        // a running copy that stays does not block deleting another; the app's own path and its translocated copy do
+        check(AppFinder.runsFromApp(target, app: target, keeping: [copy]), "a process running from the app's own path is in the way")
+        check(!AppFinder.runsFromApp(copy, app: target, keeping: [copy]), "a process of a copy that stays is not in the way")
+        let translocated = URL(fileURLWithPath: "/private/var/folders/xx/T/AppTranslocation/0A1B2C3D/d/RF Test App.app")
+        check(AppFinder.runsFromApp(translocated, app: target, keeping: [copy]), "a translocated copy of the app is in the way")
+        check(!AppFinder.runsFromApp(URL(fileURLWithPath: "/Applications/Other Thing.app"), app: target, keeping: [copy]) && !AppFinder.runsFromApp(URL(fileURLWithPath: "/private/var/x/AppTranslocation/1/d/Other.app"), app: target, keeping: []),
+              "a process from another place or another translocated app is not")
+
         // two selected apps that would offer the same item: it is listed once
         let copyInfo = { var i = AppInfo.read(copy); i.team = team; return i }()
         let twin = AppFinder.dedupe([AppReport(info: info, items: found), AppReport(info: copyInfo, items: AppFinder.find(copyInfo, roots: roots))])
