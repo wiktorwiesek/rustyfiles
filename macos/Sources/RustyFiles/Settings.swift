@@ -203,11 +203,18 @@ enum AppSettings {
 
     /// Puts the settings that live outside the windows into effect (theme, rf-core formats).
     static func apply() {
-        // the theme editor's preview shows the look it is editing, whatever the Theme setting says
-        switch ThemeStore.previewLook.map({ $0 ? Theme.dark : Theme.light }) ?? theme {
-        case .system: NSApp.appearance = ThemeStore.forcedAppearance
-        case .light: NSApp.appearance = NSAppearance(named: .aqua)
-        case .dark, .black: NSApp.appearance = NSAppearance(named: .darkAqua)
+        // the theme editor's preview shows the look it is editing, and a theme with only one look
+        // shows that one, whatever the Theme setting says
+        if let look = ThemeStore.previewLook {
+            NSApp.appearance = NSAppearance(named: look ? .darkAqua : .aqua)
+        } else if let forced = ThemeStore.forcedAppearance {
+            NSApp.appearance = forced
+        } else {
+            switch theme {
+            case .system: NSApp.appearance = nil
+            case .light: NSApp.appearance = NSAppearance(named: .aqua)
+            case .dark, .black: NSApp.appearance = NSAppearance(named: .darkAqua)
+            }
         }
         setDecimalSizes(on: decimalSizes)
         Palette.invalidate()

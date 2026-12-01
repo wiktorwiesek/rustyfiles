@@ -111,30 +111,44 @@ struct ThemeFile: Equatable {
         set { if isDark { dark = newValue } else { light = newValue } }
     }
 
-    /// Reads theme.toml text: the two tables, `key = "#RRGGBB[AA]"` lines; comments, unknown keys
-    /// and values that are not colours are skipped.
+    /// Reads theme.toml text, as far as the Windows app's `toml` crate would for these files: the
+    /// `[dark]` and `[light]` tables (a comment may follow the header), `key = "#RRGGBB[AA]"` lines
+    /// with a basic or a literal ('…') string, and dotted keys (`dark.accent = …`) outside a table.
+    /// Comments, unknown keys and values that are not colours are skipped.
     static func parse(_ text: String) -> ThemeFile {
         var file = ThemeFile()
         var section: Bool?
+        var inTable = false
+        func look(_ name: String) -> Bool? {
+            switch name.trimmingCharacters(in: .whitespaces).lowercased() {
+            case "dark": true
+            case "light": false
+            default: nil
+            }
+        }
         for raw in text.split(whereSeparator: \.isNewline) {
             let line = raw.trimmingCharacters(in: .whitespaces)
             if line.isEmpty || line.hasPrefix("#") { continue }
             if line.hasPrefix("[") {
-                switch line.trimmingCharacters(in: CharacterSet(charactersIn: "[] ")).lowercased() {
-                case "dark": section = true
-                case "light": section = false
-                default: section = nil
-                }
+                let name = line.dropFirst().prefix { $0 != "]" }
+                section = look(String(name))
+                inTable = true
                 continue
             }
-            guard let isDark = section, let eq = line.firstIndex(of: "=") else { continue }
-            let key = line[..<eq].trimmingCharacters(in: .whitespaces)
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            var key = line[..<eq].trimmingCharacters(in: .whitespaces)
+            var isDark = section
+            if !inTable, let dot = key.firstIndex(of: ".") {
+                isDark = look(String(key[..<dot]))
+                key = key[key.index(after: dot)...].trimmingCharacters(in: .whitespaces)
+            }
+            guard let isDark else { continue }
             var value = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
-            if value.hasPrefix("\"") {
+            if let quote = value.first, quote == "\"" || quote == "'" {
                 value.removeFirst()
-                value = String(value.prefix { $0 != "\"" })
+                value = String(value.prefix { $0 != quote })
             } else {
-                value = String(value.prefix { !$0.isWhitespace })
+                value = String(value.prefix { !$0.isWhitespace && $0 != "#" })
             }
             if let k = ThemeKey(rawValue: key), let c = RGBA(hex: value) { file[dark: isDark][k] = c }
         }
@@ -244,13 +258,34 @@ enum ThemeStore {
         return out
     }
 
+    /// The app's own colours as a theme with both looks: what a new theme starts from.
+    static func appColours() -> ThemeFile {
+        ThemeFile(dark: baseColours(dark: true), light: baseColours(dark: false))
+    }
+
     /// A folder name that is free in the themes folder: `name`, else `name 2`, `name 3`…
+    /// Taken is what is on disk: the file system may not tell "Nord" from "nord", and a folder
+    /// whose theme.toml can't be read is still somebody's.
     static func freeName(_ name: String) -> String {
-        let taken = Set(custom().map(\.name))
-        guard taken.contains(name) else { return name }
+        func taken(_ n: String) -> Bool { FileManager.default.fileExists(atPath: folder.appendingPathComponent(n).path) }
+        guard taken(name) else { return name }
         var n = 2
-        while taken.contains("\(name) \(n)") { n += 1 }
+        while taken("\(name) \(n)") { n += 1 }
         return "\(name) \(n)"
+    }
+
+    /// Renames a custom theme's folder. A change of letter case only goes through a temporary name,
+    /// as a case-insensitive file system sees the same folder under both.
+    static func rename(_ id: String, to name: String) throws {
+        let fm = FileManager.default
+        let from = folder.appendingPathComponent(id, isDirectory: true), to = folder.appendingPathComponent(name, isDirectory: true)
+        if id.lowercased() == name.lowercased() {
+            let temp = folder.appendingPathComponent(".rename-" + UUID().uuidString, isDirectory: true)
+            try fm.moveItem(at: from, to: temp)
+            try fm.moveItem(at: temp, to: to)
+        } else {
+            try fm.moveItem(at: from, to: to)
+        }
     }
 
     /// A theme's name as a folder name: no slashes or colons, no dots at the start.

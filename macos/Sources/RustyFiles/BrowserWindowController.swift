@@ -169,6 +169,12 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     private let paneDivider = PaneDivider()
     private let syncBadge = SyncBadge()
     private var lastPaneArea: NSRect = .zero
+    /// The first pane's share of this window's dual pane (0.5: half each). It starts from the kept one
+    /// for the arrangement, is taken again when the arrangement changes, and a dragged gap changes it
+    /// and the kept one; set from elsewhere (a restored window) it leaves the setting alone.
+    var paneShare: CGFloat = AppSettings.paneShare(AppSettings.paneArrangement) {
+        didSet { if paneShare != oldValue { root.needsLayout = true } }
+    }
     /// Watches for the mouse's side buttons (Back and Forward) anywhere in this window.
     private var mouseMonitor: Any?
     /// The left (or only) pane, and the right one of a dual pane.
@@ -238,11 +244,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             guard let self else { return }
             let arrangement = AppSettings.paneArrangement
             if let pointer, self.lastPaneArea.width > 0 {
-                AppSettings.setPaneShare(PaneGeometry.share(at: pointer, in: self.lastPaneArea, arrangement), arrangement)
+                self.paneShare = PaneGeometry.share(at: pointer, in: self.lastPaneArea, arrangement)
             } else {
-                AppSettings.setPaneShare(0.5, arrangement)
+                self.paneShare = 0.5
             }
-            self.root.needsLayout = true
+            AppSettings.setPaneShare(self.paneShare, arrangement)
         }
         rightList.card.isHidden = true
         syncBadge.isHidden = true
@@ -299,7 +305,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             // two cards side by side (or one above the other), 6 apart (workspace.rs dual pane);
             // the gap moves the split
             let arrangement = AppSettings.paneArrangement
-            let g = PaneGeometry.split(area, arrangement, share: AppSettings.paneShare(arrangement))
+            let g = PaneGeometry.split(area, arrangement, share: paneShare)
             leftList.card.frame = g.first
             rightList.card.frame = g.second
             paneDivider.vertical = arrangement == .stacked
@@ -348,6 +354,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         if key == "material" || key == "theme" { applyMaterial() }
         if key == "interfacePercent" { applyScale() }
         if key == "tabPath" { refreshTabs() }
+        if key == "paneArrangement" { paneShare = AppSettings.paneShare(AppSettings.paneArrangement) }
         if key == "syncBrowsing" {
             // a new start: the panes are taken to be in step where they are
             tabs.forEach { ($0.syncAnchor, $0.syncLost) = (nil, false) }
@@ -982,7 +989,14 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         let host = tabs[active]
         let source = tab
         let other = rightActive ? host : host.right!
-        guard source.url.isFileURL, !source.isPage, old.isFileURL, other.url.isFileURL, !other.isPage else { return }
+        // a move from or to anything but a plain folder (Home, Settings, a search, an archive) ends the
+        // pairing; the panes are taken to be in step again at the next folder move
+        guard Self.isPlainFolder(source.url), Self.isPlainFolder(old), Self.isPlainFolder(other.url) else {
+            host.syncAnchor = nil
+            host.syncLost = false
+            refreshSyncUI()
+            return
+        }
         let anchor = host.syncAnchor ?? (rightActive ? (left: other.url, right: old) : (left: old, right: other.url))
         let (mine, theirs) = rightActive ? (anchor.right, anchor.left) : (anchor.left, anchor.right)
         if let dest = SyncBrowsing.target(from: mine, to: source.url, otherAnchor: theirs, isFolder: SyncBrowsing.isFolderOnDisk) {
@@ -995,6 +1009,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         }
         refreshSyncUI()
     }
+
+    private static func isPlainFolder(_ url: URL) -> Bool { url.isFileURL && ArchivePlace.locate(url) == nil }
 
     /// The sync badge on the handle, and the command bar's Sync button, show the state.
     private func refreshSyncUI() {

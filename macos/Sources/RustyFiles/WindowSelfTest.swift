@@ -24,7 +24,7 @@ extension SelfTest {
 
         // a dual pane window: L has sub1/inner and sub2, R has sub1 and other (no inner)
         let l = root.appendingPathComponent("win/L"), r = root.appendingPathComponent("win/R")
-        for d in ["L/sub1/inner", "L/sub2", "R/sub1", "R/other"] {
+        for d in ["L/sub1/inner", "L/sub2", "R/sub1", "R/other/inner"] {
             try? fm.createDirectory(at: root.appendingPathComponent("win/" + d), withIntermediateDirectories: true)
         }
         let c = BrowserWindowController(url: l)
@@ -75,7 +75,24 @@ extension SelfTest {
         c.focusPane(at: centre(c.rightList))
         c.navigate(to: r.appendingPathComponent("other"))
         check(at(l.appendingPathComponent("sub1"), r.appendingPathComponent("other")) && c.syncIsLost, "sync: moves in the right pane are followed the same way (here the left pane has no “other”)")
+        // a trip through Home ends the pairing: the next folder move starts a new one where the panes are
+        c.focusPane(at: centre(c.rightList))
+        c.navigate(to: BrowserTab.homeURL)
+        c.navigate(to: r.appendingPathComponent("other"))
+        c.focusPane(at: centre(c.leftList))
+        c.navigate(to: l.appendingPathComponent("sub1/inner"))
+        check(at(l.appendingPathComponent("sub1/inner"), r.appendingPathComponent("other/inner")) && !c.syncIsLost, "sync: after a trip through Home the panes are paired where they are, not by the old pairing")
+
+        // a window's own split: set without touching the kept one, taken again when the arrangement changes
         AppSettings.syncBrowsing = false
+        c.window?.contentView?.layoutSubtreeIfNeeded()
+        let keptShare = AppSettings.paneShare(.sideBySide)
+        c.paneShare = 0.3
+        c.window?.contentView?.layoutSubtreeIfNeeded()
+        let total = c.leftList.card.frame.width + c.rightList.card.frame.width + PaneGeometry.gap
+        check(abs(c.leftList.card.frame.width / (total - PaneGeometry.gap) - 0.3) < 0.01 && AppSettings.paneShare(.sideBySide) == keptShare, "a window's split is its own: set to 0.3, the kept one stays \(keptShare)")
+        AppSettings.paneArrangement = .stacked
+        check(c.paneShare == AppSettings.paneShare(.stacked), "a window takes the kept split again when the arrangement changes")
         (AppSettings.syncBrowsing, AppSettings.paneArrangement) = was
         c.window?.close()
         done()
@@ -98,14 +115,16 @@ extension SelfTest {
             content_bg = "#3B4252CC"
             unknown_key = "#123456"
             text = "not a colour"
-            [Light]
+            [Light]  # the light look
             accent = '#5E81AC'
             window_bg = "#FFF"
             [other]
             accent = "#000000"
             """)
         check(windows.dark[.accent] == rgba("#88C0D0") && windows.dark[.contentBg] == RGBA(r: 0x3B, g: 0x42, b: 0x52, a: 0xCC), "theme.toml: colours with and without alpha, trailing comments")
-        check(windows.dark.count == 2 && windows.light.isEmpty, "theme.toml: unknown keys, bad values and other tables are skipped (\(windows.dark.count) dark, \(windows.light.count) light)")
+        check(windows.dark.count == 2 && windows.light == [.accent: rgba("#5E81AC")], "theme.toml: a comment after a header, single-quoted strings; unknown keys, bad values and other tables are skipped (\(windows.dark.count) dark, \(windows.light.count) light)")
+        let dotted = ThemeFile.parse("dark.accent = \"#88C0D0\"\nlight . text = '#111111'\n[dark]\nborder = \"#222222\" # trailing\n")
+        check(dotted.dark == [.accent: rgba("#88C0D0"), .border: rgba("#222222")] && dotted.light == [.text: rgba("#111111")], "theme.toml: dotted keys outside a table, comments after values")
         check(RGBA(hex: "#5E81AC40")?.hex == "#5E81AC40" && RGBA(hex: "5e81ac")?.hex == "#5E81AC" && RGBA(hex: "#12345") == nil, "hex colours: with and without alpha and #")
 
         // 15. every key reaches its own palette colour, and what a theme leaves out stays
@@ -155,6 +174,13 @@ extension SelfTest {
         let polar = builtins.first { $0.name == "Polar Night" }!.file
         ThemeStore.preview = polar
         check(ThemeStore.forcedAppearance?.name == .darkAqua, "a dark-only theme asks for the dark look")
+        let keptLook = AppSettings.theme
+        AppSettings.theme = .light
+        ThemeStore.preview = nil
+        ThemeStore.preview = polar
+        check(NSApp.appearance?.name == .darkAqua, "a dark-only theme shows the dark look even where Appearance › Theme says Light")
+        ThemeStore.preview = nil
+        AppSettings.theme = keptLook
         ThemeStore.preview = builtins.first { $0.name == "Nord" }!.file
         check(ThemeStore.forcedAppearance == nil, "a theme with both looks leaves the look alone")
         ThemeStore.preview = nil
@@ -166,7 +192,25 @@ extension SelfTest {
         check(saved == "My- theme-1" && found.count == 1 && found[0].file == file && found[0].id == saved, "a theme is saved as a folder with a theme.toml and found again (\(saved))")
         check(ThemeStore.freeName(saved) == saved + " 2" && ThemeStore.freeName("Other") == "Other", "a name taken in the themes folder gets a number")
         check(ThemeStore.entry(saved)?.file == file && ThemeStore.entry("builtin:Nord")?.builtin == true && ThemeStore.entry("") == nil, "a theme is found by its id")
-        try? FileManager.default.removeItem(at: themes)
+        // names that differ only in case, and what the editor saves
+        let fm = FileManager.default
+        try? fm.removeItem(at: themes)
+        _ = try? ThemeStore.save(ThemeFile(dark: [.accent: rgba("#112233")]), name: "Mini")
+        let folded = fm.fileExists(atPath: themes.appendingPathComponent("MINI").path)
+        check(!folded || ThemeStore.freeName("mini") == "mini 2", "a name that differs only in case from a theme folder on disk is taken")
+        let keptTheme = AppSettings.themeFolder
+        ThemeEditor.show(ThemeStore.entry("Mini"))
+        ThemeEditor.demoSave(name: "mini", accent: "#445566")
+        let renamed = ThemeStore.custom()
+        check(renamed.count == 1 && renamed[0].id == "mini" && renamed[0].file == ThemeFile(dark: [.accent: rgba("#445566")]),
+              "the editor renames a theme by letter case without losing it, and a minimal theme stays minimal (\(renamed.map(\.id)): \(renamed.first?.file.dark.count ?? -1) keys)")
+        ThemeEditor.show(builtins.first { $0.name == "Polar Night" })
+        ThemeEditor.demoSave(name: "Polar copy", accent: "#FF8800")
+        let copy = ThemeStore.entry("Polar copy")?.file
+        check(copy != nil && copy!.light.isEmpty && copy!.dark.count == ThemeKey.allCases.count && copy!.dark[.accent] == rgba("#FF8800"), "customising a dark-only theme keeps it dark-only")
+        check(ThemeStore.preview == nil && ThemeStore.previewLook == nil, "the editor's preview ends with Save")
+        AppSettings.themeFolder = keptTheme
+        try? fm.removeItem(at: themes)
         check(ThemeStore.custom().isEmpty, "a theme folder that is gone is not listed")
     }
 
