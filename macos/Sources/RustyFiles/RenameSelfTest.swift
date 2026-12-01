@@ -151,9 +151,14 @@ enum RenameSelfTest {
         check(store.all.map(\.name) == ["Pictures", "Docs"] && after.count == 3, "saving keeps the entry that did not read (\(after.count) stored)")
         let garbage = Data("not a list".utf8)
         defaults.set(garbage, forKey: "renamePresets")
-        store.save(name: "X", rules: [tail])
         store.delete(first.id)
-        check(defaults.data(forKey: "renamePresets") == garbage && store.all.isEmpty, "a stored value that cannot be read is never written over")
+        check(defaults.data(forKey: "renamePresets") == garbage && !store.takeResetNotice(), "deleting from an unreadable list changes nothing")
+        let fresh = store.save(name: "X", rules: [tail])
+        check(defaults.data(forKey: "renamePresets.unreadable") == garbage && store.all.map(\.id) == [fresh.id], "an unreadable stored value is kept under another key and a new list starts")
+        check(store.takeResetNotice() && !store.takeResetNotice(), "the user is told once")
+        defaults.set(garbage, forKey: "renamePresets")
+        store.save(name: "Y", rules: [tail])
+        check(defaults.data(forKey: "renamePresets.unreadable") == garbage && defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix("renamePresets.unreadable.") }.count == 1, "a second bad value does not replace the first backup")
         defaults.removePersistentDomain(forName: suite)
 
         // metadata of a real picture (EXIF made here), read the way the window reads it

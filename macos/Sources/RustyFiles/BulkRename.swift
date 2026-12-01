@@ -307,6 +307,13 @@ final class BulkRenameSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
             guard let self else { return }
             RenamePresetStore.shared.save(name: name, rules: rules)
             rebuildPresetsMenu()
+            if RenamePresetStore.shared.takeResetNotice() {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = String(localized: "The saved presets could not be read")
+                alert.informativeText = String(localized: "A new list was started with this preset. The old data is kept in the settings under “renamePresets.unreadable”.")
+                alert.beginSheetModal(for: panel)
+            }
         }
     }
 
