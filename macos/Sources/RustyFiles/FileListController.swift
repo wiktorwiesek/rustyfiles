@@ -227,6 +227,9 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         tileScroll.scrollerStyle = .overlay
 
         header.table = table
+        // columns wider than the list (a wide preview pane takes its room) are drawn past the
+        // header's edge, over the pane beside it: the header shows only what is in its own box
+        header.clipsToBounds = true
         header.onSort = { [weak self] col in if col.sortable { self?.sort(by: col) } }
         header.onResize = { [weak self] col, w in
             ColumnWidths.set(col, w)
