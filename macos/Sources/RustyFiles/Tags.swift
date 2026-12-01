@@ -1,5 +1,10 @@
 import AppKit
 
+extension Notification.Name {
+    /// A tag was put on or taken off files by this app: lists that filter by tag read them again.
+    static let rfTagsEdited = Notification.Name("rustyfiles.tagsEdited")
+}
+
 /// Tags (settings_view.rs `tags`): Finder's own tags, which every Mac app shares. rustyfiles
 /// keeps the list it offers (names and colours), finds tagged files with Spotlight, and renames
 /// or deletes a tag on every file that has it.
@@ -39,6 +44,11 @@ enum TagStore {
         String(localized: "Blue"), String(localized: "Yellow"), String(localized: "Red"), String(localized: "Orange"),
     ]
 
+    /// Tells the lists that tags changed.
+    nonisolated static func edited() {
+        DispatchQueue.main.async { NotificationCenter.default.post(name: .rfTagsEdited, object: nil) }
+    }
+
     /// The files that carry `name`, from Spotlight (only what it indexes).
     nonisolated static func files(tagged name: String) -> [String] {
         let p = Process()
@@ -64,6 +74,7 @@ enum TagStore {
             try? (u as NSURL).setResourceValue(tags, forKey: .tagNamesKey)
             u.removeAllCachedResourceValues()
         }
+        edited()
     }
 
     static func rename(_ i: Int) {

@@ -101,6 +101,39 @@ enum SelectSearchTest {
         check(BrowserTab.searchURL(root: URL(fileURLWithPath: "/tmp/x"), query: "a").absoluteString == "rustyfiles:search?root=/tmp/x&q=a", "a plain search's address is unchanged")
 
         listTests(check)
+        capTest(check)
+    }
+
+    /// A tag-only search over more names than the walk buffers: every tagged file is found, the walk
+    /// is not cut short while the caller is slow to take what it found.
+    private static func capTest(_ check: Check) {
+        let fm = FileManager.default
+        let dir = URL(fileURLWithPath: "/tmp/rf-dev-selectsearch/cap-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: dir) }
+        let folders = 8, per = 6_500
+        for f in 0..<folders {
+            let d = dir.appendingPathComponent("d\(f)")
+            try? fm.createDirectory(at: d, withIntermediateDirectories: true)
+            for i in 0..<per { fm.createFile(atPath: d.appendingPathComponent("f\(i)").path, contents: nil) }
+        }
+        for n in ["d1/f7", "d4/f100", "d7/f6499"] {
+            var u = dir.appendingPathComponent(n)
+            try? (u as NSURL).setResourceValue(["Pilne"], forKey: .tagNamesKey)
+            u.removeAllCachedResourceValues()
+        }
+        let plan = SearchPlan(text: "tag:Pilne", options: SearchOptions())
+        let job = SearchJob.start(root: dir.path, query: plan.terms.rustText, includeHidden: false, subfolders: true)
+        // slow to take: the buffer fills while nothing is taken
+        Thread.sleep(forTimeInterval: 1.5)
+        var all: [String] = []
+        while true {
+            let finished = job.isDone()
+            all += job.take()
+            if finished { break }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        let found = plan.checked(all).map { URL(fileURLWithPath: $0).lastPathComponent }.sorted()
+        check(all.count >= folders * per && found == ["f100", "f6499", "f7"], "a tag-only search over \(all.count) names finds all three tagged files (\(found))")
     }
 
     /// The list: Quick Select in every view, and the filter box's tag terms, on real files.
@@ -153,6 +186,26 @@ enum SelectSearchTest {
         list.filter = "tag:Pilne .txt"
         spin("the tag filter with an extension") { list.folder?.count() == 1 }
         check(list.folder?.count() == 1, "tag: and an extension in the filter box together")
+        // a load that the lookup is replaced during does not leave the filter waiting for it
+        list.filter = ""
+        list.filter = "tag:Pilne"
+        list.forgetTags()
+        spin("the tag filter after the tags were forgotten") { list.folder?.count() == 2 }
+        check(list.folder?.count() == 2, "a tag filter still filters when the tags are forgotten while they are read")
+        // a refresh of the same folder reads the tags again; an edit made here does too
+        var b = dir.appendingPathComponent("b.jpg")
+        try? (b as NSURL).setResourceValue(["Pilne"], forKey: .tagNamesKey)
+        b.removeAllCachedResourceValues()
+        if let again = try? Folder.open(path: dir.path, column: .name, ascending: true, foldersFirst: true, showHidden: false) {
+            list.show(again, at: dir, selecting: [])
+        }
+        spin("the tag filter after a refresh") { list.folder?.count() == 3 }
+        check(list.folder?.count() == 3, "a file tagged elsewhere shows in the tag filter after a refresh")
+        try? (b as NSURL).setResourceValue([String](), forKey: .tagNamesKey)
+        b.removeAllCachedResourceValues()
+        TagStore.edited()
+        spin("the tag filter after an edit") { list.folder?.count() == 2 }
+        check(list.folder?.count() == 2, "a tag taken off here leaves the tag filter at once")
         list.filter = ""
         check(list.folder?.count() == 5, "clearing the filter brings every file back")
 

@@ -302,6 +302,38 @@ final class TagLookup: @unchecked Sendable {
         return paths.filter { cache[$0] == nil }
     }
 
+    private var reloadedAt = Date.distantPast
+    private var reloading = false
+
+    /// Reads the tags of `paths` again (they may have changed on the disk) while the old values go on being
+    /// served, then calls `done` on the main thread with whether any differed. At most one re-read runs at a
+    /// time and not more often than every couple of seconds (a refresh can come every few hundred ms).
+    func reload(_ paths: [String], done: @escaping @MainActor (Bool) -> Void) {
+        lock.lock()
+        let skip = reloading || Date().timeIntervalSince(reloadedAt) < 2
+        if !skip { reloading = true }
+        lock.unlock()
+        guard !skip else { return }
+        Self.queue.async { [self] in
+            var changed = false
+            for p in paths {
+                let t = (try? URL(fileURLWithPath: p).resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? []
+                lock.lock()
+                if cache[p] != t {
+                    // a path not read before is new, not changed
+                    if cache[p] != nil { changed = true }
+                    cache[p] = t
+                }
+                lock.unlock()
+            }
+            lock.lock()
+            reloading = false
+            reloadedAt = Date()
+            lock.unlock()
+            DispatchQueue.main.async { MainActor.assumeIsolated { done(changed) } }
+        }
+    }
+
     /// Reads the tags of `paths` that are not known yet, then calls `done` on the main thread.
     func load(_ paths: [String], done: @escaping @MainActor () -> Void) {
         let todo = missing(paths)

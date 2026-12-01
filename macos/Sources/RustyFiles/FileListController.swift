@@ -276,6 +276,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         card.onLayout = { [weak self] in self?.layoutCard() }
         NotificationCenter.default.addObserver(self, selector: #selector(statusCenterChanged), name: .rfStatusCenterChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(cutChanged), name: .rfCutChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(tagsEdited), name: .rfTagsEdited, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(updateChanged), name: .rfUpdateChanged, object: nil)
         status.onUpdate = { Updater.restart() }
         applyScrollBars()
@@ -651,11 +652,29 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     /// The tags of this folder's items, read off the main thread the first time a tag is asked about.
     /// Refreshes of the same folder keep them; another folder starts over.
     private var tagLookup = TagLookup()
-    /// The lookup whose tags are being read for the filter, so one read runs at a time.
-    private var tagsLoadingFor: ObjectIdentifier?
+    /// The lookup whose tags are being read for the filter, so one read runs at a time. Kept as the object
+    /// itself: a later lookup is never taken for it, whatever its address.
+    private var tagsLoadingFor: TagLookup?
 
-    /// Tags may have changed since they were read.
-    func forgetTags() { tagLookup = TagLookup() }
+    /// Tags may have changed since they were read; a tag filter reads them again.
+    func forgetTags() {
+        tagLookup = TagLookup()
+        if NameTerms.splitTags(filter) != nil { rearrange() }
+    }
+
+    /// Tags were edited here: what was read is out of date, and a tag filter reads them again.
+    @objc private func tagsEdited() { forgetTags() }
+
+    /// The folder was shown again (a refresh): with a tag filter on, the tags are read again in the background
+    /// (the old ones serve meanwhile) and the list is arranged again if any changed.
+    private func reloadTags() {
+        guard let folder else { return }
+        let lookup = tagLookup
+        lookup.reload(shownPaths(folder)) { [weak self] changed in
+            guard changed, let self, self.tagLookup === lookup else { return }
+            self.rearrange()
+        }
+    }
 
     private func shownPaths(_ folder: Folder) -> [String] {
         (0..<folder.count()).compactMap { folder.childPath(row: $0) }
@@ -891,7 +910,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         // another folder: a rename left open here is over (its cell is reset when reused)
         if !same { renaming = nil }
         self.folder = folder
-        if !same { tagLookup = TagLookup() }
+        if !same { tagLookup = TagLookup() } else if NameTerms.splitTags(filter) != nil { reloadTags() }
         self.url = url
         self.archive = archive
         if isGathered != columnsGathered { rebuildColumns() }
@@ -2787,9 +2806,8 @@ extension FileListController {
     /// Until the tags are read every row stays, then the list is arranged again with them.
     private func dropUntagged(_ folder: Folder, _ groups: [[String]]) {
         if !tagLookup.missing(shownPaths(folder)).isEmpty {
-            let id = ObjectIdentifier(tagLookup)
-            if tagsLoadingFor != id {
-                tagsLoadingFor = id
+            if tagsLoadingFor !== tagLookup {
+                tagsLoadingFor = tagLookup
                 loadTags { [weak self] in
                     self?.tagsLoadingFor = nil
                     self?.rearrange()

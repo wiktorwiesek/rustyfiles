@@ -26,6 +26,8 @@ final class BrowserTab {
     /// The walk has finished, and how many batches of its hits are still being checked.
     var searchWalkDone = false
     var searchChecking = 0
+    /// The search stopped at the most hits it keeps.
+    var searchTruncated = false
 
     init(url: URL) { self.url = url.standardizedFileURL }
 
@@ -936,6 +938,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         t.searchDone = false
         t.searchWalkDone = false
         t.searchChecking = 0
+        t.searchTruncated = false
         let pl = listFor(t) ?? list
         let plan = SearchPlan(text: spec.query, options: spec.options)
         t.searchPlan = plan
@@ -1002,6 +1005,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         t.searchHits += fresh
         if t.searchHits.count >= Self.maxSearchHits {
             t.searchHits.removeLast(t.searchHits.count - Self.maxSearchHits)
+            t.searchTruncated = true
             job.cancel()
         }
         let done = t.searchWalkDone && t.searchChecking == 0
@@ -1016,7 +1020,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         }
         let spotlight = job is SpotlightJob
         if let l = listFor(t) {
-            l.status.performance = done
+            l.status.performance = done && t.searchTruncated
+                ? String(localized: "Search stopped at \(count.formatted()) hits · narrow it to see the rest")
+                : done
                 ? (spotlight ? String(localized: "Spotlight search finished · \(count.formatted()) found") : String(localized: "Search finished · \(count.formatted()) found"))
                 : (spotlight
                     ? String(localized: "Searching with Spotlight… \(count.formatted()) found")
