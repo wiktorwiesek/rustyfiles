@@ -35,6 +35,8 @@ final class BrowserTab {
     var searchChecking = 0
     /// The search stopped at the most hits it keeps.
     var searchTruncated = false
+    /// What the tab shows comes from the file-name index: it is made again when the index changes.
+    var liveIndex = false
 
     init(url: URL) { self.url = url.standardizedFileURL }
 
@@ -42,10 +44,19 @@ final class BrowserTab {
     static let settingsURL = URL(string: "rustyfiles:settings")!
     /// The Home page (Location::Home on Windows): quick access, drives, recent items.
     static let homeURL = URL(string: "rustyfiles:home")!
+    /// Files changed in the last 7 days across the indexed folders (the index's Recents).
+    static let recentsURL = URL(string: "rustyfiles:recents")!
+    /// The biggest files of the indexed folders.
+    static let largeURL = URL(string: "rustyfiles:large")!
+    /// Files of the same content (a page of its own).
+    static let duplicatesURL = URL(string: "rustyfiles:duplicates")!
+    var isRecents: Bool { url == Self.recentsURL }
+    var isLarge: Bool { url == Self.largeURL }
+    var isDuplicates: Bool { url == Self.duplicatesURL }
     var isSettings: Bool { url == Self.settingsURL }
     var isHome: Bool { url == Self.homeURL }
     /// A page of the app's own rather than a folder.
-    var isPage: Bool { isSettings || isHome || diskRoot != nil }
+    var isPage: Bool { isSettings || isHome || diskRoot != nil || isDuplicates }
     /// A tag's results (rustyfiles:tag/<name>): the files that have it, from anywhere.
     var tagName: String? { TagStore.name(of: url) }
     /// A Finder smart folder shown here (rustyfiles:smart/<file>).
@@ -93,6 +104,9 @@ final class BrowserTab {
         if isSettings { return TabInfo(title: String(localized: "Settings"), icon: "settings") }
         if isHome { return TabInfo(title: String(localized: "Home"), icon: "house") }
         if let tag = tagName { return TabInfo(title: tag, icon: "tag") }
+        if isRecents { return TabInfo(title: String(localized: "Recents"), icon: "clock") }
+        if isLarge { return TabInfo(title: String(localized: "Large files"), icon: "weight") }
+        if isDuplicates { return TabInfo(title: String(localized: "Duplicates"), icon: "copy") }
         if let s = smartFolder { return TabInfo(title: s.deletingPathExtension().lastPathComponent, icon: "folder-search") }
         if let s = searchSpec { return TabInfo(title: "“\(Self.searchLabel(s))”", icon: "search") }
         if let r = diskRoot { return TabInfo(title: String(localized: "Disk usage — \(FileManager.default.displayName(atPath: r.path))"), icon: "chart-pie") }
@@ -193,7 +207,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     var isDualPane: Bool { dual }
     /// The pane that has the keyboard: what the address bar, the menus and the keys act on.
     var list: FileListController { dual && rightActive ? rightList : leftList }
-    private var tab: BrowserTab { dual && rightActive ? tabs[active].right! : tabs[active] }
+    var tab: BrowserTab { dual && rightActive ? tabs[active].right! : tabs[active] }
 
     /// The list showing `t`, when it is shown (a pane of the active tab).
     private func listFor(_ t: BrowserTab) -> FileListController? {
@@ -209,6 +223,12 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         return [(tabs[active], leftList)] + (tabs[active].right.map { [($0, rightList)] } ?? [])
     }
     private var watcher: DirectoryWatcher?
+    /// The index's results under the search field as it is typed in.
+    let dropdown = SearchDropdown()
+    /// The folders offered under the address bar while a location is typed.
+    let pathDropdown = SearchDropdown()
+    private var pathVisited: [URL]?
+    private var pathSequence = 0
 
     private var sidebarWidth: CGFloat = {
         let w = UserDefaults.standard.double(forKey: "sidebarWidth")
@@ -264,6 +284,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         window.delegate = self
         wire()
         NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged(_:)), name: .rfSettingsChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(indexChanged), name: .rfIndexChanged, object: nil)
         mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.otherMouseDown, .otherMouseUp]) { [weak self] event in
             let taken = MainActor.assumeIsolated { self?.takesSideButton(event) ?? false }
             return taken ? nil : event
@@ -457,6 +478,31 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         omni.onFilter = { [weak self] text in
             self?.list.filter = text
             self?.list.commandBar.filter.isOn = !text.isEmpty
+            self?.updateDropdown(text)
+        }
+        omni.onMove = { [weak self] by in
+            guard let self else { return false }
+            return (self.navBar.omnibar.mode == .path ? self.pathDropdown : self.dropdown).move(by)
+        }
+        omni.onOpenPicked = { [weak self] in
+            guard let self else { return false }
+            return (self.navBar.omnibar.mode == .path ? self.pathDropdown : self.dropdown).openPicked()
+        }
+        omni.onEnded = { [weak self] in
+            self?.dropdown.close()
+            self?.pathDropdown.close()
+            self?.pathVisited = nil
+        }
+        omni.onPathText = { [weak self] text in self?.updatePathSuggestions(text) }
+        omni.onComplete = { [weak self] in self?.pathDropdown.pickedOrFirst.map { $0.path + "/" } }
+        pathDropdown.onOpen = { [weak self] url, _ in
+            self?.navBar.omnibar.end()
+            self?.navigate(to: url)
+        }
+        dropdown.onOpen = { [weak self] url, isDir in
+            guard let self else { return }
+            self.navBar.omnibar.end()
+            if isDir { self.navigate(to: url) } else { self.navigate(to: url.deletingLastPathComponent(), selecting: url.lastPathComponent) }
         }
 
         sidebar.onSelect = { [weak self] item in
@@ -646,6 +692,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             l.showSettings()
         } else if t.isHome {
             l.showHome()
+        } else if t.isDuplicates {
+            l.showDuplicates()
         } else if let root = t.diskRoot {
             t.disk = l.showDiskUsage(root, scan: t.disk) { [weak t] scan in t?.disk = scan }
         } else if let folder = t.folder {
@@ -844,6 +892,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             let url = self.tabs[i].url
             self.closeTabs([i])
             AppDelegate.shared.openWindow(at: url)
+        }
+        if tabs.indices.contains(i), tabs[i].searchSpec != nil {
+            b.separator()
+            let url = tabs[i].url
+            b.add(String(localized: "Save this search to the sidebar…"), "bookmark") { SavedSearches.saveSearch(of: url) }
         }
         b.separator()
         b.add(String(localized: "Save session…"), "save") { [weak self] in self?.saveNamedSession() }
@@ -1082,12 +1135,41 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         if t.searchSpec == nil { t.search?.cancel(); t.search = nil }
         if let spec = t.searchSpec {
             if t === tab { updateChrome() }
-            return startSearch(t, spec, id: id)
+            return startSearch(t, spec, id: id, live: keepScroll)
         }
         let pl = listFor(t) ?? list
         if listFor(t) != nil, ArchivePlace.locate(url) == nil { pl.prepareLayout(for: url) }
-        let (column, ascending, first, hidden) = (pl.sortKey.sort, pl.ascending, pl.foldersFirst, pl.showHidden)
+        var column = pl.sortKey.sort
+        var ascending = pl.ascending
+        let first = pl.foldersFirst, hidden = pl.showHidden
         if t === tab { updateChrome() }
+        // Recents and Large files are asked of the index (and made again when it changes)
+        t.liveIndex = t.isRecents || t.isLarge
+        var indexQuery: (IndexHandle, () -> [String])?
+        if t.liveIndex {
+            guard IndexService.shared.enabled, IndexService.shared.ready, let handle = IndexService.shared.handle else {
+                // waiting for the first scan, or the index is off
+                IndexService.shared.start()
+                t.folder = nil
+                t.error = IndexService.shared.enabled
+                    ? String(localized: "The index is being built. This list appears when it is ready.")
+                    : String(localized: "This list comes from the search index, which is off. Turn it on in Settings › Search and index.")
+                refreshPane(t)
+                return
+            }
+            if t.isRecents {
+                let since = Int64(Date().addingTimeInterval(-7 * 86_400).timeIntervalSince1970)
+                indexQuery = (handle, { handle.recentFiles(since: since, limit: 2000).map(\.path) })
+            } else {
+                let min = UInt64(AppSettings.largeFileMB) * 1_000_000
+                let q = IndexQuery(words: [], excluded: [], exts: [], kind: nil, onlyFiles: true, sizeMin: min, sizeMax: nil, mtimeFrom: nil, mtimeTo: nil, dateLabel: nil, pattern: nil, regex: nil, pathTerms: [], inNames: [], scope: nil, caseSensitive: false, includeHidden: false, subfolders: true, natural: false)
+                indexQuery = (handle, { handle.searchQuery(q: q, limit: 2000, fuzzy: false).hits.map(\.path) })
+                // the biggest first, whatever the list is sorted by
+                column = .size
+                ascending = false
+            }
+        }
+        let (sortColumn, sortAscending) = (column, ascending)
         Task.detached(priority: .userInitiated) {
             // a place inside an archive is listed from the archive (once; then from memory)
             if let place = ArchivePlace.locate(url) {
@@ -1101,14 +1183,17 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             }
             let began = Date()
             let result: Result<Folder, Error>
-            if let smart = SmartFolder.file(of: url) {
+            if let q = indexQuery {
+                let paths = q.1()
+                result = .success(Folder.gathered(label: url.absoluteString, paths: paths, column: sortColumn, ascending: sortAscending, foldersFirst: false, showHidden: hidden))
+            } else if let smart = SmartFolder.file(of: url) {
                 let paths = SmartFolder.results(smart)
-                result = .success(Folder.gathered(label: url.absoluteString, paths: paths, column: column, ascending: ascending, foldersFirst: first, showHidden: hidden))
+                result = .success(Folder.gathered(label: url.absoluteString, paths: paths, column: sortColumn, ascending: sortAscending, foldersFirst: first, showHidden: hidden))
             } else if let tag = TagStore.name(of: url) {
                 let paths = TagStore.files(tagged: tag)
-                result = .success(Folder.gathered(label: url.absoluteString, paths: paths, column: column, ascending: ascending, foldersFirst: first, showHidden: hidden))
+                result = .success(Folder.gathered(label: url.absoluteString, paths: paths, column: sortColumn, ascending: sortAscending, foldersFirst: first, showHidden: hidden))
             } else {
-                result = Result { try Folder.open(path: url.path, column: column, ascending: ascending, foldersFirst: first, showHidden: hidden) }
+                result = Result { try Folder.open(path: url.path, column: sortColumn, ascending: sortAscending, foldersFirst: first, showHidden: hidden) }
             }
             await MainActor.run { [weak self] in
                 guard let self, t.loadID == id else { return }
@@ -1145,6 +1230,122 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     /// subfolders, and the criteria chosen since the field was opened.
     var searchOptions = SearchOptions.remembered
 
+    // MARK: the file-name index in the window
+
+    private var indexRefreshScheduled = false
+
+    /// The index changed: what a tab shows from it is asked again (at most about once a second; tabs out of sight when shown).
+    @objc private func indexChanged() {
+        guard !indexRefreshScheduled else { return }
+        indexRefreshScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self else { return }
+            self.indexRefreshScheduled = false
+            var live: [BrowserTab] = []
+            for t in self.tabs {
+                live.append(t)
+                if let r = t.right { live.append(r) }
+            }
+            for t in live where t.liveIndex || ((t.isRecents || t.isLarge) && t.error != nil) {
+                if t === self.tab || t === self.tab.right { self.load(t, keepScroll: true) } else { t.needsListing = true }
+            }
+            // the results under the field follow the change too
+            if self.navBar.omnibar.mode == .filter { self.updateDropdown(self.navBar.omnibar.field.stringValue) }
+        }
+    }
+
+    /// Folders for the location being typed: inside the typed path or the folder shown, the ones visited most, and (with the index
+    /// on) any folder of that name.
+    func updatePathSuggestions(_ text: String) {
+        let typed = text.trimmingCharacters(in: .whitespaces)
+        guard navBar.omnibar.mode == .path, !typed.isEmpty, typed != navBar.omnibar.currentPath, let window else {
+            pathDropdown.close()
+            return
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let current = tab.isPage || !tab.url.isFileURL ? home : tab.url
+        let visited = pathVisited ?? FolderHistory.folders.prefix(200).map { URL(fileURLWithPath: $0.path) }
+        pathVisited = visited
+        let hidden = list.showHidden
+        pathSequence += 1
+        let mine = pathSequence
+        let hint = String(localized: "↑↓ choose · ⇥ complete · ↩ go")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let local = PathSuggest.local(typed, current: current, visited: visited, showHidden: hidden)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, mine == self.pathSequence, self.navBar.omnibar.mode == .path else { return }
+                    let place = { (urls: [URL]) in
+                        guard !urls.isEmpty else { return self.pathDropdown.close() }
+                        let r = self.navBar.omnibar.convert(self.navBar.omnibar.bounds, to: nil)
+                        self.pathDropdown.show(folders: urls, hint: hint)
+                        self.pathDropdown.place(under: window.convertToScreen(r), in: window)
+                    }
+                    place(PathSuggest.merge(local, indexed: [], typed: typed))
+                    // a name alone: folders of that name anywhere, from the index
+                    if !typed.hasPrefix("/"), !typed.hasPrefix("~"), !typed.contains("/"), typed.count >= 2, IndexService.shared.ready {
+                        let o = IndexService.shared.searchOptions(scope: nil, subfolders: true, hidden: hidden, limit: 20, fuzzy: false)
+                        IndexService.shared.search("kind:folder " + typed, channel: "path", options: o) { a in
+                            guard mine == self.pathSequence, self.navBar.omnibar.mode == .path else { return }
+                            place(PathSuggest.merge(local, indexed: a.hits.map(\.path), typed: typed))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Development aid (RF_DEMO_INDEX_TYPE): the search field typed into once the index is ready.
+    func demoIndexType(_ text: String, pick: Bool) {
+        guard IndexService.shared.ready else {
+            IndexService.shared.start()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.demoIndexType(text, pick: pick) }
+            return
+        }
+        navBar.omnibar.begin(.filter)
+        navBar.omnibar.field.stringValue = text
+        updateDropdown(text)
+        if pick { DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.dropdown.demoPick() } }
+    }
+
+    /// Development aid (RF_DEMO_INDEX_PATH): the address bar typed into.
+    func demoIndexPath(_ text: String) {
+        guard IndexService.shared.ready else {
+            IndexService.shared.start()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.demoIndexPath(text) }
+            return
+        }
+        navBar.omnibar.begin(.path)
+        navBar.omnibar.field.stringValue = text
+        updatePathSuggestions(text)
+    }
+
+    /// The index's best matches under the search field while it is typed in.
+    func updateDropdown(_ text: String) {
+        let q = text.trimmingCharacters(in: .whitespaces)
+        guard navBar.omnibar.mode == .filter, !q.isEmpty || searchOptions.hasCriteria, searchOptions.engine == .index, IndexService.shared.enabled, let window else {
+            dropdown.close()
+            return
+        }
+        guard IndexService.shared.ready else {
+            IndexService.shared.start()
+            dropdown.close()
+            return
+        }
+        // inside the folder shown when the index holds it, else everywhere
+        let scope: URL? = !tab.isPage && tab.url.isFileURL && IndexService.shared.canServe(tab.url) ? tab.url : nil
+        let o = IndexService.shared.searchOptions(
+            scope: scope, subfolders: searchOptions.subfolders, hidden: list.showHidden, matchCase: searchOptions.matchCase, limit: 40, fuzzy: true,
+            kind: searchOptions.kind?.rawValue, exts: searchOptions.exts)
+        let name = scope.map { FileManager.default.displayName(atPath: $0.path) } ?? ""
+        IndexService.shared.search(NameTerms.splitTags(q)?.rest ?? q, channel: "dropdown", options: o) { [weak self] answer in
+            guard let self, self.navBar.omnibar.mode == .filter else { return }
+            let r = self.navBar.omnibar.convert(self.navBar.omnibar.bounds, to: nil)
+            self.dropdown.show(answer, scopeName: name.isEmpty ? "" : String(localized: "in \(name)"))
+            self.dropdown.place(under: window.convertToScreen(r), in: window)
+        }
+    }
+
     /// Searches from the filter box: Enter looks through the folder and every folder under it
     /// (or the folder only, by the search options); a text is not needed when criteria are set.
     func runSearch(_ query: String) {
@@ -1155,8 +1356,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     }
 
     /// Starts the search and shows what it finds as it finds it (four times a second).
-    private func startSearch(_ t: BrowserTab, _ spec: (root: URL, query: String, options: SearchOptions), id: Int) {
+    private func startSearch(_ t: BrowserTab, _ spec: (root: URL, query: String, options: SearchOptions), id: Int, live: Bool = false) {
         t.search?.cancel()
+        t.liveIndex = false
         t.searchHits = []
         t.searchDone = false
         t.searchWalkDone = false
@@ -1175,11 +1377,21 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
                 return
             }
             job = SpotlightJob(root: spec.root, query: query, subfolders: plan.options.subfolders, includeHidden: pl.showHidden)
+        } else if plan.options.engine == .index, IndexService.shared.canServe(spec.root), let handle = IndexService.shared.handle {
+            // tags are checked on the hits, as for the walk
+            let text = NameTerms.splitTags(spec.query)?.rest ?? spec.query
+            let o = IndexService.shared.searchOptions(
+                scope: spec.root, subfolders: plan.options.subfolders, hidden: pl.showHidden, matchCase: plan.options.matchCase, limit: IndexSearchJob.maxHits, fuzzy: false,
+                kind: plan.options.kind?.rawValue, exts: plan.options.exts)
+            job = IndexSearchJob(handle: handle, text: text, ctx: IndexService.shared.parseContext(), options: o)
+            t.liveIndex = true
         } else {
+            // the index is chosen but is still being built, or does not hold this folder: the folders are walked
+            if plan.options.engine == .index { IndexService.shared.start() }
             job = SearchJob.start(root: spec.root.path, query: plan.terms.rustText, includeHidden: pl.showHidden, subfolders: plan.options.subfolders)
         }
         t.search = job
-        if t.folder == nil || t.searchHits.isEmpty {
+        if !live, t.folder == nil || t.searchHits.isEmpty {
             t.folder = Folder.gathered(label: t.url.absoluteString, paths: [], column: pl.sortKey.sort, ascending: pl.ascending, foldersFirst: pl.foldersFirst, showHidden: pl.showHidden)
             t.error = nil
             refreshPane(t)
@@ -1202,7 +1414,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         let done = job.isDone()
         let fresh = job.take()
         if done { t.searchWalkDone = true }
-        if let plan = t.searchPlan, plan.needsHitCheck, plan.options.engine == .rustyfiles, !fresh.isEmpty {
+        if let plan = t.searchPlan, plan.needsHitCheck, plan.options.engine != .spotlight, !fresh.isEmpty {
             t.searchChecking += 1
             Self.hitCheckQueue.async { [weak self] in
                 let kept = plan.checked(fresh)
@@ -1218,7 +1430,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             absorbSearch(t, id: id, fresh: fresh)
         }
         guard !done else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.pollSearch(t, id: id) }
+        // the index answers in milliseconds: look again soon
+        DispatchQueue.main.asyncAfter(deadline: .now() + (job is IndexSearchJob ? 0.03 : 0.25)) { [weak self] in self?.pollSearch(t, id: id) }
     }
 
     /// Adds checked hits to the results and shows them; the search is finished when the walk is
@@ -1242,13 +1455,16 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             return
         }
         let spotlight = job is SpotlightJob
+        let walkedForIndex = t.searchPlan?.options.engine == .index && !(job is IndexSearchJob)
         if let l = listFor(t) {
             l.status.performance = done && t.searchTruncated
                 ? String(localized: "Search stopped at \(count.formatted()) hits · narrow it to see the rest")
                 : done
-                ? (spotlight ? String(localized: "Spotlight search finished · \(count.formatted()) found") : String(localized: "Search finished · \(count.formatted()) found"))
+                ? (spotlight ? String(localized: "Spotlight search finished · \(count.formatted()) found") : Self.finishedText(job, count: count, walkedForIndex: walkedForIndex))
                 : (spotlight
                     ? String(localized: "Searching with Spotlight… \(count.formatted()) found")
+                    : job is IndexSearchJob
+                    ? String(localized: "Searching the index…")
                     : String(localized: "Searching… \(count.formatted()) found in \(Int(job.foldersSeen()).formatted()) folders"))
         }
         // nothing new and nothing changed: the list stays as it is
@@ -1269,6 +1485,17 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
                 self.listFor(t)?.show(f, at: t.url, selecting: t.selection, scrollTo: t.scrollY, archive: nil)
             }
         }
+    }
+
+    /// The status line of a finished search by the index (with how the text was read) or by the walk.
+    private static func finishedText(_ job: SearchRunning, count: Int, walkedForIndex: Bool) -> String {
+        if let ij = job as? IndexSearchJob, let r = ij.result {
+            if r.error == "regex" { return String(localized: "The regular expression is not valid") }
+            let base = String(localized: "Index search finished · \(count.formatted()) found")
+            return QueryChips.isStructured(r.query) ? base + " · " + QueryChips.line(r.query) : base
+        }
+        if walkedForIndex { return String(localized: "The index is not ready for this folder, so the folders were searched · \(count.formatted()) found") }
+        return String(localized: "Search finished · \(count.formatted()) found")
     }
 
     /// The archive is listed (or not): show the folder in it, or ask for its password.
@@ -1366,11 +1593,13 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     private func updateChrome() {
         navBar.back.isEnabled = !tab.back.isEmpty
         navBar.forward.isEnabled = !tab.forward.isEmpty
-        navBar.up.isEnabled = !tab.isHome && (tab.isSettings || tab.tagName != nil || tab.smartFolder != nil || tab.searchSpec != nil || tab.diskRoot != nil || tab.url.path != "/")
+        navBar.up.isEnabled = !tab.isHome && (tab.isSettings || tab.isRecents || tab.isLarge || tab.isDuplicates || tab.tagName != nil || tab.smartFolder != nil || tab.searchSpec != nil || tab.diskRoot != nil || tab.url.path != "/")
         if tab.isSettings {
             navBar.omnibar.breadcrumb.segments = [BreadcrumbView.Segment(title: String(localized: "Settings"), url: BrowserTab.settingsURL)]
         } else if tab.isHome {
             navBar.omnibar.breadcrumb.segments = [BreadcrumbView.Segment(title: String(localized: "Home"), url: BrowserTab.homeURL)]
+        } else if tab.isRecents || tab.isLarge || tab.isDuplicates {
+            navBar.omnibar.breadcrumb.segments = [BreadcrumbView.Segment(title: String(localized: "Home"), url: BrowserTab.homeURL), BreadcrumbView.Segment(title: tab.info.title, url: tab.url)]
         } else if let tag = tab.tagName {
             navBar.omnibar.breadcrumb.segments = [BreadcrumbView.Segment(title: String(localized: "Tags"), url: BrowserTab.homeURL), BreadcrumbView.Segment(title: tag, url: tab.url)]
         } else if let s = tab.smartFolder {
@@ -1456,7 +1685,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         // Settings goes up to Home, as on Windows
         if tab.isSettings { return goHome(sender) }
         if tab.isHome { return }
-        if tab.tagName != nil { return goHome(sender) }
+        if tab.tagName != nil || tab.isRecents || tab.isLarge || tab.isDuplicates { return goHome(sender) }
         if let s = tab.smartFolder { return navigate(to: s.deletingLastPathComponent(), selecting: s.lastPathComponent) }
         // a search goes up to the folder it searched
         if let s = tab.searchSpec { return navigate(to: s.root) }

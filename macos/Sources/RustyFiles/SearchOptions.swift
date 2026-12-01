@@ -10,6 +10,8 @@ struct SearchOptions: Equatable {
         case rustyfiles
         /// The Mac's index: names and contents, only for what it has indexed.
         case spotlight
+        /// rustyfiles' own file-name index (Settings › Search and index): answers as you type, reads plain-word queries.
+        case index
     }
 
     enum Scope: String {
@@ -22,19 +24,27 @@ struct SearchOptions: Equatable {
     var kind: SearchKind?
     var exts: [String] = []
     var tags: [String] = []
+    /// Letters must match in case (words and regular expressions); the index and its syntax only.
+    var matchCase = false
 
     private enum Key {
-        static let engine = "searchEngine", scope = "searchScope", subfolders = "searchSubfolders"
+        static let engine = "searchEngine", scope = "searchScope", subfolders = "searchSubfolders", matchCase = "searchMatchCase"
     }
+
+    /// What a plain search uses: the index when it is on, else the folder walk.
+    static var defaultEngine: Engine { IndexPrefs.enabled ? .index : .rustyfiles }
 
     /// The engine, scope and subfolders the user chose last.
     static var remembered: SearchOptions {
         get {
             let d = UserDefaults.standard
             var o = SearchOptions()
-            o.engine = d.string(forKey: Key.engine).flatMap(Engine.init) ?? .rustyfiles
+            o.engine = d.string(forKey: Key.engine).flatMap(Engine.init) ?? defaultEngine
+            // the index is off: what was chosen for it falls back to the walk
+            if o.engine == .index && !IndexPrefs.enabled { o.engine = .rustyfiles }
             o.scope = d.string(forKey: Key.scope).flatMap(Scope.init) ?? .name
             o.subfolders = d.object(forKey: Key.subfolders) as? Bool ?? true
+            o.matchCase = d.bool(forKey: Key.matchCase)
             return o.normalized
         }
         set {
@@ -42,13 +52,14 @@ struct SearchOptions: Equatable {
             d.set(newValue.engine.rawValue, forKey: Key.engine)
             d.set(newValue.scope.rawValue, forKey: Key.scope)
             d.set(newValue.subfolders, forKey: Key.subfolders)
+            d.set(newValue.matchCase, forKey: Key.matchCase)
         }
     }
 
     /// Contents can only be searched by Spotlight.
     var normalized: SearchOptions {
         var o = self
-        if o.engine == .rustyfiles { o.scope = .name }
+        if o.engine != .spotlight { o.scope = .name }
         o.exts = o.exts.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).lowercased() }.filter { !$0.isEmpty }
         return o
     }
@@ -56,7 +67,11 @@ struct SearchOptions: Equatable {
     var hasCriteria: Bool { kind != nil || !exts.isEmpty || !tags.isEmpty }
 
     /// Differs from what a plain search does (shown on the options button).
-    var isCustomized: Bool { self != SearchOptions() }
+    var isCustomized: Bool {
+        var plain = SearchOptions()
+        plain.engine = Self.defaultEngine
+        return self != plain
+    }
 
     /// The criteria in words, for the title of a search that has no text.
     var summary: String {
@@ -73,6 +88,7 @@ struct SearchOptions: Equatable {
         if engine != .rustyfiles { items.append(URLQueryItem(name: "engine", value: engine.rawValue)) }
         if scope != .name { items.append(URLQueryItem(name: "in", value: scope.rawValue)) }
         if !subfolders { items.append(URLQueryItem(name: "deep", value: "0")) }
+        if matchCase { items.append(URLQueryItem(name: "case", value: "1")) }
         if let kind { items.append(URLQueryItem(name: "kind", value: kind.rawValue)) }
         if !exts.isEmpty { items.append(URLQueryItem(name: "ext", value: exts.joined(separator: ","))) }
         for t in tags { items.append(URLQueryItem(name: "tag", value: t)) }
@@ -86,6 +102,7 @@ struct SearchOptions: Equatable {
         engine = value("engine").flatMap(Engine.init) ?? .rustyfiles
         scope = value("in").flatMap(Scope.init) ?? .name
         subfolders = value("deep") != "0"
+        matchCase = value("case") == "1"
         kind = value("kind").flatMap(SearchKind.init(rawValue:))
         exts = value("ext")?.split(separator: ",").map(String.init) ?? []
         tags = items.filter { $0.name == "tag" }.compactMap(\.value)

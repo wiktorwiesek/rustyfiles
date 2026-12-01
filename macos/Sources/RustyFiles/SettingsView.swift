@@ -7,7 +7,7 @@ enum SettingsPage: CaseIterable {
     /// Marked "Experimental" in the page list, as on Windows.
     var isExperimental: Bool { self == .ferry }
 
-    case general, appearance, themes, layout, files, fileTypes, actions, tools, tags, ferry, addons, advanced, speed, organizer, about
+    case general, appearance, themes, layout, files, searchIndex, fileTypes, actions, tools, tags, ferry, addons, advanced, speed, organizer, about
 
     var title: String {
         switch self {
@@ -17,6 +17,7 @@ enum SettingsPage: CaseIterable {
         case .layout: String(localized: "Layout")
         case .files: String(localized: "Files and folders")
         case .tags: String(localized: "Tags")
+        case .searchIndex: String(localized: "Search and index")
         case .fileTypes: String(localized: "File types")
         case .actions: String(localized: "Keyboard shortcuts")
         case .tools: String(localized: "Command-line tools")
@@ -37,6 +38,7 @@ enum SettingsPage: CaseIterable {
         case .layout: "layout-grid"
         case .files: "folder"
         case .tags: "tag"
+        case .searchIndex: "zap"
         case .fileTypes: "file-type"
         case .actions: "keyboard"
         case .tools: "square-terminal"
@@ -182,6 +184,8 @@ enum SettingsContent {
             ] + fileBehaviourRows()
         case .tags:
             return tagRows()
+        case .searchIndex:
+            return indexRows()
         case .fileTypes:
             return fileTypeRows()
         case .actions:

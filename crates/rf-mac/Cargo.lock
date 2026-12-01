@@ -1875,7 +1875,9 @@ name = "rf-mac"
 version = "0.8.9"
 dependencies = [
  "anyhow",
+ "memchr",
  "rayon",
+ "regex",
  "rf-archive",
  "rf-core",
  "rf-nearby",

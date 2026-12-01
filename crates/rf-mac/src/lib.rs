@@ -24,6 +24,8 @@ mod rename;
 mod diskusage;
 mod updates;
 mod namequery;
+mod index;
+pub use index::{IndexAnswer, IndexConfig, IndexDupGroup, IndexDuplicateScan, IndexHandle, IndexHit, IndexParseContext, IndexQuery, IndexSearchOptions, IndexStats, index_generate_tree, index_parse};
 pub use archive::{Archive, ArchiveError, ArchiveFormat, can_make_rar, compress, is_archive, smart_extract_target};
 pub use ferry::{
     Ferry, FerryConfig, FerryError, FerryEstimate, FerryLink, FerryListener, FerryOffer, FerryPeer, FerryResult, FerrySpeed, FerryStatus,

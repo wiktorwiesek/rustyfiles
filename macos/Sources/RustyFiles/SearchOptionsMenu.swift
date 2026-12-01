@@ -6,6 +6,9 @@ extension BrowserWindowController {
     /// What Enter in the search field does now, as the field's hint says it.
     var searchHint: String {
         let o = searchOptions
+        if o.engine == .index {
+            return String(localized: "Results appear as you type · Enter lists them · ↓ picks one")
+        }
         if o.engine == .spotlight {
             switch o.scope {
             case .name: return String(localized: "Filter by name · Enter searches with Spotlight")
@@ -48,7 +51,11 @@ extension BrowserWindowController {
         func header(_ title: String) { b.menu.addItem(NSMenuItem.sectionHeader(title: title)) }
 
         header(String(localized: "Search with"))
-        b.add("rustyfiles", "folder-search", checked: o.engine == .rustyfiles) { [weak self] in self?.changeSearchOptions { $0.engine = .rustyfiles } }
+        if IndexPrefs.enabled {
+            b.add(String(localized: "Index"), "zap", checked: o.engine == .index) { [weak self] in self?.changeSearchOptions { $0.engine = .index } }
+                .subtitle = String(localized: "Instant, understands “pdfs from last month”")
+        }
+        b.add(IndexPrefs.enabled ? String(localized: "Folder walk") : "rustyfiles", "folder-search", checked: o.engine == .rustyfiles) { [weak self] in self?.changeSearchOptions { $0.engine = .rustyfiles } }
             .subtitle = String(localized: "Looks through the folders, names only")
         b.add("Spotlight", "search", checked: o.engine == .spotlight) { [weak self] in self?.changeSearchOptions { $0.engine = .spotlight } }
             .subtitle = String(localized: "The Mac’s index, also searches contents")
@@ -65,6 +72,9 @@ extension BrowserWindowController {
         }
         b.separator()
         b.add(String(localized: "Include subfolders"), checked: o.subfolders) { [weak self] in self?.changeSearchOptions { $0.subfolders.toggle() } }
+        if o.engine == .index {
+            b.add(String(localized: "Match case"), checked: o.matchCase) { [weak self] in self?.changeSearchOptions { $0.matchCase.toggle() } }
+        }
 
         header(String(localized: "Only"))
         b.sub(String(localized: "Kind"), "file") { k in
@@ -110,6 +120,18 @@ extension BrowserWindowController {
                 }
             }
         }
+        // a search worth keeping: it goes to the sidebar and stays up to date
+        let text = navBar.omnibar.field.stringValue.trimmingCharacters(in: .whitespaces)
+        if !text.isEmpty || o.hasCriteria {
+            b.separator()
+            b.add(String(localized: "Save this search to the sidebar…"), "bookmark") { [weak self] in self?.saveSearchFromField(text) }
+        }
         button.pop(b.done())
+    }
+
+    /// Keeps the search typed in the field (in the folder shown) in the sidebar.
+    func saveSearchFromField(_ text: String) {
+        let root = tab.searchSpec?.root ?? (tab.url.isFileURL && !tab.isPage ? tab.url : FileManager.default.homeDirectoryForCurrentUser)
+        SavedSearches.saveSearch(of: BrowserTab.searchURL(root: root, query: text, options: searchOptions.normalized))
     }
 }

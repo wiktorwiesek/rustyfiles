@@ -6,7 +6,7 @@ import AppKit
 /// background of its own: the window's glass shows.
 @MainActor
 final class SidebarView: FlippedView {
-    enum Kind { case home, place, pinned, group, session, cloud, drive, tag, tree, trash, settings, header }
+    enum Kind { case home, place, pinned, group, session, cloud, drive, tag, tree, trash, settings, header, saved, frequent }
 
     struct Item {
         let kind: Kind
@@ -35,6 +35,9 @@ final class SidebarView: FlippedView {
         var missing = false
         /// The "Sessions" header, whose menu saves the open window's tabs.
         var sessionHeader = false
+        /// A saved search's live count, shown at the end of its row; the saved search's id.
+        var badge: String? = nil
+        var savedID: String? = nil
     }
 
     /// A USB stick, a disc, a disk image, a server: what macOS can eject.
@@ -229,6 +232,21 @@ final class SidebarView: FlippedView {
         return b.done()
     }
 
+    /// The menu of a saved search.
+    func savedMenu(_ id: String) -> NSMenu? {
+        guard let saved = SavedSearches.all.first(where: { $0.id == id }), let url = URL(string: saved.url) else { return nil }
+        let b = MenuBuilder()
+        b.add(String(localized: "Open"), "square-arrow-out-up-right") { [weak self] in self?.onSelect?(Item(kind: .saved, title: saved.name, icon: "bookmark", url: url)) }
+        b.add(String(localized: "Open in new tab"), "square-plus") { [weak self] in self?.onOpenInNewTab?(url) }
+        b.separator()
+        b.add(String(localized: "Rename…"), "pencil") { [weak self] in
+            guard let name = self?.askName(String(localized: "Rename search"), "", initial: saved.name, button: String(localized: "Rename")) else { return }
+            SavedSearches.rename(id, to: name)
+        }
+        b.add(String(localized: "Remove from the sidebar"), "trash") { SavedSearches.remove(id) }
+        return b.done()
+    }
+
     /// The menu of a saved session.
     func sessionMenu(_ name: String) -> NSMenu {
         let b = MenuBuilder()
@@ -283,10 +301,16 @@ final class SidebarView: FlippedView {
         NotificationCenter.default.addObserver(self, selector: #selector(volumesChanged), name: .rfPinsChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(volumesChanged), name: .rfSessionsChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged(_:)), name: .rfSettingsChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(volumesChanged), name: .rfSavedSearchesChanged, object: nil)
+        // saved searches count what they find: counted again when the index changes
+        NotificationCenter.default.addObserver(forName: .rfIndexChanged, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { SavedSearches.refreshCounts() }
+        }
+        SavedSearches.refreshCounts()
     }
 
     @objc private func settingsChanged(_ note: Notification) {
-        if ["sidebarHidden", "sidebarTree", "tagList", "hiddenPlaces", "sidebarDriveSpace", "sidebarColorIcons"].contains(AppSettings.changedKey(note)) { reload() }
+        if ["sidebarHidden", "sidebarTree", "tagList", "hiddenPlaces", "sidebarDriveSpace", "sidebarColorIcons", "indexEnabled"].contains(AppSettings.changedKey(note)) { reload() }
     }
 
     @available(*, unavailable)
@@ -335,6 +359,30 @@ final class SidebarView: FlippedView {
                     item.missing = !fm.fileExists(atPath: url.path)
                     items.append(item)
                 }
+            }
+        }
+        // folders visited most often (from the folder history)
+        if AppSettings.showsSection(.frequent) {
+            let skip = Set(FavoritesStore.shared.urls.map { $0.standardizedFileURL.path })
+            let frequent = FolderHistory.frequent(limit: 5, skipping: skip)
+            if !frequent.isEmpty {
+                items.append(Item(kind: .header, title: String(localized: "Frequent"), icon: "", url: nil))
+                for url in frequent { items.append(Item(kind: .frequent, title: fm.displayName(atPath: url.path), icon: Self.placeIcon(url), url: url)) }
+            }
+        }
+        // what the file-name index answers: Recents, big files, duplicates; and the searches saved to stay live
+        if AppSettings.showsSection(.search), AppSettings.indexEnabled || !SavedSearches.all.isEmpty {
+            items.append(Item(kind: .header, title: String(localized: "Search"), icon: "", url: nil))
+            if AppSettings.indexEnabled {
+                items.append(Item(kind: .place, title: String(localized: "Recents"), icon: "clock", url: BrowserTab.recentsURL))
+                items.append(Item(kind: .place, title: String(localized: "Large files"), icon: "weight", url: BrowserTab.largeURL))
+                items.append(Item(kind: .place, title: String(localized: "Duplicates"), icon: "copy", url: BrowserTab.duplicatesURL))
+            }
+            for saved in SavedSearches.all {
+                var item = Item(kind: .saved, title: saved.name, icon: "bookmark", url: URL(string: saved.url))
+                item.savedID = saved.id
+                item.badge = SavedSearches.counts[saved.id].map { $0.formatted() }
+                items.append(item)
             }
         }
         // saved sessions (Settings › Sidebar sections): a click opens one
@@ -666,8 +714,12 @@ final class SidebarListView: HoverView {
                 }
                 continue
             }
-            Draw.text(item.title, in: NSRect(x: r.minX + 8 + 16 + 8, y: r.minY, width: r.width - 40 - ejectW, height: r.height), font: Metrics.textSm,
+            let badgeW: CGFloat = item.badge == nil ? 0 : 40
+            Draw.text(item.title, in: NSRect(x: r.minX + 8 + 16 + 8, y: r.minY, width: r.width - 40 - ejectW - badgeW, height: r.height), font: Metrics.textSm,
                       color: item.missing ? p.textTertiary : p.text)
+            if let badge = item.badge {
+                Draw.text(badge, in: NSRect(x: r.maxX - 8 - badgeW, y: r.minY, width: badgeW, height: r.height), font: Metrics.textXs, color: p.textTertiary, align: .right)
+            }
         }
         // where a dragged favorite or group would land
         if let drop {
@@ -873,6 +925,7 @@ final class SidebarListView: HoverView {
         if item.sessionHeader { return owner.sessionsHeaderMenu() }
         if item.kind == .group, let id = item.groupID { return owner.groupMenu(id) }
         if item.kind == .session { return owner.sessionMenu(item.title) }
+        if item.kind == .saved, let id = item.savedID { return owner.savedMenu(id) }
         guard item.kind != .header, let url = item.url, url.isFileURL, item.kind != .trash else { return nil }
         let b = owner.folderMenu(url, pinnable: item.kind != .drive) { owner.clicked(item) }
         if item.kind == .pinned { owner.addFavoriteItems(b, url) }

@@ -63,8 +63,9 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     /// The Home page, the same way.
     private var homeView: HomeView?
     private var diskView: DiskUsageView?
+    private var dupView: DuplicatesView?
     /// A page of the app's own (Settings, Home, Disk usage) fills the card.
-    private var pageShown: Bool { [settingsView as NSView?, homeView, diskView].contains { $0.map { !$0.isHidden } ?? false } }
+    private var pageShown: Bool { [settingsView as NSView?, homeView, diskView, dupView].contains { $0.map { !$0.isHidden } ?? false } }
     private let message = NSTextField(wrappingLabelWithString: "")
     private let display = ItemDisplay()
     private var geometry = ListGeometry()
@@ -509,6 +510,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         settingsView?.frame = card.bounds
         homeView?.frame = card.bounds
         diskView?.frame = card.bounds
+        dupView?.frame = card.bounds
 
         defer { placeListLens(animated: false) }
         let gutter = Metrics.gutter(listWidth: b.width)
@@ -811,6 +813,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         url = nil
         homeView?.isHidden = true
         diskView?.isHidden = true
+        dupView?.isHidden = true
         let v = settingsView ?? SettingsView()
         if settingsView == nil {
             settingsView = v
@@ -831,6 +834,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         archive = nil
         settingsView?.isHidden = true
         diskView?.isHidden = true
+        dupView?.isHidden = true
         let v = homeView ?? HomeView()
         if homeView == nil {
             homeView = v
@@ -855,6 +859,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         archive = nil
         settingsView?.isHidden = true
         homeView?.isHidden = true
+        dupView?.isHidden = true
         let v = diskView ?? DiskUsageView()
         if diskView == nil {
             diskView = v
@@ -871,13 +876,39 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         return v.show(root, scan: scan)
     }
 
+    /// The Duplicates page fills the card; a scan starts when it was not showing.
+    func showDuplicates() {
+        folder = nil
+        url = nil
+        archive = nil
+        settingsView?.isHidden = true
+        homeView?.isHidden = true
+        diskView?.isHidden = true
+        let v = dupView ?? DuplicatesView()
+        let fresh = dupView == nil || dupView?.isHidden == true
+        if dupView == nil {
+            dupView = v
+            v.onShowInFolder = { [weak self] u in self?.onShowInFolder?(u) }
+            card.addSubview(v)
+        }
+        v.frame = card.bounds
+        v.isHidden = false
+        [commandBar, header, scroll, tileScroll, status, message, privacyButton].forEach { $0.isHidden = true }
+        hideSidePanes()
+        selectionChanged()
+        if fresh { v.start() }
+    }
+
+    /// Development aid (RF_DEMO_DUPES): the second copy of the first group chosen to stay.
+    func demoDuplicates() { dupView?.demoKeepSecond() }
+
     /// Opens an item's folder with it selected.
     var onShowInFolder: ((URL) -> Void)?
     /// The disk usage page for a folder.
     var onDiskUsage: ((URL) -> Void)?
 
     private func hideSettings() {
-        let pages = [settingsView as NSView?, homeView as NSView?, diskView as NSView?].compactMap { $0 }.filter { !$0.isHidden }
+        let pages = [settingsView as NSView?, homeView as NSView?, diskView as NSView?, dupView as NSView?].compactMap { $0 }.filter { !$0.isHidden }
         guard !pages.isEmpty else { return }
         pages.forEach { $0.isHidden = true }
         commandBar.isHidden = false
