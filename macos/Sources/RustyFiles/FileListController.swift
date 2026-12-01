@@ -97,7 +97,14 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     /// The Spotlight properties of the items, for the property columns that are on.
     private var propsByName: [String: [ListColumn: String]] = [:]
     var showHidden = AppSettings.showHidden { didSet { if showHidden != oldValue { rearrange() } } }
-    var filter = "" { didSet { if filter != oldValue { rearrange() } } }
+    var filter = "" {
+        didSet {
+            guard filter != oldValue else { return }
+            // the first tag term reads the tags afresh (they may have changed since the last one)
+            if NameTerms.splitTags(filter) != nil && NameTerms.splitTags(oldValue) == nil { tagLookup = TagLookup() }
+            rearrange()
+        }
+    }
 
     var onOpenFolder: ((URL) -> Void)?
     var onOpenDiskImage: ((URL) -> Void)?
@@ -641,13 +648,38 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     /// What Quick Select does with the rows that match.
     enum SelectionChange { case replace, add, remove }
 
-    /// The tags of this listing's items, read the first time a tag is asked about (a new listing starts over).
+    /// The tags of this folder's items, read off the main thread the first time a tag is asked about.
+    /// Refreshes of the same folder keep them; another folder starts over.
     private var tagLookup = TagLookup()
+    /// The lookup whose tags are being read for the filter, so one read runs at a time.
+    private var tagsLoadingFor: ObjectIdentifier?
 
-    /// Tags may have changed since the listing was read.
+    /// Tags may have changed since they were read.
     func forgetTags() { tagLookup = TagLookup() }
 
+    private func shownPaths(_ folder: Folder) -> [String] {
+        (0..<folder.count()).compactMap { folder.childPath(row: $0) }
+    }
+
+    /// Whether the tags of every row are known.
+    var tagsLoaded: Bool {
+        guard let folder else { return true }
+        return tagLookup.missing(shownPaths(folder)).isEmpty
+    }
+
+    /// Reads the tags of the rows (off the main thread), then calls `then`.
+    func loadTags(then: @escaping @MainActor () -> Void) {
+        guard let folder else { return then() }
+        let lookup = tagLookup
+        lookup.load(shownPaths(folder)) { [weak self] in
+            // the folder was left meanwhile: what was read belongs to the old lookup
+            guard let self, self.tagLookup === lookup else { return }
+            then()
+        }
+    }
+
     /// The rows of the view (in whichever style) whose items match `terms`; rows hidden in a folded group are not.
+    /// Tags count only once they are read (`tagsLoaded`).
     func rows(matching terms: NameTerms) -> IndexSet {
         guard let folder, !terms.isEmpty else { return [] }
         let m = terms.matcher()
@@ -655,7 +687,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         for r in 0..<Int(folder.count()) where !foldedRows.contains(r) {
             guard let item = folder.item(row: UInt32(r)) else { continue }
             let path = m.needsTags ? folder.childPath(row: UInt32(r)) : nil
-            if m.matches(name: item.name, isDir: item.isDir, tags: { path.map { tagLookup.tags(of: $0) } ?? [] }) { rows.insert(r) }
+            if m.matches(name: item.name, isDir: item.isDir, tags: { path.flatMap { tagLookup.cached($0) } ?? [] }) { rows.insert(r) }
         }
         return rows
     }
@@ -859,7 +891,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         // another folder: a rename left open here is over (its cell is reset when reused)
         if !same { renaming = nil }
         self.folder = folder
-        tagLookup = TagLookup()
+        if !same { tagLookup = TagLookup() }
         self.url = url
         self.archive = archive
         if isGathered != columnsGathered { rebuildColumns() }
@@ -2752,7 +2784,19 @@ extension FileListController {
     }
 
     /// Takes the rows whose items lack the tags out of the rows shown. Runs right after `Folder.arrange`.
+    /// Until the tags are read every row stays, then the list is arranged again with them.
     private func dropUntagged(_ folder: Folder, _ groups: [[String]]) {
+        if !tagLookup.missing(shownPaths(folder)).isEmpty {
+            let id = ObjectIdentifier(tagLookup)
+            if tagsLoadingFor != id {
+                tagsLoadingFor = id
+                loadTags { [weak self] in
+                    self?.tagsLoadingFor = nil
+                    self?.rearrange()
+                }
+            }
+            return
+        }
         var terms = NameTerms()
         terms.tagGroups = groups
         let m = terms.matcher()
@@ -2760,7 +2804,7 @@ extension FileListController {
         for r in 0..<folder.count() {
             guard let item = folder.item(row: r) else { continue }
             let path = folder.childPath(row: r)
-            if !m.matchesExtras(name: item.name, isDir: item.isDir, tags: { path.map { tagLookup.tags(of: $0) } ?? [] }) { drop.append(r) }
+            if !m.matchesExtras(name: item.name, isDir: item.isDir, tags: { path.flatMap { tagLookup.cached($0) } ?? [] }) { drop.append(r) }
         }
         folder.fold(rows: drop)
     }

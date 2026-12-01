@@ -23,6 +23,9 @@ final class BrowserTab {
     var right: BrowserTab?
     var searchHits: [String] = []
     var searchDone = false
+    /// The walk has finished, and how many batches of its hits are still being checked.
+    var searchWalkDone = false
+    var searchChecking = 0
 
     init(url: URL) { self.url = url.standardizedFileURL }
 
@@ -931,6 +934,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         t.search?.cancel()
         t.searchHits = []
         t.searchDone = false
+        t.searchWalkDone = false
+        t.searchChecking = 0
         let pl = listFor(t) ?? list
         let plan = SearchPlan(text: spec.query, options: spec.options)
         t.searchPlan = plan
@@ -953,65 +958,88 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             t.error = nil
             refreshPane(t)
         }
-        pollSearch(t, id: id, shown: 0)
+        pollSearch(t, id: id)
     }
 
-    private func pollSearch(_ t: BrowserTab, id: Int, shown: Int) {
+    /// The most hits a search keeps (counted after the tag and folder checks).
+    private static let maxSearchHits = 50_000
+
+    /// Hits are checked one batch after another, in the order they came.
+    private static let hitCheckQueue = DispatchQueue(label: "rf-search-check", qos: .userInitiated)
+
+    /// Takes what the walk found since the last look, four times a second until it is done. Tags and
+    /// folders the Rust walk can't tell are checked on the disk in the background, so the walk is
+    /// never held up by them and the main thread never waits for them.
+    private func pollSearch(_ t: BrowserTab, id: Int) {
         guard t.loadID == id, let job = t.search else { return }
         // done first: what the walk adds before it says so is then in what `take` returns
         let done = job.isDone()
         let fresh = job.take()
-        // tags and folders the Rust walk can't tell are checked on the disk, off the main thread
+        if done { t.searchWalkDone = true }
         if let plan = t.searchPlan, plan.needsHitCheck, plan.options.engine == .rustyfiles, !fresh.isEmpty {
-            Task.detached(priority: .userInitiated) {
+            t.searchChecking += 1
+            Self.hitCheckQueue.async { [weak self] in
                 let kept = plan.checked(fresh)
-                await MainActor.run { [weak self] in self?.applySearch(t, id: id, fresh: kept, done: done, shown: shown) }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        // a batch of an earlier search is not counted in this one
+                        if t.loadID == id { t.searchChecking -= 1 }
+                        self?.absorbSearch(t, id: id, fresh: kept)
+                    }
+                }
             }
         } else {
-            applySearch(t, id: id, fresh: fresh, done: done, shown: shown)
+            absorbSearch(t, id: id, fresh: fresh)
         }
+        guard !done else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.pollSearch(t, id: id) }
     }
 
-    private func applySearch(_ t: BrowserTab, id: Int, fresh: [String], done: Bool, shown: Int) {
+    /// Adds checked hits to the results and shows them; the search is finished when the walk is
+    /// done and no batch is left to check.
+    private func absorbSearch(_ t: BrowserTab, id: Int, fresh: [String]) {
         guard t.loadID == id, let job = t.search else { return }
         t.searchHits += fresh
+        if t.searchHits.count >= Self.maxSearchHits {
+            t.searchHits.removeLast(t.searchHits.count - Self.maxSearchHits)
+            job.cancel()
+        }
+        let done = t.searchWalkDone && t.searchChecking == 0
         let count = t.searchHits.count
         if done, count == 0, let spotlight = job as? SpotlightJob, spotlight.notIndexed {
             t.folder = nil
             t.error = String(localized: "Spotlight doesn’t index “\(spotlight.root)”, so it can’t search there. Choose the rustyfiles engine in the search options to look through it.")
-            t.searchDone = true
             listFor(t)?.status.performance = ""
+            t.searchDone = true
             refreshPane(t)
             return
         }
-        let engineName = job is SpotlightJob ? "Spotlight" : ""
+        let spotlight = job is SpotlightJob
         if let l = listFor(t) {
             l.status.performance = done
-                ? (engineName.isEmpty ? String(localized: "Search finished · \(count.formatted()) found") : String(localized: "Spotlight search finished · \(count.formatted()) found"))
-                : (engineName.isEmpty
-                    ? String(localized: "Searching… \(count.formatted()) found in \(Int(job.foldersSeen()).formatted()) folders")
-                    : String(localized: "Searching with Spotlight… \(count.formatted()) found"))
+                ? (spotlight ? String(localized: "Spotlight search finished · \(count.formatted()) found") : String(localized: "Search finished · \(count.formatted()) found"))
+                : (spotlight
+                    ? String(localized: "Searching with Spotlight… \(count.formatted()) found")
+                    : String(localized: "Searching… \(count.formatted()) found in \(Int(job.foldersSeen()).formatted()) folders"))
         }
-        if count != shown || done {
-            let paths = t.searchHits, label = t.url.absoluteString
-            let pl = listFor(t) ?? list
-            let (column, ascending, first, hidden) = (pl.sortKey.sort, pl.ascending, pl.foldersFirst, pl.showHidden)
-            Task.detached(priority: .userInitiated) {
-                let f = Folder.gathered(label: label, paths: paths, column: column, ascending: ascending, foldersFirst: first, showHidden: hidden)
-                await MainActor.run { [weak self] in
-                    guard let self, t.loadID == id else { return }
-                    if let l = self.listFor(t), l.url == t.url {
-                        t.selection = l.selectedNames
-                        t.scrollY = l.scrollY
-                    }
-                    t.folder = f
-                    t.searchDone = done
-                    self.listFor(t)?.show(f, at: t.url, selecting: t.selection, scrollTo: t.scrollY, archive: nil)
+        // nothing new and nothing changed: the list stays as it is
+        guard !fresh.isEmpty || (done && !t.searchDone) else { return }
+        let paths = t.searchHits, label = t.url.absoluteString
+        let pl = listFor(t) ?? list
+        let (column, ascending, first, hidden) = (pl.sortKey.sort, pl.ascending, pl.foldersFirst, pl.showHidden)
+        Task.detached(priority: .userInitiated) {
+            let f = Folder.gathered(label: label, paths: paths, column: column, ascending: ascending, foldersFirst: first, showHidden: hidden)
+            await MainActor.run { [weak self] in
+                guard let self, t.loadID == id else { return }
+                if let l = self.listFor(t), l.url == t.url {
+                    t.selection = l.selectedNames
+                    t.scrollY = l.scrollY
                 }
+                t.folder = f
+                t.searchDone = done
+                self.listFor(t)?.show(f, at: t.url, selecting: t.selection, scrollTo: t.scrollY, archive: nil)
             }
         }
-        guard !done else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.pollSearch(t, id: id, shown: count) }
     }
 
     /// The archive is listed (or not): show the folder in it, or ask for its password.

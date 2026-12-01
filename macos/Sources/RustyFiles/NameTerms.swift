@@ -175,8 +175,11 @@ struct NameTerms: Equatable {
             // asked for an extension the kind does not have: nothing matches
             if exts.isEmpty { exts = ["-"] }
         }
-        var parts = words.map { $0.quoted ? "\"\($0.text)\"" : $0.text }
+        // the walk reads no quotes: a phrase goes in as its words
+        var parts = words.map(\.text)
         if !exts.isEmpty { parts.append("ext:" + exts.joined(separator: ",")) }
+        // only tags or folders asked for: every name, which the hits are then checked against
+        if parts.isEmpty && (!tagGroups.isEmpty || kind == .folder) { return "*" }
         return parts.joined(separator: " ")
     }
 
@@ -191,7 +194,7 @@ struct NameTerms: Equatable {
                 if !names.isEmpty { groups.append(names) }
                 continue
             }
-            rest.append(w.quoted ? "\"\(w.text)\"" : w.text)
+            rest.append(w.text)
         }
         return groups.isEmpty ? nil : (rest.joined(separator: " "), groups)
     }
@@ -278,15 +281,38 @@ enum Glob {
     }
 }
 
-/// The tags of the items of one listing, read from the disk the first time they are asked for.
-@MainActor
-final class TagLookup {
+/// The tags of the items of one listing. They are read from the disk (slow on a network
+/// volume), so off the main thread: `load` reads what is missing and calls back, and until then
+/// `cached` says nothing.
+final class TagLookup: @unchecked Sendable {
+    private let lock = NSLock()
     private var cache: [String: [String]] = [:]
+    private static let queue = DispatchQueue(label: "rf-tags", qos: .userInitiated)
 
-    func tags(of path: String) -> [String] {
-        if let c = cache[path] { return c }
-        let t = (try? URL(fileURLWithPath: path).resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? []
-        cache[path] = t
-        return t
+    func cached(_ path: String) -> [String]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return cache[path]
+    }
+
+    /// The paths among `paths` whose tags have not been read.
+    func missing(_ paths: [String]) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return paths.filter { cache[$0] == nil }
+    }
+
+    /// Reads the tags of `paths` that are not known yet, then calls `done` on the main thread.
+    func load(_ paths: [String], done: @escaping @MainActor () -> Void) {
+        let todo = missing(paths)
+        Self.queue.async { [self] in
+            for p in todo {
+                let t = (try? URL(fileURLWithPath: p).resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? []
+                lock.lock()
+                cache[p] = t
+                lock.unlock()
+            }
+            DispatchQueue.main.async { MainActor.assumeIsolated { done() } }
+        }
     }
 }
