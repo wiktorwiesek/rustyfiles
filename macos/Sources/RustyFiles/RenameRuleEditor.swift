@@ -91,7 +91,7 @@ final class RenameRuleEditor: NSObject, NSTextFieldDelegate {
     }
 
     private func number(_ value: Int, _ tip: String, _ set: @escaping (inout RenameRule, Int) -> Void) -> NSTextField {
-        let f = field(String(value), "", width: 52) { r, s in set(&r, Int(s.trimmingCharacters(in: .whitespaces)) ?? 0) }
+        let f = field(String(value), "", width: 52) { r, s in set(&r, min(max(Int(s.trimmingCharacters(in: .whitespaces)) ?? 0, -1_000_000_000), 1_000_000_000)) }
         f.toolTip = tip
         f.alignment = .right
         return f
