@@ -268,7 +268,7 @@ enum SelfTest {
                             ArchiveDrag.current = nil
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                                 check(fm.fileExists(atPath: d.appendingPathComponent("inner/note.txt").path), "a folder dragged out of an archive arrives whole")
-                                unreadable(root) { links(root) { conflicts(root) { failures(root) { queue(root) { log(root) { SelectSearchTest.runSpotlight(check) { finish(root) } } } } } } }
+                                unreadable(root) { links(root) { conflicts(root) { failures(root) { queue(root) { log(root) { SelectSearchTest.runSpotlight(check) { windowChecks(root) { finish(root) } } } } } } } }
                             }
                         }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {

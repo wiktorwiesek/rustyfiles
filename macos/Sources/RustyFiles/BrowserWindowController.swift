@@ -23,6 +23,10 @@ final class BrowserTab {
     var right: BrowserTab?
     var searchHits: [String] = []
     var searchDone = false
+    /// Sync Browsing, on a dual pane's left tab: the folders the two panes last showed in step, and
+    /// whether the other pane could not follow the last move (`SyncBrowsing`).
+    var syncAnchor: (left: URL, right: URL)?
+    var syncLost = false
 
     init(url: URL) { self.url = url.standardizedFileURL }
 
@@ -102,6 +106,9 @@ final class BrowserTab {
 @MainActor
 final class RootView: FlippedView {
     var onLayout: (() -> Void)?
+    /// Where the title bar and the sidebar are: a theme can colour them (Settings › Themes).
+    var titleBand = NSRect.zero
+    var sidebarBand = NSRect.zero
 
     /// Settings › Appearance › Interface scale: everything in the window drawn this much
     /// bigger (or smaller), as a higher display resolution would otherwise shrink it. The
@@ -128,8 +135,14 @@ final class RootView: FlippedView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        Palette.of(self).windowBg.setFill()
+        let p = Palette.of(self)
+        p.windowBg.setFill()
         dirtyRect.fill()
+        for (colour, band) in [(p.titlebarBg, titleBand), (p.sidebarBg, sidebarBand)] {
+            guard let colour else { continue }
+            colour.setFill()
+            band.intersection(dirtyRect).fill(using: .sourceOver)
+        }
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -151,12 +164,10 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     private let sidebar = SidebarView()
     private let handle = SidebarResizeHandle()
     private let paneDivider = PaneDivider()
+    private let syncBadge = SyncBadge()
     private var lastPaneArea: NSRect = .zero
-    /// The left pane's share of a dual pane's width, kept across starts (0.5: half each).
-    private var paneShare: CGFloat = {
-        let v = UserDefaults.standard.double(forKey: "paneShare")
-        return v > 0.1 && v < 0.9 ? v : 0.5
-    }()
+    /// Watches for the mouse's side buttons (Back and Forward) anywhere in this window.
+    private var mouseMonitor: Any?
     /// The left (or only) pane, and the right one of a dual pane.
     let leftList = FileListController()
     let rightList = FileListController()
@@ -219,18 +230,19 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         window.contentView = frame
         applyMaterial()
         applyScale()
-        [sidebar, handle, leftList.card, rightList.card, paneDivider, navBar, titleBar].forEach(root.addSubview)
-        paneDivider.onDrag = { [weak self] x in
+        [sidebar, handle, leftList.card, rightList.card, paneDivider, syncBadge, navBar, titleBar].forEach(root.addSubview)
+        paneDivider.onDrag = { [weak self] pointer in
             guard let self else { return }
-            if let x, self.lastPaneArea.width > 0 {
-                self.paneShare = min(max((x - self.lastPaneArea.minX - 3) / (self.lastPaneArea.width - 6), 0.15), 0.85)
+            let arrangement = AppSettings.paneArrangement
+            if let pointer, self.lastPaneArea.width > 0 {
+                AppSettings.setPaneShare(PaneGeometry.share(at: pointer, in: self.lastPaneArea, arrangement), arrangement)
             } else {
-                self.paneShare = 0.5
+                AppSettings.setPaneShare(0.5, arrangement)
             }
-            UserDefaults.standard.set(Double(self.paneShare), forKey: "paneShare")
             self.root.needsLayout = true
         }
         rightList.card.isHidden = true
+        syncBadge.isHidden = true
         root.onLayout = { [weak self] in self?.layoutRoot() }
 
         window.center()
@@ -238,6 +250,10 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         window.delegate = self
         wire()
         NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged(_:)), name: .rfSettingsChanged, object: nil)
+        mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.otherMouseDown, .otherMouseUp]) { [weak self] event in
+            let taken = MainActor.assumeIsolated { self?.takesSideButton(event) ?? false }
+            return taken ? nil : event
+        }
 
         tabs = [BrowserTab(url: url)]
         tab.selection = name.map { [$0] } ?? []
@@ -264,18 +280,29 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         sidebar.isHidden = !sidebarShown
         handle.isHidden = !sidebarShown
         sidebar.frame = NSRect(x: 0, y: top, width: sw, height: b.height - top)
+        let bands = (NSRect(x: 0, y: 0, width: b.width, height: Metrics.titleBarHeight), sidebarShown ? sidebar.frame : .zero)
+        if root.titleBand != bands.0 || root.sidebarBand != bands.1 {
+            (root.titleBand, root.sidebarBand) = bands
+            root.needsDisplay = true
+        }
         handle.frame = NSRect(x: sw - 3, y: top, width: 6, height: b.height - top)
         // no sidebar: the card keeps the 8 px margin on the left too
         let left = sidebarShown ? sw : 8
         let area = NSRect(x: left, y: top, width: b.width - left - Metrics.cardRightMargin, height: b.height - top - Metrics.bottomSpacer)
         rightList.card.isHidden = !dual
         paneDivider.isHidden = !dual
+        syncBadge.isHidden = !(dual && AppSettings.syncBrowsing)
         if dual {
-            // two cards side by side, 6 apart (workspace.rs dual pane); the gap moves the split
-            let w = floor(min(max((area.width - 6) * paneShare, 240), area.width - 6 - 240))
-            leftList.card.frame = NSRect(x: area.minX, y: area.minY, width: w, height: area.height)
-            rightList.card.frame = NSRect(x: area.minX + w + 6, y: area.minY, width: area.width - w - 6, height: area.height)
-            paneDivider.frame = NSRect(x: area.minX + w, y: area.minY, width: 6, height: area.height)
+            // two cards side by side (or one above the other), 6 apart (workspace.rs dual pane);
+            // the gap moves the split
+            let arrangement = AppSettings.paneArrangement
+            let g = PaneGeometry.split(area, arrangement, share: AppSettings.paneShare(arrangement))
+            leftList.card.frame = g.first
+            rightList.card.frame = g.second
+            paneDivider.vertical = arrangement == .stacked
+            paneDivider.frame = g.divider
+            let s = SyncBadge.size
+            syncBadge.frame = NSRect(x: g.divider.midX - s / 2, y: g.divider.midY - s / 2, width: s, height: s)
             lastPaneArea = area
         } else {
             leftList.card.frame = area
@@ -298,7 +325,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     /// Edit › Undo and Redo, ⌘Z and ⇧⌘Z, work on file operations (text being edited keeps its own).
     func windowWillReturnUndoManager(_ window: NSWindow) -> UndoManager? { FileUndo.shared.manager }
 
-    func windowWillClose(_ notification: Notification) { onClose?(self) }
+    func windowWillClose(_ notification: Notification) {
+        if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
+        mouseMonitor = nil
+        onClose?(self)
+    }
 
     /// A text file edited in the preview pane with unsaved changes: asks before the window goes.
     func windowShouldClose(_ sender: NSWindow) -> Bool { PreviewPane.confirmDiscardingEdits(in: sender) }
@@ -310,6 +341,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         if key == "material" || key == "theme" { applyMaterial() }
         if key == "interfacePercent" { applyScale() }
         if key == "tabPath" { refreshTabs() }
+        if key == "syncBrowsing" {
+            // a new start: the panes are taken to be in step where they are
+            tabs.forEach { ($0.syncAnchor, $0.syncLost) = (nil, false) }
+        }
+        if key == "syncBrowsing" || key == "toolbarAdded" || key == "toolbarHidden" { refreshSyncUI() }
         if key == "compactWindow" {
             [leftList, rightList].forEach { $0.card.applyCompact(); $0.card.needsLayout = true }
             root.needsLayout = true
@@ -387,6 +423,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         let omni = navBar.omnibar
         omni.breadcrumb.onNavigate = { [weak self] url in self?.navigate(to: url) }
         omni.breadcrumb.onHome = { [weak self] in self?.goHome(nil) }
+        omni.breadcrumb.onConnectToServer = { [weak self] in self?.connectToServer(nil) }
         omni.breadcrumb.onOpenInNewTab = { [weak self] url in self?.openTab(url) }
         omni.breadcrumb.folderMenu = { [weak self] url in
             guard let self else { return nil }
@@ -459,6 +496,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         l.onOpenInNewWindow = { url in AppDelegate.shared.openWindow(at: url) }
         l.onRefresh = pane { $0.refresh(nil) }
         l.onToggleDualPane = { [weak self] in self?.toggleDualPane(nil) }
+        l.commandBar.syncBrowsing.action = { _ in AppSettings.syncBrowsing.toggle() }
         l.isDualPane = { [weak self] in self?.isDualPane ?? false }
         l.onGoUp = pane { $0.goUp(nil) }
         l.shelfPane.onTransfer = { [weak self] kind, urls in
@@ -522,6 +560,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             saveTabState()
             let r = BrowserTab(url: tab.isPage ? FileManager.default.homeDirectoryForCurrentUser : tab.url)
             t.right = r
+            (t.syncAnchor, t.syncLost) = (nil, false)
             rightActive = true
             root.needsLayout = true
             load(r)
@@ -904,6 +943,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     func navigate(to url: URL, selecting name: String? = nil) {
         let url = url.isFileURL ? url.standardizedFileURL : url
         guard url != tab.url else { return }
+        let old = tab.url
         saveTabState()
         tab.back.append(tab.url)
         tab.forward.removeAll()
@@ -913,6 +953,78 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         navBar.omnibar.end()
         load(tab)
         refreshTabs()
+        syncFollow(from: old)
+    }
+
+    /// Takes `t` (the pane that is not being driven) to `url`, as a move of its own history.
+    private func move(_ t: BrowserTab, to url: URL) {
+        saveTabState()
+        t.back.append(t.url)
+        t.forward.removeAll()
+        t.url = url.standardizedFileURL
+        t.selection = []
+        t.scrollY = nil
+        load(t)
+        refreshTabs()
+    }
+
+    /// Sync Browsing: the pane that has the keyboard just moved from `old`; the other pane follows
+    /// when it has the same way to go, else it stays and the panes show they are out of step.
+    private func syncFollow(from old: URL) {
+        guard AppSettings.syncBrowsing, dual else { return }
+        let host = tabs[active]
+        let source = tab
+        let other = rightActive ? host : host.right!
+        guard source.url.isFileURL, !source.isPage, old.isFileURL, other.url.isFileURL, !other.isPage else { return }
+        let anchor = host.syncAnchor ?? (rightActive ? (left: other.url, right: old) : (left: old, right: other.url))
+        let (mine, theirs) = rightActive ? (anchor.right, anchor.left) : (anchor.left, anchor.right)
+        if let dest = SyncBrowsing.target(from: mine, to: source.url, otherAnchor: theirs, isFolder: SyncBrowsing.isFolderOnDisk) {
+            host.syncLost = false
+            host.syncAnchor = rightActive ? (left: dest, right: source.url) : (left: source.url, right: dest)
+            if dest.path != other.url.path { move(other, to: dest) }
+        } else {
+            host.syncAnchor = anchor
+            host.syncLost = true
+        }
+        refreshSyncUI()
+    }
+
+    /// The sync badge on the handle, and the command bar's Sync button, show the state.
+    private func refreshSyncUI() {
+        guard tabs.indices.contains(active) else { return }
+        let on = AppSettings.syncBrowsing && dual
+        let lost = on && tabs[active].syncLost
+        syncBadge.isHidden = !on
+        syncBadge.lost = lost
+        for l in [leftList, rightList] {
+            let b = l.commandBar.syncBrowsing
+            b.isOn = on && !lost
+            b.isEnabled = dual
+            b.tint = lost ? { _ in NSColor.systemOrange } : { $0.text }
+            b.toolTip = lost ? String(localized: "Sync browsing: the other pane doesn’t have this folder") : String(localized: "Sync browsing")
+            b.needsDisplay = true
+        }
+    }
+
+    /// The mouse's side buttons: 4 goes Back, 5 Forward, in the pane under the pointer (in the
+    /// sidebar or a bar: the pane that has the keyboard). The press is taken too, so no view reads
+    /// it as a click.
+    private func takesSideButton(_ event: NSEvent) -> Bool {
+        guard event.window === window, let back = MouseNav.isBack(button: event.buttonNumber) else { return false }
+        if event.type == .otherMouseUp { sideButton(back: back, at: root.convert(event.locationInWindow, from: nil)) }
+        return true
+    }
+
+    /// `p` is in the window's root view.
+    func sideButton(back: Bool, at p: NSPoint) {
+        focusPane(at: p)
+        if back { goBack(nil) } else { goForward(nil) }
+    }
+
+    /// The pane under `p` (in the window's root view) takes the keyboard; elsewhere nothing changes.
+    func focusPane(at p: NSPoint) {
+        guard dual, let i = PaneGeometry.pane(at: p, first: leftList.card.frame, second: rightList.card.frame) else { return }
+        focusPane(right: i == 1)
     }
 
     /// Lists the tab's folder off the main thread: a slow or hung disk never stalls the window.
@@ -1198,6 +1310,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         }
         navBar.omnibar.currentPath = tab.isPage || !tab.url.isFileURL ? "" : tab.url.path
         sidebar.selectedURL = tab.url
+        refreshSyncUI()
     }
 
     private func submitPath(_ text: String) {
@@ -1240,6 +1353,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     @objc func goBack(_ sender: Any?) {
         guard let url = tab.back.popLast() else { return }
+        let old = tab.url
         saveTabState()
         tab.forward.append(tab.url)
         tab.url = url
@@ -1247,10 +1361,12 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         tab.scrollY = nil
         load(tab)
         refreshTabs()
+        syncFollow(from: old)
     }
 
     @objc func goForward(_ sender: Any?) {
         guard let url = tab.forward.popLast() else { return }
+        let old = tab.url
         saveTabState()
         tab.back.append(tab.url)
         tab.url = url
@@ -1258,6 +1374,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         tab.scrollY = nil
         load(tab)
         refreshTabs()
+        syncFollow(from: old)
     }
 
     @objc func goUp(_ sender: Any?) {
@@ -1309,6 +1426,38 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     @objc func zoomOut(_ sender: Any?) { list.zoom(-1) }
     @objc func openSettings(_ sender: Any?) { navigate(to: BrowserTab.settingsURL) }
     func showSettingsPage(_ page: SettingsPage) { list.showSettings(page: page) }
+
+    /// Development and self-test: the folders of the two panes, and whether Sync Browsing lost the other one.
+    var paneFolders: (left: URL, right: URL?) { (tabs[active].url, tabs[active].right?.url) }
+    var syncIsLost: Bool { tabs[active].syncLost }
+
+    /// Development aid (RF_DEMO_DUAL=[vertical][,sync][,other=<folder>][,into=<name>]): a dual pane, one above
+    /// the other with `vertical`; with `other` the right pane goes to that folder first; with `sync` Sync
+    /// Browsing is on and the left pane then goes into its folder `into`, to show whether the right one follows.
+    func demoDual(_ spec: String) {
+        let parts = spec.split(separator: ",").map(String.init)
+        AppSettings.paneArrangement = parts.contains("vertical") ? .stacked : .sideBySide
+        AppSettings.syncBrowsing = false
+        if !dual { toggleDualPane(nil) }
+        if let other = parts.first(where: { $0.hasPrefix("other=") }) {
+            navigate(to: URL(fileURLWithPath: String(other.dropFirst(6))))
+        }
+        guard parts.contains("sync") else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [self] in
+            AppSettings.syncBrowsing = true
+            leftList.focus()
+            focusPane(right: false)
+            if let into = parts.first(where: { $0.hasPrefix("into=") }) {
+                navigate(to: tab.url.appendingPathComponent(String(into.dropFirst(5))))
+            }
+        }
+    }
+
+    /// Development aid (RF_DEMO_SELECT=1,3): those rows selected, nothing else changed.
+    func demoSelect(rows: [Int]) { list.table.selectRowIndexes(IndexSet(rows), byExtendingSelection: false) }
+
+    /// Development aid (RF_DEMO_VOLUMES): the pop-up of the icon at the start of the path.
+    func demoVolumes() { navBar.omnibar.breadcrumb.popVolumes(at: NSRect(x: 0, y: 5, width: 22, height: 26)) }
 
     /// Development aid (RF_DEMO_PREVIEW): the pane open on `row`, the setting left as it was.
     func demoPreview(row: Int) {
@@ -1414,6 +1563,14 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         list.transfer(list.selectedURLs, into: dest, kind: kind, selectHere: false)
     }
 
+    /// View › Sync Browsing: the other pane follows where this one goes (`SyncBrowsing`).
+    @objc func toggleSyncBrowsing(_ sender: Any?) { AppSettings.syncBrowsing.toggle() }
+
+    /// View › Panes One Above the Other: the dual pane's arrangement.
+    @objc func togglePaneArrangement(_ sender: Any?) {
+        AppSettings.paneArrangement = AppSettings.paneArrangement == .stacked ? .sideBySide : .stacked
+    }
+
     /// F6: the keyboard goes to the other pane.
     @objc func switchPane(_ sender: Any?) {
         guard dual else { return }
@@ -1464,6 +1621,12 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         case #selector(duplicate(_:)): return selected && list.archiveIsNil && list.url?.isFileURL == true
         case #selector(copyToOtherPane(_:)), #selector(moveToOtherPane(_:)): return dual && selected && list.archiveIsNil && otherPaneURL != nil
         case #selector(switchPane(_:)): return dual
+        case #selector(toggleSyncBrowsing(_:)):
+            item.state = AppSettings.syncBrowsing ? .on : .off
+            return true
+        case #selector(togglePaneArrangement(_:)):
+            item.state = AppSettings.paneArrangement == .stacked ? .on : .off
+            return true
         case #selector(newFolder(_:)): return list.folder != nil
         case #selector(quickSelect(_:)): return list.folder != nil
         case #selector(selectNextTab(_:)), #selector(selectPreviousTab(_:)): return tabs.count > 1

@@ -7,12 +7,13 @@ enum SettingsPage: CaseIterable {
     /// Marked "Experimental" in the page list, as on Windows.
     var isExperimental: Bool { self == .ferry }
 
-    case general, appearance, layout, files, fileTypes, actions, tools, tags, ferry, addons, advanced, speed, organizer, about
+    case general, appearance, themes, layout, files, fileTypes, actions, tools, tags, ferry, addons, advanced, speed, organizer, about
 
     var title: String {
         switch self {
         case .general: String(localized: "General")
         case .appearance: String(localized: "Appearance")
+        case .themes: String(localized: "Themes")
         case .layout: String(localized: "Layout")
         case .files: String(localized: "Files and folders")
         case .tags: String(localized: "Tags")
@@ -32,6 +33,7 @@ enum SettingsPage: CaseIterable {
         switch self {
         case .general: "settings"
         case .appearance: "palette"
+        case .themes: "paintbrush"
         case .layout: "layout-grid"
         case .files: "folder"
         case .tags: "tag"
@@ -132,6 +134,8 @@ enum SettingsContent {
             ] as [SettingsRow] : []) + [
                 .card(title: String(localized: "Accent colour"), detail: nil, icon: "paintbrush", control: .accent),
             ] + appearanceExtraRows()
+        case .themes:
+            return ThemesPage.rows()
         case .layout:
             return layoutRows()
         case .files:
@@ -942,7 +946,7 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
     @objc private func settingsChanged(_ note: Notification) {
         // a setting can decide which rows a page has: rebuilt, unless a slider or the colour
         // panel is being dragged
-        if !["surfaceWash", "accent", "listBackground", "listImageVisibility"].contains(AppSettings.changedKey(note)) {
+        if !["surfaceWash", "accent", "listBackground", "listImageVisibility", "themePreview"].contains(AppSettings.changedKey(note)) {
             let y = scroll.contentView.bounds.origin.y
             rebuild()
             layoutSubtreeIfNeeded()

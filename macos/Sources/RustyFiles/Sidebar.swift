@@ -908,11 +908,14 @@ enum SessionAction { case open, openInNewWindow, update, delete }
 /// The gap between the two panes of a dual pane: dragged, it moves the split (workspace.rs,
 /// Windows issue 284); a double click puts it back in the middle.
 final class PaneDivider: FlippedView {
-    /// The pointer's x in the superview's coordinates while dragging; nil: back to the middle.
+    /// The pointer's x (y, with the panes one above the other) in the superview's coordinates while
+    /// dragging; nil: back to the middle.
     var onDrag: ((CGFloat?) -> Void)?
+    /// The panes lie one above the other: the gap is a horizontal strip and moves up and down.
+    var vertical = false { didSet { if vertical != oldValue { window?.invalidateCursorRects(for: self) } } }
 
     override var mouseDownCanMoveWindow: Bool { false }
-    override func resetCursorRects() { addCursorRect(bounds, cursor: .resizeLeftRight) }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: vertical ? .resizeUpDown : .resizeLeftRight) }
 
     override func mouseDown(with event: NSEvent) {
         if event.clickCount == 2 { onDrag?(nil) }
@@ -920,7 +923,8 @@ final class PaneDivider: FlippedView {
 
     override func mouseDragged(with event: NSEvent) {
         guard let sv = superview else { return }
-        onDrag?(sv.convert(event.locationInWindow, from: nil).x)
+        let p = sv.convert(event.locationInWindow, from: nil)
+        onDrag?(vertical ? p.y : p.x)
     }
 }
 

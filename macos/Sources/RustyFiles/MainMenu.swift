@@ -126,6 +126,8 @@ enum MainMenu {
         m.addItem(item(String(localized: "Show Preview"), #selector(W.togglePreviewPane(_:)), "p", [.command, .shift]))
         m.addItem(item(String(localized: "Show Shelf"), #selector(W.toggleShelf(_:)), "s", [.command, .option]))
         m.addItem(item(String(localized: "Dual Pane"), #selector(W.toggleDualPane(_:)), "d", [.command, .option]))
+        m.addItem(item(String(localized: "Panes One Above the Other"), #selector(W.togglePaneArrangement(_:))))
+        m.addItem(item(String(localized: "Sync Browsing"), #selector(W.toggleSyncBrowsing(_:))))
         m.addItem(item(String(localized: "Switch Pane"), #selector(W.switchPane(_:)), key(NSF6FunctionKey), []))
         m.addItem(item(String(localized: "Copy to Other Pane"), #selector(W.copyToOtherPane(_:)), key(NSF5FunctionKey), .shift))
         m.addItem(item(String(localized: "Move to Other Pane"), #selector(W.moveToOtherPane(_:)), key(NSF6FunctionKey), .shift))

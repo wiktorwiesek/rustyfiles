@@ -203,8 +203,9 @@ enum AppSettings {
 
     /// Puts the settings that live outside the windows into effect (theme, rf-core formats).
     static func apply() {
-        switch theme {
-        case .system: NSApp.appearance = nil
+        // the theme editor's preview shows the look it is editing, whatever the Theme setting says
+        switch ThemeStore.previewLook.map({ $0 ? Theme.dark : Theme.light }) ?? theme {
+        case .system: NSApp.appearance = ThemeStore.forcedAppearance
         case .light: NSApp.appearance = NSAppearance(named: .aqua)
         case .dark, .black: NSApp.appearance = NSAppearance(named: .darkAqua)
         }
