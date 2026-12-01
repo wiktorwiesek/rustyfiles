@@ -1374,11 +1374,12 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         shelfShown = true
     }
 
-    /// Bulk rename for the selected items (those in the folder of the first one).
-    func bulkRename() {
+    /// Bulk rename for the selected items (those in the folder of the first one), with the
+    /// rules of `preset` in the window to look over, if one is given.
+    func bulkRename(preset: RenamePreset? = nil) {
         let urls = selectedURLs
         guard urls.count > 1 else { return }
-        BulkRenameSheet.show(urls, over: table.window) { [weak self] names in
+        BulkRenameSheet.show(urls, over: table.window, preset: preset) { [weak self] names in
             if !names.isEmpty { self?.reloadSelecting(names) }
         }
     }
@@ -1813,6 +1814,11 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
 
         if items.count > 1 && archive == nil {
             b.add(String(localized: "Bulk rename…"), "pencil-line", key: String(Character(UnicodeScalar(NSF2FunctionKey)!)), mods: []) { [weak self] in self?.bulkRename() }
+            b.sub(String(localized: "Rename with preset"), "list-checks") { sub in
+                let presets = RenamePresetStore.shared.all
+                if presets.isEmpty { sub.add(String(localized: "No saved presets"), enabled: false) {} }
+                for p in presets { sub.add(p.name) { [weak self] in self?.bulkRename(preset: p) } }
+            }
         }
         b.add(String(localized: "Copy item path"), "clipboard-copy", key: "c", mods: [.command, .option]) { MenuActions.copyPaths(urls) }
         if archive == nil { b.add(String(localized: "Add to shelf"), "archive-restore", key: "s", mods: [.command, .shift]) { [weak self] in self?.addToShelf() } }

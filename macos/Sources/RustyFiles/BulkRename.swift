@@ -1,19 +1,23 @@
 import AppKit
 
-/// Bulk rename (bulk_rename.rs): find & replace (plain or regex), a pattern with a counter,
-/// case, prefix / suffix. The new names are previewed as they are typed, conflicts in red, and
-/// Apply waits until there are none. The renames run in a swap-safe order (rf-core's plan) and
-/// ⌘Z takes them all back at once. Items from one folder at a time.
+/// Bulk rename (Multi-Rename): a list of rules applied one after the other (change case,
+/// replace text, add text, a date, a sequence number or file metadata, or a name pattern),
+/// each added, removed and moved on its card. The new names are previewed as the rules are
+/// typed, conflicts in red, and Rename waits until there are none. A list of rules can be
+/// saved as a preset and opened again from the sheet or the context menu. The renames run in
+/// a swap-safe order (rf-core's plan) and ⌘Z takes them all back at once. Items from one
+/// folder at a time. The rules and what they do: RenameRules.swift.
 @MainActor
-final class BulkRenameSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
+final class BulkRenameSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSplitViewDelegate {
     private static var open: [BulkRenameSheet] = []
 
-    /// Opens the sheet over `window` for `urls` (all in one folder); `done` gets the new names.
-    static func show(_ urls: [URL], over window: NSWindow?, done: @escaping ([String]) -> Void) {
+    /// Opens the sheet over `window` for `urls` (all in one folder), with `preset`'s rules in
+    /// it to look over; `done` gets the new names.
+    static func show(_ urls: [URL], over window: NSWindow?, preset: RenamePreset? = nil, done: @escaping ([String]) -> Void) {
         guard let first = urls.first else { return }
         let dir = first.deletingLastPathComponent()
         let one = urls.filter { $0.deletingLastPathComponent() == dir }
-        let s = BulkRenameSheet(urls: one, dir: dir, done: done)
+        let s = BulkRenameSheet(urls: one, dir: dir, rules: preset?.rules, done: done)
         open.append(s)
         if let window {
             window.beginSheet(s.panel) { _ in open.removeAll { $0 === s } }
@@ -23,45 +27,70 @@ final class BulkRenameSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
         }
     }
 
+    /// The renames as one operation, in an order that never overwrites (a name another item
+    /// still has goes through a temporary one first): one step for ⌘Z. `pairs` are names in `dir`.
+    static func operation(_ pairs: [(from: String, to: String)], in dir: URL) -> FileOp {
+        let steps = renamePlan(pairs: pairs.map { RenameStep(from: $0.from, to: $0.to) })
+        return .moves(steps.map { (from: dir.appendingPathComponent($0.from), to: dir.appendingPathComponent($0.to)) })
+    }
+
+    static func message(_ p: RenameProblem) -> String {
+        switch p {
+        case .empty: String(localized: "The name would be empty")
+        case .invalidChars: String(localized: "Not allowed in a name: < > : \" / \\ | ? *")
+        case .trailingDotSpace: String(localized: "A name can’t end with a dot or a space")
+        case .reserved: String(localized: "A name the system keeps for itself")
+        case .tooLong: String(localized: "The name is too long")
+        case .duplicate: String(localized: "Another item gets the same name")
+        case .exists: String(localized: "An item with this name is already in the folder")
+        }
+    }
+
+    private struct Row {
+        var name: String
+        var problem: RenameProblem?
+    }
+
+    private enum MetaState { case idle, loading, loaded }
+
     private let urls: [URL]
     private let dir: URL
     private let done: ([String]) -> Void
-    private let inputs: [RenameInput]
+    private var files: [RenameFile]
     private let existing: [String]
-    private var outcomes: [RenameOutcome] = []
+    private var rules: [RenameRule]
+    private var rows: [Row] = []
+    private var errors: [Int: String] = [:]
+    private var metaState = MetaState.idle
+    private var metaTask: Task<Void, Never>?
 
-    private let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 640, height: 560), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
-    private let modes = NSSegmentedControl()
-    private let find = NSTextField()
-    private let replace = NSTextField()
-    private let caseInsensitive = NSButton(checkboxWithTitle: String(localized: "Ignore case"), target: nil, action: nil)
-    private let regex = NSButton(checkboxWithTitle: String(localized: "Regular expression ($1 for groups)"), target: nil, action: nil)
-    private let pattern = NSTextField(string: "{name}_{n:02}")
-    private let start = NSTextField(string: "1")
-    private let step = NSTextField(string: "1")
-    private let caseKind = NSSegmentedControl()
-    private let prefix = NSTextField()
-    private let suffix = NSTextField()
-    private let includeExt = NSButton(checkboxWithTitle: String(localized: "Change the extension too"), target: nil, action: nil)
-    private let pages = NSTabView()
+    private let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 780, height: 660), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+    private let split = NSSplitView()
+    private let rulesHost = FlippedView()
+    private var cardConstraints: [NSLayoutConstraint] = []
+    private let emptyRules = NSTextField(wrappingLabelWithString: String(localized: "No rules: the names stay as they are. Add one with “Add rule”."))
+    private var editors: [RenameRuleEditor] = []
+    private let presets = NSPopUpButton(frame: .zero, pullsDown: true)
     private let table = NSTableView()
     private let summary = NSTextField(labelWithString: "")
-    private let apply = NSButton(title: String(localized: "Apply"), target: nil, action: nil)
+    private let apply = NSButton(title: String(localized: "Rename"), target: nil, action: nil)
 
-    private init(urls: [URL], dir: URL, done: @escaping ([String]) -> Void) {
+    private init(urls: [URL], dir: URL, rules: [RenameRule]?, done: @escaping ([String]) -> Void) {
         self.urls = urls
         self.dir = dir
         self.done = done
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .contentModificationDateKey]
-        inputs = urls.map { u in
+        self.rules = rules ?? [RenameRule(.replace)]
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .contentModificationDateKey, .creationDateKey]
+        files = urls.map { u in
             let v = try? u.resourceValues(forKeys: keys)
-            let ms = Int64((v?.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000)
-            return RenameInput(name: u.lastPathComponent, isDir: v?.isDirectory ?? false, modifiedMs: ms)
+            // a package (an .app) is one file with an extension, not a folder
+            return RenameFile(name: u.lastPathComponent, isDir: (v?.isDirectory ?? false) && !(v?.isPackage ?? false), modified: v?.contentModificationDate, created: v?.creationDate)
         }
         let batch = Set(urls.map(\.lastPathComponent))
         existing = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).filter { !batch.contains($0) }
         super.init()
         build()
+        rebuildCards()
         refresh()
     }
 
@@ -69,75 +98,45 @@ final class BulkRenameSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
 
     private func build() {
         panel.title = String(localized: "Bulk rename")
-        panel.minSize = NSSize(width: 520, height: 420)
+        panel.minSize = NSSize(width: 640, height: 480)
         let root = NSView()
         panel.contentView = root
 
-        modes.segmentStyle = .automatic
-        modes.segmentCount = 4
-        for (i, t) in [String(localized: "Find and replace"), String(localized: "Pattern"), String(localized: "Case"), String(localized: "Prefix / suffix")].enumerated() {
-            modes.setLabel(t, forSegment: i)
-        }
-        modes.selectedSegment = 0
-        modes.target = self
-        modes.action = #selector(modeChanged)
+        let heading = NSTextField(labelWithString: String(localized: "Rules, applied in this order"))
+        heading.font = .systemFont(ofSize: 13, weight: .semibold)
+        let add = NSButton(title: String(localized: "Add rule"), image: NSImage(systemSymbolName: "plus", accessibilityDescription: nil) ?? NSImage(), target: self, action: #selector(addRule))
+        add.bezelStyle = .rounded
+        add.imagePosition = .imageLeading
+        add.controlSize = .small
+        presets.controlSize = .small
+        presets.bezelStyle = .rounded
+        presets.setContentHuggingPriority(.required, for: .horizontal)
+        let header = NSStackView(views: [heading, NSView(), add, presets])
+        header.orientation = .horizontal
+        header.spacing = 8
 
-        find.placeholderString = String(localized: "Text to find")
-        replace.placeholderString = String(localized: "Replace with")
-        prefix.placeholderString = String(localized: "Prefix")
-        suffix.placeholderString = String(localized: "Suffix (before the extension)")
-        for f in [find, replace, pattern, start, step, prefix, suffix] { f.delegate = self }
-        for b in [caseInsensitive, regex, includeExt] {
-            b.target = self
-            b.action = #selector(changed)
-        }
-        caseInsensitive.state = .on
-        caseKind.segmentCount = 3
-        for (i, t) in [String(localized: "lower case"), String(localized: "UPPER CASE"), String(localized: "Title Case")].enumerated() { caseKind.setLabel(t, forSegment: i) }
-        caseKind.selectedSegment = 2
-        caseKind.target = self
-        caseKind.action = #selector(changed)
+        // the cards, in a scroll view of their own above the preview
+        rulesHost.translatesAutoresizingMaskIntoConstraints = false
+        emptyRules.textColor = .secondaryLabelColor
+        emptyRules.alignment = .center
+        let rulesScroll = NSScrollView()
+        rulesScroll.documentView = rulesHost
+        rulesScroll.hasVerticalScroller = true
+        rulesScroll.drawsBackground = false
+        rulesScroll.borderType = .noBorder
+        rulesScroll.autohidesScrollers = true
+        let clip = rulesScroll.contentView
+        NSLayoutConstraint.activate([
+            rulesHost.leadingAnchor.constraint(equalTo: clip.leadingAnchor), rulesHost.trailingAnchor.constraint(equalTo: clip.trailingAnchor),
+            rulesHost.topAnchor.constraint(equalTo: clip.topAnchor),
+        ])
 
-        func row(_ views: [NSView]) -> NSStackView {
-            let s = NSStackView(views: views)
-            s.orientation = .horizontal
-            s.spacing = 8
-            return s
-        }
-        func label(_ s: String) -> NSTextField { NSTextField(labelWithString: s) }
-        let hint = NSTextField(wrappingLabelWithString: String(localized: "{n} counter ({n:03} pads with zeros) · {name} the old name · {ext} extension · {date} date modified (YYYY-MM-DD)"))
-        hint.font = .systemFont(ofSize: 11)
-        hint.textColor = .secondaryLabelColor
-        start.widthAnchor.constraint(equalToConstant: 60).isActive = true
-        step.widthAnchor.constraint(equalToConstant: 60).isActive = true
-
-        let findPage = NSStackView(views: [row([label(String(localized: "Find")), find, label(String(localized: "Replace")), replace]), row([caseInsensitive, regex])])
-        let patternPage = NSStackView(views: [row([label(String(localized: "Pattern")), pattern, label(String(localized: "Start")), start, label(String(localized: "Step")), step]), hint])
-        let casePage = NSStackView(views: [caseKind])
-        let affixPage = NSStackView(views: [row([label(String(localized: "Prefix")), prefix, label(String(localized: "Suffix")), suffix])])
-        for p in [findPage, patternPage, casePage, affixPage] {
-            p.orientation = .vertical
-            p.alignment = .leading
-            p.spacing = 8
-        }
-        pages.tabViewType = .noTabsNoBorder
-        for p in [findPage, patternPage, casePage, affixPage] {
-            let item = NSTabViewItem()
-            let holder = NSView()
-            holder.addSubview(p)
-            p.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                p.leadingAnchor.constraint(equalTo: holder.leadingAnchor), p.trailingAnchor.constraint(equalTo: holder.trailingAnchor),
-                p.topAnchor.constraint(equalTo: holder.topAnchor),
-            ])
-            item.view = holder
-            pages.addTabViewItem(item)
-        }
-
-        for (id, title) in [("old", String(localized: "Old name")), ("new", String(localized: "New name"))] {
-            let c = NSTableColumn(identifier: .init(id))
-            c.title = title
-            c.width = 290
+        let oldColumn = NSTableColumn(identifier: .init("old"))
+        oldColumn.title = String(localized: "Old name")
+        let newColumn = NSTableColumn(identifier: .init("new"))
+        newColumn.title = String(localized: "New name")
+        for c in [oldColumn, newColumn] {
+            c.width = 340
             c.resizingMask = .autoresizingMask
             table.addTableColumn(c)
         }
@@ -145,11 +144,19 @@ final class BulkRenameSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
         table.dataSource = self
         table.delegate = self
         table.usesAlternatingRowBackgroundColors = true
-        table.rowHeight = 22
-        let scroll = NSScrollView()
-        scroll.documentView = table
-        scroll.hasVerticalScroller = true
-        scroll.borderType = .bezelBorder
+        table.rowHeight = 24
+        table.allowsMultipleSelection = false
+        let previewScroll = NSScrollView()
+        previewScroll.documentView = table
+        previewScroll.hasVerticalScroller = true
+        previewScroll.borderType = .bezelBorder
+
+        split.isVertical = false
+        split.dividerStyle = .thin
+        split.delegate = self
+        split.addArrangedSubview(rulesScroll)
+        split.addArrangedSubview(previewScroll)
+        split.setHoldingPriority(.init(260), forSubviewAt: 0)
 
         let cancel = NSButton(title: String(localized: "Cancel"), target: self, action: #selector(cancelled))
         cancel.keyEquivalent = "\u{1b}"
@@ -158,90 +165,252 @@ final class BulkRenameSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
         apply.keyEquivalent = "\r"
         summary.textColor = .secondaryLabelColor
         summary.lineBreakMode = .byTruncatingTail
-        let buttons = row([summary, NSView(), cancel, apply])
+        summary.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let buttons = NSStackView(views: [summary, NSView(), cancel, apply])
+        buttons.orientation = .horizontal
+        buttons.spacing = 8
 
-        let stack = NSStackView(views: [modes, pages, includeExt, scroll, buttons])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 12
-        stack.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(stack)
+        for v in [header, split, buttons] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(v)
+        }
+        let m: CGFloat = 16
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor), stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: root.topAnchor), stack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            pages.heightAnchor.constraint(equalToConstant: 64),
-            pages.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -32),
-            scroll.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -32),
-            buttons.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -32),
-            find.widthAnchor.constraint(greaterThanOrEqualToConstant: 180), replace.widthAnchor.constraint(greaterThanOrEqualToConstant: 180),
-            pattern.widthAnchor.constraint(greaterThanOrEqualToConstant: 220),
-            prefix.widthAnchor.constraint(greaterThanOrEqualToConstant: 180), suffix.widthAnchor.constraint(greaterThanOrEqualToConstant: 180),
+            header.topAnchor.constraint(equalTo: root.topAnchor, constant: m), header.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: m),
+            header.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -m),
+            split.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 10), split.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: m),
+            split.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -m),
+            buttons.topAnchor.constraint(equalTo: split.bottomAnchor, constant: 12), buttons.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: m),
+            buttons.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -m), buttons.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -m),
         ])
-        scroll.setContentHuggingPriority(.defaultLow, for: .vertical)
-        panel.initialFirstResponder = find
+        rebuildPresetsMenu()
+        // the divider after the first layout: the cards get room for about three rules
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            panel.layoutIfNeeded()
+            split.setPosition(split.bounds.height * 0.58, ofDividerAt: 0)
+        }
+    }
+
+    func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat { 110 }
+
+    func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat { splitView.bounds.height - 120 }
+
+    // MARK: rules
+
+    private func rebuildCards() {
+        NSLayoutConstraint.deactivate(cardConstraints)
+        cardConstraints = []
+        for v in rulesHost.subviews { v.removeFromSuperview() }
+        editors = rules.enumerated().map { i, rule in
+            let e = RenameRuleEditor(rule: rule, index: i, count: rules.count)
+            e.onChange = { [weak self] r in
+                guard let self, rules.indices.contains(i) else { return }
+                rules[i] = r
+                refresh()
+            }
+            e.onKind = { [weak self] kind in
+                guard let self, rules.indices.contains(i) else { return }
+                rules[i] = RenameRule(kind)
+                changedStructure()
+            }
+            e.onMove = { [weak self] by in
+                guard let self, rules.indices.contains(i + by) else { return }
+                rules.swapAt(i, i + by)
+                changedStructure()
+            }
+            e.onRemove = { [weak self] in
+                guard let self, rules.indices.contains(i) else { return }
+                rules.remove(at: i)
+                changedStructure()
+            }
+            return e
+        }
+        // one under the other, as wide as the list
+        var views: [NSView] = editors.map(\.view)
+        if rules.isEmpty { views = [emptyRules] }
+        var above: NSView?
+        for v in views {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            rulesHost.addSubview(v)
+            cardConstraints += [
+                v.leadingAnchor.constraint(equalTo: rulesHost.leadingAnchor), v.trailingAnchor.constraint(equalTo: rulesHost.trailingAnchor),
+                v.topAnchor.constraint(equalTo: above?.bottomAnchor ?? rulesHost.topAnchor, constant: above == nil ? 2 : 8),
+            ]
+            above = v
+        }
+        if let above { cardConstraints.append(above.bottomAnchor.constraint(equalTo: rulesHost.bottomAnchor, constant: -8)) }
+        NSLayoutConstraint.activate(cardConstraints)
+    }
+
+    private func changedStructure() {
+        rebuildCards()
+        refresh()
+    }
+
+    @objc private func addRule() {
+        // a new rule is a text replacement until its kind is chosen
+        rules.append(RenameRule(.replace))
+        changedStructure()
+        // scrolled to the new card once the layout has it
+        DispatchQueue.main.async { [weak self] in
+            guard let card = self?.editors.last?.view else { return }
+            card.scrollToVisible(card.bounds.insetBy(dx: 0, dy: -8))
+        }
+    }
+
+    // MARK: presets
+
+    private func rebuildPresetsMenu() {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(withTitle: String(localized: "Presets"), action: nil, keyEquivalent: "")
+        let list = RenamePresetStore.shared.all
+        if list.isEmpty {
+            let none = menu.addItem(withTitle: String(localized: "No saved presets"), action: nil, keyEquivalent: "")
+            none.isEnabled = false
+        }
+        for p in list {
+            menu.addItem(ClosureMenuItem(title: p.name) { [weak self] in
+                self?.rules = p.rules
+                self?.changedStructure()
+            })
+        }
+        menu.addItem(.separator())
+        menu.addItem(ClosureMenuItem(title: String(localized: "Save as Preset…")) { [weak self] in self?.askSave() })
+        for (title, act) in [(String(localized: "Rename Preset"), true), (String(localized: "Delete Preset"), false)] {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.isEnabled = !list.isEmpty
+            let sub = NSMenu()
+            for p in list {
+                sub.addItem(ClosureMenuItem(title: p.name) { [weak self] in act ? self?.askRename(p) : self?.askDelete(p) })
+            }
+            item.submenu = sub
+            menu.addItem(item)
+        }
+        presets.menu = menu
+    }
+
+    /// An alert with one text field; `then` gets the text when OK was pressed and it is not empty.
+    private func askName(_ title: String, _ info: String, _ ok: String, initial: String, then: @escaping (String) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = info
+        alert.addButton(withTitle: ok)
+        alert.addButton(withTitle: String(localized: "Cancel"))
+        let f = NSTextField(string: initial)
+        f.placeholderString = String(localized: "Preset name")
+        f.frame = NSRect(x: 0, y: 0, width: 260, height: 22)
+        alert.accessoryView = f
+        alert.window.initialFirstResponder = f
+        alert.beginSheetModal(for: panel) { response in
+            let name = f.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if response == .alertFirstButtonReturn, !name.isEmpty { then(name) }
+        }
+    }
+
+    private func askSave() {
+        askName(String(localized: "Save as Preset"), String(localized: "The rules are kept under this name. A preset with the same name is replaced."), String(localized: "Save"), initial: "") { [weak self] name in
+            guard let self else { return }
+            RenamePresetStore.shared.save(name: name, rules: rules)
+            rebuildPresetsMenu()
+        }
+    }
+
+    private func askRename(_ p: RenamePreset) {
+        askName(String(localized: "Rename Preset"), "", String(localized: "Rename"), initial: p.name) { [weak self] name in
+            RenamePresetStore.shared.rename(p.id, to: name)
+            self?.rebuildPresetsMenu()
+        }
+    }
+
+    private func askDelete(_ p: RenamePreset) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = String(localized: "Delete the preset “\(p.name)”?")
+        alert.informativeText = String(localized: "The rules in this window stay as they are.")
+        alert.addButton(withTitle: String(localized: "Delete"))
+        alert.addButton(withTitle: String(localized: "Cancel"))
+        alert.beginSheetModal(for: panel) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            RenamePresetStore.shared.delete(p.id)
+            self?.rebuildPresetsMenu()
+        }
     }
 
     // MARK: computing
 
-    private var mode: RenameMode {
-        switch modes.selectedSegment {
-        case 1: .pattern(pattern: pattern.stringValue, start: Int64(start.integerValue), step: Int64(step.stringValue) ?? 1)
-        case 2: .case(kind: UInt8(max(caseKind.selectedSegment, 0)))
-        case 3: .prefixSuffix(prefix: prefix.stringValue, suffix: suffix.stringValue)
-        default: .findReplace(find: find.stringValue, replace: replace.stringValue, caseInsensitive: caseInsensitive.state == .on, regex: regex.state == .on)
+    private func context() -> RenameContext {
+        var c = RenameContext()
+        c.turkish = AppSettings.speaksTurkish
+        return c
+    }
+
+    /// Reads the files' metadata, once, when a rule first needs it (it can take a while for many files).
+    private func loadMetadataIfNeeded() {
+        guard metaState == .idle, rules.contains(where: \.needsMetadata) else { return }
+        metaState = .loading
+        let urls = self.urls
+        metaTask = Task { [weak self] in
+            var all: [Int: [RenameMeta: RenameMetaValue]] = [:]
+            // a few at a time: each is a disk read
+            let batch = 12
+            for lo in stride(from: 0, to: urls.count, by: batch) {
+                if Task.isCancelled { return }
+                await withTaskGroup(of: (Int, [RenameMeta: RenameMetaValue]).self) { group in
+                    for i in lo..<min(lo + batch, urls.count) { group.addTask { (i, await RenameMetadata.load(urls[i])) } }
+                    for await (i, m) in group { all[i] = m }
+                }
+            }
+            guard let self, !Task.isCancelled else { return }
+            metaState = .loaded
+            for i in files.indices { files[i].meta = all[i] ?? [:] }
+            refresh()
         }
     }
 
     private func refresh() {
-        outcomes = renamePreview(items: inputs, mode: mode, includeExt: includeExt.state == .on, existing: existing)
+        loadMetadataIfNeeded()
+        let comp = RenameEngine.compute(files: files, rules: rules, context: context())
+        errors = comp.errors
+        let problems = renameCheck(old: files.map(\.name), new: comp.names, existing: existing)
+        rows = zip(comp.names, problems).map { Row(name: $0, problem: $1) }
+        for (i, e) in editors.enumerated() { e.show(error: comp.errors[i], missing: comp.missing[i] ?? 0) }
         table.reloadData()
-        let conflicts = outcomes.filter { $0.error != nil }.count
-        let changes = zip(inputs, outcomes).filter { $0.0.name != $0.1.name && $0.1.error == nil }.count
-        if conflicts > 0 {
+        let conflicts = rows.filter { $0.problem != nil }.count
+        let changes = zip(files, rows).filter { $0.0.name != $0.1.name && $0.1.problem == nil }.count
+        let loading = metaState == .loading && rules.contains(where: \.needsMetadata)
+        summary.textColor = .secondaryLabelColor
+        if !comp.errors.isEmpty {
+            summary.stringValue = String(localized: "Fix the rules marked in red to rename")
+            summary.textColor = .systemRed
+        } else if conflicts > 0 {
             summary.stringValue = String(localized: "\(conflicts) conflicts: fix them to apply")
             summary.textColor = .systemRed
+        } else if loading {
+            summary.stringValue = String(localized: "Reading the files’ metadata…")
         } else {
-            summary.stringValue = String(localized: "\(changes) of \(inputs.count) will change")
-            summary.textColor = .secondaryLabelColor
+            let count = files.count
+            summary.stringValue = String(localized: "\(changes) of \(count) will change")
         }
-        apply.isEnabled = conflicts == 0 && changes > 0
+        apply.isEnabled = comp.errors.isEmpty && conflicts == 0 && changes > 0 && !loading
     }
-
-    @objc private func modeChanged() {
-        pages.selectTabViewItem(at: modes.selectedSegment)
-        refresh()
-    }
-
-    @objc private func changed() { refresh() }
-
-    func controlTextDidChange(_ obj: Notification) { refresh() }
 
     // MARK: table
 
-    func numberOfRows(in tableView: NSTableView) -> Int { inputs.count }
+    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard rows.indices.contains(row) else { return nil }
         let isNew = tableColumn?.identifier.rawValue == "new"
         let id = NSUserInterfaceItemIdentifier(isNew ? "new" : "old")
-        let cell = (tableView.makeView(withIdentifier: id, owner: nil) as? NSTextField) ?? {
-            let f = NSTextField(labelWithString: "")
-            f.identifier = id
-            f.lineBreakMode = .byTruncatingMiddle
-            return f
-        }()
-        let o = outcomes.indices.contains(row) ? outcomes[row] : nil
+        let cell = (tableView.makeView(withIdentifier: id, owner: nil) as? RenameRowCell) ?? RenameRowCell(identifier: id)
+        let file = files[row]
         if isNew {
-            if let e = o?.error {
-                cell.stringValue = e
-                cell.textColor = .systemRed
-            } else {
-                cell.stringValue = o?.name ?? ""
-                cell.textColor = o?.name == inputs[row].name ? .secondaryLabelColor : .labelColor
-            }
+            let r = rows[row]
+            cell.set(icon: nil, name: r.name, changed: r.name != file.name, problem: r.problem.map(Self.message))
         } else {
-            cell.stringValue = inputs[row].name
-            cell.textColor = .labelColor
+            cell.set(icon: NSWorkspace.shared.icon(forFile: urls[row].path), name: file.name, changed: true, problem: nil)
         }
         return cell
     }
@@ -249,6 +418,7 @@ final class BulkRenameSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     // MARK: finishing
 
     private func close() {
+        metaTask?.cancel()
         if let parent = panel.sheetParent { parent.endSheet(panel) } else { panel.orderOut(nil) }
         Self.open.removeAll { $0 === self }
     }
@@ -256,10 +426,8 @@ final class BulkRenameSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     @objc private func cancelled() { close() }
 
     @objc private func applied() {
-        let pairs = zip(inputs, outcomes).filter { $0.0.name != $0.1.name }.map { RenameStep(from: $0.0.name, to: $0.1.name) }
-        let steps = renamePlan(pairs: pairs)
-        let dir = self.dir
-        let op = FileOp.moves(steps.map { (from: dir.appendingPathComponent($0.from), to: dir.appendingPathComponent($0.to)) })
+        let pairs = zip(files, rows).filter { $0.0.name != $0.1.name }.map { (from: $0.0.name, to: $0.1.name) }
+        let op = Self.operation(pairs, in: dir)
         let names = pairs.map(\.to)
         let done = self.done
         close()
@@ -276,5 +444,53 @@ final class BulkRenameSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
                 }
             }
         }
+    }
+}
+
+/// A cell of the preview: an optional icon, the name, and what is wrong with it on the right.
+@MainActor
+private final class RenameRowCell: NSTableCellView {
+    private let name = NSTextField(labelWithString: "")
+    private let problem = NSTextField(labelWithString: "")
+    private let icon = NSImageView()
+    private let warning = NSImageView()
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        name.lineBreakMode = .byTruncatingMiddle
+        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        problem.font = .systemFont(ofSize: 11)
+        problem.textColor = .systemRed
+        problem.lineBreakMode = .byTruncatingTail
+        problem.setContentCompressionResistancePriority(.init(260), for: .horizontal)
+        warning.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)
+        warning.contentTintColor = .systemRed
+        let stack = NSStackView(views: [icon, warning, name, problem])
+        stack.orientation = .horizontal
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4), stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor), icon.widthAnchor.constraint(equalToConstant: 16), icon.heightAnchor.constraint(equalToConstant: 16),
+            warning.widthAnchor.constraint(equalToConstant: 14),
+        ])
+        textField = name
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// `changed`: false greys the name (the rules left it alone).
+    func set(icon image: NSImage?, name text: String, changed: Bool, problem message: String?) {
+        icon.image = image
+        icon.isHidden = image == nil
+        name.stringValue = text
+        name.textColor = message != nil ? .systemRed : changed ? .labelColor : .secondaryLabelColor
+        warning.isHidden = message == nil
+        problem.stringValue = message ?? ""
+        problem.isHidden = message == nil
+        toolTip = message
     }
 }

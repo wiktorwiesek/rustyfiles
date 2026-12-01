@@ -252,11 +252,18 @@ pub fn compute(items: &[RenameItem], spec: &RenameSpec) -> Vec<Result<String, Re
         })
         .collect();
 
+    flag_conflicts(&mut out, &spec.existing);
+    out
+}
+
+/// Marks the names two items would both get (`Duplicate`) and the ones a file already in the
+/// folder has (`Exists`); case is ignored, as on the volumes a Mac or a PC usually has.
+fn flag_conflicts(out: &mut [Result<String, RenameError>], existing: &[String]) {
     let mut count: HashMap<String, usize> = HashMap::new();
     for n in out.iter().flatten() {
         *count.entry(n.to_lowercase()).or_default() += 1;
     }
-    let existing: HashSet<String> = spec.existing.iter().map(|s| s.to_lowercase()).collect();
+    let existing: HashSet<String> = existing.iter().map(|s| s.to_lowercase()).collect();
     for r in out.iter_mut() {
         if let Ok(n) = r {
             let k = n.to_lowercase();
@@ -267,7 +274,16 @@ pub fn compute(items: &[RenameItem], spec: &RenameSpec) -> Vec<Result<String, Re
             }
         }
     }
-    out
+}
+
+/// What is wrong with names that are already worked out (the rule-based rename of the Mac app
+/// computes its own): `pairs` is (old name, new name) per item. A name that did not change is
+/// not judged on its characters (it is the file's own), but still counts for duplicates.
+pub fn check(pairs: &[(String, String)], existing: &[String]) -> Vec<Result<(), RenameError>> {
+    let mut out: Vec<Result<String, RenameError>> =
+        pairs.iter().map(|(old, new)| if old == new { Ok(new.clone()) } else { validate(new).map(|_| new.clone()) }).collect();
+    flag_conflicts(&mut out, existing);
+    out.into_iter().map(|r| r.map(|_| ())).collect()
 }
 
 /// One rename inside a single folder (names only).
@@ -558,6 +574,19 @@ mod tests {
         let mut s = pat("keep", 1, 1);
         s.existing = vec!["KEEP".into()];
         assert_eq!(compute(&items(&["a"]), &s)[0], Err(RenameError::Exists));
+    }
+
+    #[test]
+    fn check_judges_changed_names_and_counts_all_for_duplicates() {
+        let pairs = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        // "bad?.txt" is the file's own name: fine while it stays; "x" -> "y:z" is not
+        let r = check(&pairs(&[("bad?.txt", "bad?.txt"), ("x", "y:z"), ("m", "n")]), &[]);
+        assert_eq!(r, vec![Ok(()), Err(RenameError::InvalidChars), Ok(())]);
+        // an unchanged name another item takes is a duplicate for both
+        let r = check(&pairs(&[("a", "a"), ("b", "A")]), &[]);
+        assert_eq!(r, vec![Err(RenameError::Duplicate), Err(RenameError::Duplicate)]);
+        let r = check(&pairs(&[("a", "taken")]), &["Taken".to_string()]);
+        assert_eq!(r, vec![Err(RenameError::Exists)]);
     }
 
     #[test]
