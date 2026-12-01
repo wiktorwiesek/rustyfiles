@@ -738,6 +738,37 @@ enum SelfTest {
                   "a read-only subfolder that can't be emptied keeps its file in the source, and every file is somewhere")
             try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: ro.appendingPathComponent("ro").path)
 
+            // something added to the source after the copy was checked is never deleted (no checked copy of it)
+            let late = root.appendingPathComponent("latedir")
+            put(late.appendingPathComponent("a.txt"), "a")
+            put(late.appendingPathComponent("sub/b.txt"), "b")
+            Transfer.afterVerify = { _, _ in
+                put(late.appendingPathComponent("late.txt"), "late")
+                put(late.appendingPathComponent("sub/.DS_Store"), "ds")
+            }
+            Transfer.prompts = ScriptedPrompts(failure: { _ in FailureDecision(answer: .skip, all: true) })
+            sum = await perform(Transfer(.move, [late], into: volume))
+            Transfer.afterVerify = nil
+            there = volume.appendingPathComponent("latedir")
+            check(text(late.appendingPathComponent("late.txt")) == "late" && text(late.appendingPathComponent("sub/.DS_Store")) == "ds"
+                  && !has(late.appendingPathComponent("a.txt")) && !has(late.appendingPathComponent("sub/b.txt"))
+                  && text(there.appendingPathComponent("a.txt")) == "a" && text(there.appendingPathComponent("sub/b.txt")) == "b",
+                  "files added to the source after the copy was checked are not deleted, and the rest moves")
+            check(sum.skipped.map(\.url.lastPathComponent).sorted() == [".DS_Store", "late.txt"] && sum.failure == nil, "they are reported as still in the source")
+
+            // every file went but the folder will not (a locked empty subfolder): reported, and undone as a partial move
+            let stuck = root.appendingPathComponent("stuckdir")
+            put(stuck.appendingPathComponent("a.txt"), "a")
+            try? fm.createDirectory(at: stuck.appendingPathComponent("locked"), withIntermediateDirectories: true)
+            _ = chflags(stuck.appendingPathComponent("locked").path, UInt32(UF_IMMUTABLE))
+            sum = await perform(Transfer(.move, [stuck], into: volume))
+            there = volume.appendingPathComponent("stuckdir")
+            check(text(there.appendingPathComponent("a.txt")) == "a" && has(stuck.appendingPathComponent("locked")) && !has(stuck.appendingPathComponent("a.txt"))
+                  && sum.skipped.count == 1 && sum.skipped[0].url.lastPathComponent == "stuckdir", "a folder that cannot be removed after its files went is reported as left behind")
+            um.undo()
+            check(text(stuck.appendingPathComponent("a.txt")) == "a" && !has(there), "undo of that move puts the file back and takes the copy away")
+            _ = chflags(stuck.appendingPathComponent("locked").path, 0)
+
             // (the next ones on an APFS image: an exFAT disk reports a file's size late, and these compare sizes)
             _ = hdiutil(["detach", volume.path])
             let vol2 = root.appendingPathComponent("safeapfs")
