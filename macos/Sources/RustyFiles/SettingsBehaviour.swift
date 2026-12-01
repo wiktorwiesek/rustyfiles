@@ -139,6 +139,12 @@ extension AppSettings {
         set { store(newValue.rawValue, "confirmDelete") }
     }
 
+    /// Moving an app to the Trash first shows the files it left in the Library (App Deleter).
+    static var detectAppsOnDelete: Bool {
+        get { flag("detectAppsOnDelete", true) }
+        set { store(newValue, "detectAppsOnDelete") }
+    }
+
     static var warnExtensionChange: Bool {
         get { flag("warnExtensionChange", true) }
         set { store(newValue, "warnExtensionChange") }

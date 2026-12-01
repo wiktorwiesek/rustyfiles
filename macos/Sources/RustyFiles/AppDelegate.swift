@@ -100,6 +100,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 BulkRenameSheet.show(urls, over: self?.controllers.first?.window) { _ in }
             }
         }
+        // RF_DEMO_APPDELETER=<path to .app> (development): the App Deleter sheet for that app, over the first
+        // window; RF_DEMO_APPDELETER_LIBRARY=<folder> looks in that folder as ~/Library (and its "System" folder as
+        // /Library), RF_DEMO_APPDELETER_TEAM=<id> stands in for the app's team. Nothing is moved unless the sheet is used
+        if let app = ProcessInfo.processInfo.environment["RF_DEMO_APPDELETER"] {
+            let env = ProcessInfo.processInfo.environment
+            let roots = env["RF_DEMO_APPDELETER_LIBRARY"].map {
+                AppFinder.Roots(user: URL(fileURLWithPath: $0), system: URL(fileURLWithPath: $0).appendingPathComponent("System"))
+            } ?? .real
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                AppDeleter.review([URL(fileURLWithPath: app)], over: self?.controllers.first?.window, roots: roots, team: env["RF_DEMO_APPDELETER_TEAM"]) { _ in }
+            }
+        }
         // RF_DEMO_PALETTE=all|folders|tabs[:query] (development): the command palette, typed into
         if let spec = ProcessInfo.processInfo.environment["RF_DEMO_PALETTE"] {
             let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)

@@ -1244,10 +1244,16 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         guard !urls.isEmpty else { return }
         // in the Trash, "delete" is for good, asked first
         if TrashBin.contains(url) { return deleteImmediately(urls) }
-        if AppSettings.confirmDelete == .always, !Self.confirmTrash(urls) { return }
         // the row after the last one goes away keeps the cursor near where it was
         let next = (selectedRows.last ?? 0) + 1
         let after = folder.flatMap { f in next < Int(f.count()) ? f.item(row: UInt32(next))?.name : nil }
+        // apps get a sheet of their own, which also asks, so no second question
+        if AppSettings.detectAppsOnDelete, !AppDeleter.apps(in: urls).isEmpty {
+            return AppDeleter.review(urls, over: card.window) { [weak self] moved in
+                if moved { self?.reloadSelecting(after.map { [$0] } ?? []) }
+            }
+        }
+        if AppSettings.confirmDelete == .always, !Self.confirmTrash(urls) { return }
         run { try FileOps.trash(urls) } done: { [weak self] pairs in
             FileUndo.shared.record(.moves(pairs), title: String(localized: "Move to Trash"))
             self?.reloadSelecting(after.map { [$0] } ?? [])
@@ -1650,7 +1656,10 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         b.add(String(localized: "Copy"), "copy") { Clipboard.put([u], cut: false) }
         b.add(String(localized: "Copy path"), "clipboard-copy") { MenuActions.copyPaths([u]) }
         b.separator()
-        b.add(String(localized: "Move to Trash"), "trash") {
+        b.add(String(localized: "Move to Trash"), "trash") { [weak self] in
+            if AppSettings.detectAppsOnDelete, !AppDeleter.apps(in: [u]).isEmpty {
+                return AppDeleter.review([u], over: self?.card.window) { _ in }
+            }
             DispatchQueue.global(qos: .userInitiated).async {
                 let pairs = (try? FileOps.trash([u])) ?? []
                 DispatchQueue.main.async {
