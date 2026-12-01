@@ -24,6 +24,11 @@ final class StatusCenter {
         private(set) var total: UInt64 = 0
         private(set) var state: State = .running
         let cancel: (() -> Void)?
+        /// A command-line tool's card (DevTools.swift): what the card says while it runs, what
+        /// it printed so far, and how it ended.
+        var note: String?
+        private(set) var output: String?
+        var exitCode: Int32?
         /// Pauses (true) or resumes the work; nil: it can't be paused.
         var pause: ((Bool) -> Void)?
         private(set) var isPaused = false
@@ -40,6 +45,17 @@ final class StatusCenter {
             self.title = title
             self.folder = folder
             self.cancel = cancel
+        }
+
+        @MainActor func setOutput(_ text: String) {
+            guard text != output else { return }
+            output = text
+            StatusCenter.shared.changed()
+        }
+
+        /// The last line the tool printed, for the card's second line.
+        var lastOutputLine: String? {
+            output?.split(whereSeparator: \.isNewline).last.map { $0.trimmingCharacters(in: .whitespaces) }.flatMap { $0.isEmpty ? nil : $0 }
         }
 
         @MainActor func setPaused(_ on: Bool) {
@@ -278,6 +294,8 @@ final class StatusCardView: HoverView {
     private let button = IconButton(icon: "x", size: NSSize(width: 28, height: 28), iconSize: 14)
     /// Pause and resume, for work that can wait (copies and moves, issue 322).
     private let pauseButton = IconButton(icon: "pause", size: NSSize(width: 28, height: 28), iconSize: 14)
+    /// A tool's output in a window of its own.
+    private let outputButton = IconButton(icon: "scroll-text", size: NSSize(width: 28, height: 28), iconSize: 14)
 
     init(_ card: StatusCenter.Card) {
         self.card = card
@@ -291,12 +309,24 @@ final class StatusCardView: HoverView {
             self.needsLayout = true
             self.needsDisplay = true
         }
+        outputButton.tint = { $0.textSecondary }
+        outputButton.toolTip = String(localized: "Show the output")
+        outputButton.action = { [weak self] _ in
+            if let card = self?.card { ToolOutputWindow.show(card) }
+        }
         addSubview(button)
         addSubview(pauseButton)
+        addSubview(outputButton)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
+
+    /// The buttons at the right take room from the text: the output button, the pause button.
+    private var buttonsWidth: CGFloat {
+        let running = card.state == .running
+        return (running && card.pause != nil ? 74 : 44) + (card.output != nil ? 30 : 0)
+    }
 
     private func act() {
         switch card.state {
@@ -310,6 +340,8 @@ final class StatusCardView: HoverView {
         super.layout()
         button.frame = NSRect(x: bounds.width - 8 - 28, y: (bounds.height - 28) / 2, width: 28, height: 28)
         pauseButton.frame = button.frame.offsetBy(dx: -30, dy: 0)
+        outputButton.frame = button.isHidden ? button.frame : button.frame.offsetBy(dx: -30, dy: 0)
+        outputButton.isHidden = card.output == nil
         pauseButton.isHidden = card.state != .running || card.pause == nil
         pauseButton.icon = card.isPaused ? "play" : "pause"
         pauseButton.toolTip = card.isPaused ? String(localized: "Resume") : String(localized: "Pause")
@@ -333,7 +365,7 @@ final class StatusCardView: HoverView {
         path.fill()
         p.border.setStroke()
         path.stroke()
-        let textW = bounds.width - 12 - (card.state == .running && card.pause != nil ? 74 : 44)
+        let textW = bounds.width - 12 - buttonsWidth
         Draw.text(card.title, in: NSRect(x: 12, y: 8, width: textW, height: 20), font: Metrics.textSm, color: p.text)
         var first = "", second = ""
         var color = p.textSecondary
@@ -352,9 +384,16 @@ final class StatusCardView: HoverView {
                 if let left = card.remaining { parts.append(String(localized: "about \(StatusCenter.duration(left)) left")) }
                 second = parts.joined(separator: " · ")
                 if card.isPaused { second = String(localized: "Paused") }
+            } else if let note = card.note {
+                first = note
+                second = card.lastOutputLine ?? ""
             } else {
                 first = String(localized: "Waiting for the other device…")
             }
+        case .done where card.exitCode != nil:
+            let n = Int(card.exitCode ?? 0)
+            first = String(localized: "Done · exit code \(n)") + " · " + String(localized: "in \(StatusCenter.duration(card.elapsed))")
+            second = card.lastOutputLine ?? String(localized: "(no output)")
         case .done:
             first = card.total > 0 ? String(localized: "Done · \(formatSize(bytes: card.total))") : String(localized: "Done")
             let avg = card.averageSpeed.map { formatSize(bytes: UInt64($0)) + "/s" } ?? ""
@@ -365,6 +404,7 @@ final class StatusCardView: HoverView {
         case .failed(let message):
             first = message
             color = p.danger
+            if card.exitCode != nil { second = card.lastOutputLine ?? "" }
             if card.total > 0 { second = String(localized: "\(formatSize(bytes: card.done)) of \(formatSize(bytes: card.total)) had arrived") }
         }
         let y0: CGFloat = card.state == .running ? 42 : 32

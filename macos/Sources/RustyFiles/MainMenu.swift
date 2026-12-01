@@ -13,6 +13,7 @@ enum MainMenu {
         bar.addItem(submenu(editMenu()))
         bar.addItem(submenu(viewMenu()))
         bar.addItem(submenu(goMenu()))
+        bar.addItem(submenu(toolsMenu()))
         let window = windowMenu()
         bar.addItem(submenu(window))
         let help = NSMenu(title: String(localized: "Help"))
@@ -146,6 +147,28 @@ enum MainMenu {
         m.addItem(item(String(localized: "Recent Folders…"), #selector(W.showFolderHistory(_:)), "p"))
         m.addItem(item(String(localized: "Connect to Server…"), #selector(W.connectToServer(_:)), "k", [.command, .control]))
         m.addItem(item(String(localized: "Disk Usage"), #selector(W.showDiskUsage(_:)), "u", [.command, .option]))
+        return m
+    }
+
+    /// Compare, Git and the user's own command-line tools (Settings › Command-line tools). A tool
+    /// has its shortcut here; they share one action and tell themselves apart by `representedObject`.
+    private static func toolsMenu() -> NSMenu {
+        let m = NSMenu(title: String(localized: "Tools"))
+        m.addItem(item(String(localized: "Compare Files"), #selector(W.compareFiles(_:))))
+        m.addItem(.separator())
+        m.addItem(item(String(localized: "Stage in Git"), #selector(W.gitStageSelection(_:))))
+        m.addItem(item(String(localized: "Unstage in Git"), #selector(W.gitUnstageSelection(_:))))
+        m.addItem(item(String(localized: "Commit in Git…"), #selector(W.gitCommit(_:))))
+        m.addItem(.separator())
+        for tool in ToolStore.tools {
+            let combo = tool.shortcut.flatMap { $0.key.isEmpty ? nil : $0 }
+            let i = item(tool.name, #selector(W.runCommandTool(_:)), combo?.key ?? "", combo?.flags ?? [])
+            i.representedObject = tool.id
+            i.tag = ToolStore.menuTag
+            m.addItem(i)
+        }
+        if !ToolStore.tools.isEmpty { m.addItem(.separator()) }
+        m.addItem(item(String(localized: "Command-line Tools…"), #selector(W.openToolsSettings(_:))))
         return m
     }
 

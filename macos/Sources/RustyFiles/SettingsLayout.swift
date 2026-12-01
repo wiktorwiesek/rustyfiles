@@ -199,9 +199,9 @@ enum Grouping {
 enum GitStatus {
     /// nil when the folder is not in a Git work tree.
     static func read(_ dir: URL) -> [String: String]? {
-        guard GitRepo.repoRoot(dir) != nil, FileManager.default.isExecutableFile(atPath: "/usr/bin/git") else { return nil }
+        guard GitRepo.repoRoot(dir) != nil, let git = GitRepo.program else { return nil }
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        p.executableURL = git
         p.arguments = ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--", "."]
         p.currentDirectoryURL = dir
         let out = Pipe()
@@ -235,8 +235,9 @@ enum GitStatus {
     }
 
     private static func gitPrefix(_ dir: URL) -> String {
+        guard let git = GitRepo.program else { return "" }
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        p.executableURL = git
         p.arguments = ["rev-parse", "--show-prefix"]
         p.currentDirectoryURL = dir
         let out = Pipe()

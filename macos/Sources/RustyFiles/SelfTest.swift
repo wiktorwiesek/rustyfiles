@@ -6,7 +6,7 @@ import AppKit
 enum SelfTest {
     private static var failures = 0
 
-    private static func check(_ ok: Bool, _ what: String) {
+    static func check(_ ok: Bool, _ what: String) {
         print((ok ? "PASS " : "FAIL ") + what)
         if !ok { failures += 1 }
     }
@@ -41,6 +41,9 @@ enum SelfTest {
         try? fm.createDirectory(at: repo.appendingPathComponent("src/deep"), withIntermediateDirectories: true)
         check(GitRepo.repoRoot(repo.appendingPathComponent("src/deep"))?.standardizedFileURL.path == repo.standardizedFileURL.path,
               "a folder in a repository finds its root")
+
+        // 0a. Git staging and commits, file compare, and command-line tools (SelfTestDevTools.swift)
+        devToolsChecks(root)
 
         // 0b. a two-finger swipe as macOS 26 sends it: a .began with no movement, movement on
         // .changed, the end as .cancelled (issue 430); and a vertical scroll that is not one

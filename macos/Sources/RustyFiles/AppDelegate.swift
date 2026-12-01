@@ -35,8 +35,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 PropertiesWindow.show([URL(fileURLWithPath: parts[0])], page: parts.count > 1 ? Int(parts[1]) ?? 0 : 0)
             }
         }
+        // (RF_DEMO_MENU=pair: two items selected, for the Compare entry; =tools: the Tools menu of the menu bar)
         if let which = ProcessInfo.processInfo.environment["RF_DEMO_MENU"] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.controllers.first?.demoMenu(item: which == "item") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                if which == "tools" { return self?.controllers.first?.demoToolsMenu() ?? () }
+                self?.controllers.first?.demoMenu(item: which == "item" || which == "pair", rows: which == "pair" ? 2 : 1)
+            }
+        }
+        // RF_DEMO_COMMIT=<message> (development): the Commit sheet over the first window, which is in a Git repository
+        if let message = ProcessInfo.processInfo.environment["RF_DEMO_COMMIT"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.controllers.first?.list.showCommitSheet(message: message) }
+        }
+        // RF_DEMO_TOOLS=1|run|output (development): the example command-line tools added if there are none;
+        // run: the first one runs on the first two items of the folder and the Status Center opens;
+        // output: the same, with the output window
+        if let mode = ProcessInfo.processInfo.environment["RF_DEMO_TOOLS"] {
+            if ToolStore.tools.isEmpty { ToolStore.tools = ToolEditor.examples }
+            if mode == "run" || mode == "output" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                    guard let c = self?.controllers.first, let tool = ToolStore.tools.first else { return }
+                    c.list.table.selectRowIndexes([0, 1], byExtendingSelection: false)
+                    c.list.runTool(tool)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        if mode == "output", let card = StatusCenter.shared.cards.first { ToolOutputWindow.show(card) } else { c.toggleStatusCenter() }
+                    }
+                }
+            }
         }
         // RF_DEMO_LAYOUT (development): the Layout flyout open
         if ProcessInfo.processInfo.environment["RF_DEMO_LAYOUT"] != nil {
@@ -130,6 +154,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 wc.openSettings(nil)
                 let page = env.split(separator: ":").dropFirst().first.map(String.init) ?? ""
                 if let p = SettingsPage.allCases.first(where: { "\($0)" == page }) { wc.showSettingsPage(p) }
+                // RF_DEMO_SETTINGS_SEARCH=<text> (development): typed into the settings search
+                if let q = ProcessInfo.processInfo.environment["RF_DEMO_SETTINGS_SEARCH"] { wc.list.demoSettingsSearch(q) }
             } else if let env, env.hasPrefix("diskusage:") {
                 // RF_START=diskusage:<folder>
                 openWindow(at: BrowserTab.diskUsageURL(URL(fileURLWithPath: String(env.dropFirst("diskusage:".count)))))

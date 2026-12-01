@@ -253,7 +253,7 @@ extension SettingsContent {
                 control: .choice(
                     options: [("git", String(localized: "In Git repositories")), ("always", String(localized: "Always")), ("never", String(localized: "Never"))],
                     get: { AppSettings.editorMenu }, set: { AppSettings.editorMenu = $0 })),
-        ]
+        ] + compareAndGitRows()
     }
 
     static func advancedRows() -> [SettingsRow] {

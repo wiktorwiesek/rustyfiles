@@ -7,7 +7,7 @@ enum SettingsPage: CaseIterable {
     /// Marked "Experimental" in the page list, as on Windows.
     var isExperimental: Bool { self == .ferry }
 
-    case general, appearance, layout, files, fileTypes, actions, tags, ferry, addons, advanced, speed, organizer, about
+    case general, appearance, layout, files, fileTypes, actions, tools, tags, ferry, addons, advanced, speed, organizer, about
 
     var title: String {
         switch self {
@@ -18,6 +18,7 @@ enum SettingsPage: CaseIterable {
         case .tags: String(localized: "Tags")
         case .fileTypes: String(localized: "File types")
         case .actions: String(localized: "Keyboard shortcuts")
+        case .tools: String(localized: "Command-line tools")
         case .advanced: String(localized: "Advanced")
         case .speed: String(localized: "Speed test")
         case .organizer: String(localized: "File organizer")
@@ -36,6 +37,7 @@ enum SettingsPage: CaseIterable {
         case .tags: "tag"
         case .fileTypes: "file-type"
         case .actions: "keyboard"
+        case .tools: "square-terminal"
         case .advanced: "wrench"
         case .speed: "gauge"
         case .organizer: "wand-sparkles"
@@ -180,6 +182,8 @@ enum SettingsContent {
             return fileTypeRows()
         case .actions:
             return shortcutRows()
+        case .tools:
+            return toolRows()
         case .advanced:
             return advancedRows()
         case .speed:
@@ -953,6 +957,12 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
     /// Ferry's devices and state are rows of its page: the page is made again.
     @objc private func ferryChanged() {
         if page == .ferry || !query.isEmpty { rebuild() }
+    }
+
+    /// Development aid (RF_DEMO_SETTINGS_SEARCH): the search field typed into.
+    func demoSearch(_ text: String) {
+        search.stringValue = text
+        controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
     }
 
     func show(_ p: SettingsPage) {

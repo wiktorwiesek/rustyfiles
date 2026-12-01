@@ -466,6 +466,12 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             self.updateChrome()
         }
         l.onError = { [weak self] text in self?.showError(text) }
+        l.devPeer = { [weak self] in
+            guard let self, self.isDualPane else { return nil }
+            let other = right ? self.leftList : self.rightList
+            let local = other.archiveIsNil && other.url?.isFileURL == true
+            return DevPeer(folder: local ? other.url : nil, selection: local ? other.selectedURLs : [], selfIsRight: right)
+        }
         l.onReload = { names, rename in pane { $0.reload(selecting: names, rename: rename) }() }
         l.commandBar.filter.action = { _ in pane { $0.focusSearch(nil) }() }
     }
@@ -1188,10 +1194,25 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     }
 
     /// Development aid (RF_DEMO_MENU): opens the list's menu as a right-click would.
-    func demoMenu(item: Bool) {
-        if item { list.table.selectRowIndexes([0], byExtendingSelection: false) } else { list.table.deselectAll(nil) }
+    func demoMenu(item: Bool, rows: Int = 1) {
+        if item { list.table.selectRowIndexes(IndexSet(0..<rows), byExtendingSelection: false) } else { list.table.deselectAll(nil) }
         let menu = list.contextMenu()
         menu.popUp(positioning: nil, at: NSPoint(x: 300, y: item ? 20 : 200), in: list.table)
+    }
+
+    /// Development aid (RF_DEMO_MENU=tools): the Tools menu of the menu bar, opened like a context menu.
+    func demoToolsMenu() {
+        guard let tools = NSApp.mainMenu?.items.first(where: { $0.submenu?.title == String(localized: "Tools") })?.submenu,
+            let copy = tools.copy() as? NSMenu
+        else { return }
+        // in a dual pane: the first item of each pane
+        if isDualPane {
+            leftList.table.selectRowIndexes([0], byExtendingSelection: false)
+            rightList.table.selectRowIndexes([1], byExtendingSelection: false)
+        } else {
+            list.table.selectRowIndexes([0, 1], byExtendingSelection: false)
+        }
+        copy.popUp(positioning: nil, at: NSPoint(x: 300, y: 20), in: list.table)
     }
 
     func openSettings(page: SettingsPage) {
@@ -1333,7 +1354,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         case #selector(toggleSidebar(_:)):
             item.title = sidebarShown ? String(localized: "Hide Sidebar") : String(localized: "Show Sidebar")
             return true
-        default: return true
+        default: return devValidate(item) ?? true
         }
     }
 }

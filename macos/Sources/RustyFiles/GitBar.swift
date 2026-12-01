@@ -2,8 +2,8 @@ import AppKit
 
 /// Built-in Git (git_ui.rs, like Files): in a Git work tree the status bar shows the branch and
 /// how far it is ahead of / behind its upstream; a click offers Fetch, Pull, Push and Sync and
-/// the branches to switch to, or a new one. Everything runs `/usr/bin/git` off the main thread;
-/// network operations show in the Status Center.
+/// the branches to switch to, or a new one. Everything runs the git program (Settings › Advanced › Developer tools) off the main thread;
+/// network operations show in the Status Center. Staging and committing are in GitStage.swift.
 enum GitRepo {
     struct Info: Sendable, Equatable {
         let root: URL
@@ -11,22 +11,33 @@ enum GitRepo {
         let ahead: Int
         let behind: Int
         let hasUpstream: Bool
+        /// Files with changes staged for the next commit.
+        var staged = 0
     }
 
-    /// Runs git in `dir`; (exit status, output, error output).
-    static func run(_ args: [String], in dir: URL) -> (Int32, String, String) {
+    /// Runs git in `dir`; (exit status, output, error output). `input` goes to its standard
+    /// input (a commit message), else it reads nothing.
+    static func run(_ args: [String], in dir: URL, input: Data? = nil) -> (Int32, String, String) {
+        guard let git = program else { return (-1, "", "git could not be started") }
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        p.executableURL = git
         p.arguments = args
         p.currentDirectoryURL = dir
         // never a password prompt nobody can answer
         p.environment = ProcessInfo.processInfo.environment.merging(["GIT_TERMINAL_PROMPT": "0"]) { $1 }
-        let out = Pipe(), err = Pipe()
+        let out = Pipe(), err = Pipe(), inp = Pipe()
         p.standardOutput = out
         p.standardError = err
+        p.standardInput = input == nil ? FileHandle.nullDevice : inp
         guard (try? p.run()) != nil else { return (-1, "", "git could not be started") }
+        // the output is read while the input is written: a full pipe either way would stop both
+        let errBox = PipeReader(err.fileHandleForReading)
+        if let input {
+            inp.fileHandleForWriting.write(input)
+            try? inp.fileHandleForWriting.close()
+        }
         let o = out.fileHandleForReading.readDataToEndOfFile()
-        let e = err.fileHandleForReading.readDataToEndOfFile()
+        let e = errBox.finish()
         p.waitUntilExit()
         return (p.terminationStatus, String(decoding: o, as: UTF8.self), String(decoding: e, as: UTF8.self))
     }
@@ -50,13 +61,18 @@ enum GitRepo {
     }
 
     static func info(_ dir: URL) -> Info? {
-        guard dir.isFileURL, FileManager.default.isExecutableFile(atPath: "/usr/bin/git") else { return nil }
+        guard dir.isFileURL, program != nil else { return nil }
         // a quick look for a .git above, so folders outside any repository cost nothing
         guard let d = repoRoot(dir) else { return nil }
         let (st, out, _) = run(["status", "--porcelain=v2", "--branch", "--untracked-files=no"], in: dir)
         guard st == 0 else { return nil }
-        var branch = "", ahead = 0, behind = 0, upstream = false
+        var branch = "", ahead = 0, behind = 0, upstream = false, staged = 0
         for line in out.split(separator: "\n") {
+            // "1 XY …" an ordinary change, "2 XY …" a rename: X is the index's side
+            if line.hasPrefix("1 ") || line.hasPrefix("2 ") {
+                let xy = line.dropFirst(2).prefix(2)
+                if let x = xy.first, x != "." { staged += 1 }
+            }
             if line.hasPrefix("# branch.head ") { branch = String(line.dropFirst("# branch.head ".count)) }
             if line.hasPrefix("# branch.upstream ") { upstream = true }
             if line.hasPrefix("# branch.ab ") {
@@ -67,7 +83,7 @@ enum GitRepo {
             }
         }
         if branch == "(detached)" { branch = String(localized: "detached") }
-        return Info(root: d, branch: branch, ahead: ahead, behind: behind, hasUpstream: upstream)
+        return Info(root: d, branch: branch, ahead: ahead, behind: behind, hasUpstream: upstream, staged: staged)
     }
 
     static func branches(_ root: URL) -> [String] {
@@ -90,6 +106,13 @@ extension FileListController {
             self?.git(["pull", "--ff-only"], title: String(localized: "Sync"), in: root, network: true) {
                 self?.git(["push"], title: String(localized: "Sync"), in: root, network: true)
             }
+        }
+        b.separator()
+        let n = info.staged
+        b.add(String(localized: "Stage all changes"), "plus") { [weak self] in self?.gitStageAll(info) }
+        b.add(String(localized: "Unstage all"), "minus", enabled: n > 0) { [weak self] in self?.gitUnstageAll(info) }
+        b.add(n > 0 ? String(localized: "Commit… (\(n) staged)") : String(localized: "Commit…"), "git-commit-horizontal") { [weak self] in
+            self?.showCommitSheet()
         }
         b.separator()
         b.sub(String(localized: "Switch branch"), "git-branch") { m in
@@ -135,14 +158,20 @@ extension FileListController {
     }
 
     func git(_ args: [String], title: String, in root: URL, network: Bool, then: (() -> Void)? = nil) {
-        let job = network ? StatusCenter.shared.add(title: "Git: \(title) · \(root.lastPathComponent)", folder: nil, cancel: nil) : nil
+        gitJob(title: title, in: root, card: network, failure: String(localized: "git \(args.first ?? "") failed"), then: then) { GitRepo.run(args, in: root) }
+    }
+
+    /// The same for work of several git calls (staging, a commit): `work` runs off the main
+    /// thread; a card in the Status Center when `card`; a failure is shown as an alert.
+    func gitJob(title: String, in root: URL, card: Bool, failure: String, then: (() -> Void)? = nil, work: @escaping @Sendable () -> (Int32, String, String)) {
+        let job = card ? StatusCenter.shared.add(title: "Git: \(title) · \(root.lastPathComponent)", folder: nil, cancel: nil) : nil
         Task.detached(priority: .userInitiated) {
-            let (st, out, err) = GitRepo.run(args, in: root)
+            let (st, out, err) = work()
             await MainActor.run { [weak self] in
                 let text = (err.isEmpty ? out : err).trimmingCharacters(in: .whitespacesAndNewlines)
                 if let job { st == 0 ? job.succeed() : job.fail(text) }
                 if st != 0 {
-                    self?.onError?(text.isEmpty ? String(localized: "git \(args.first ?? "") failed") : text)
+                    self?.onError?(text.isEmpty ? failure : text)
                 } else {
                     then?()
                 }

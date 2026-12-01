@@ -111,6 +111,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     }
     var onChange: (() -> Void)?
     var onError: ((String) -> Void)?
+    /// The other pane of a dual pane (Compare, the tools' {other}); nil in a single pane.
+    var devPeer: (() -> DevPeer?)?
 
     /// Sizes worked out with "Calculate size", remembered across starts as on Windows
     /// (Application Support/rustyfiles/folder_sizes.json). A folder changed since (its own
@@ -673,6 +675,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         [previewPane, previewHandle, shelfPane].forEach { $0.isHidden = true }
         card.needsLayout = true
     }
+
+    func demoSettingsSearch(_ text: String) { settingsView?.demoSearch(text) }
 
     func showSettings(page: SettingsPage? = nil) {
         renaming = nil
@@ -1845,6 +1849,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         }
         b.sub(String(localized: "Tags"), "tag") { MenuActions.tagsMenu(urls, $0) }
         b.menu.addItem(FerryMenu.make(for: urls))
+        devMenuEntries(b, urls: urls)
         if singleDir, let u = urls.first {
             b.separator()
             b.add(String(localized: "Open in Terminal"), "square-terminal") { MenuActions.openInTerminal(u) }
@@ -1984,6 +1989,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
                 b.add(String(localized: "Download from a link…"), "download") { [weak self] in HyperDownload.askLink(into: dir, window: self?.card.window) }
             }
         }
+        devMenuEntries(b, urls: [])
         if let dir = url, dir.isFileURL {
             b.separator()
             b.add(String(localized: "Open in Terminal"), "square-terminal") { MenuActions.openInTerminal(dir) }
