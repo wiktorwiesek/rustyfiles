@@ -28,6 +28,8 @@ extension SelfTest {
             check(false, "this Mac has a git program")
             return
         }
+        // what "automatic" resolves to, whatever the user chose in Settings
+        let automatic = GitRepo.installedPrograms().first.map { URL(fileURLWithPath: $0.path) }
         print("INFO git program: \(program.path)")
         let repo = root.appendingPathComponent("stage-repo")
         try? fm.createDirectory(at: repo.appendingPathComponent("dir"), withIntermediateDirectories: true)
@@ -64,14 +66,14 @@ extension SelfTest {
         check(git(["log", "-1", "--format=%B"]).1.trimmingCharacters(in: .whitespacesAndNewlines) == message, "the commit message arrives exactly as typed")
         let tree = Set(git(["ls-tree", "-r", "--name-only", "HEAD"]).1.split(separator: "\n").map(String.init))
         check(tree == ["a b.txt", "$x.txt"], "the commit holds the checked files only (\(tree.sorted()))")
-        check(!staged().contains("s*r.txt") && fm.fileExists(atPath: repo.appendingPathComponent("s*r.txt").path), "the unchecked file is unstaged and still there")
+        check(staged() == ["s*r.txt"] && fm.fileExists(atPath: repo.appendingPathComponent("s*r.txt").path), "the unchecked file stays staged for the next commit (\(staged().sorted()))")
 
         // with a HEAD: unstage is restore --staged, which never touches the work tree
         try? "two".write(to: repo.appendingPathComponent("a b.txt"), atomically: true, encoding: .utf8)
         _ = GitRepo.stage([rel("a b.txt")], in: info.root)
-        check(staged() == ["a b.txt"], "a changed tracked file stages")
+        check(staged() == ["a b.txt", "s*r.txt"], "a changed tracked file stages")
         let u2 = GitRepo.unstage([rel("a b.txt")], in: info.root)
-        check(u2.0 == 0 && staged().isEmpty, "unstage after a commit works")
+        check(u2.0 == 0 && staged() == ["s*r.txt"], "unstage after a commit works")
         check((try? String(contentsOf: repo.appendingPathComponent("a b.txt"), encoding: .utf8)) == "two", "unstaging does not discard the edit")
 
         // amend: one commit still, new message, the newly staged file inside
@@ -84,17 +86,23 @@ extension SelfTest {
         // a commit that cannot be made says why (nothing staged)
         let c3 = GitRepo.commit(info.root, message: "Nothing", amend: false, leaveOut: [])
         check(c3.0 != 0 && !(c3.1 + c3.2).isEmpty, "a commit with nothing staged fails with git's own words")
+        gitCommitEdgeChecks(root)
 
         // the git program setting: a missing path falls back, a chosen one is the one used
         let key = "gitProgram"
+        // the user's own choice comes back when this is done
+        let chosenBefore = UserDefaults.standard.object(forKey: key)
+        defer {
+            if let chosenBefore { UserDefaults.standard.set(chosenBefore, forKey: key) } else { UserDefaults.standard.removeObject(forKey: key) }
+        }
         let fake = root.appendingPathComponent("fakegit")
         script(fake, "echo fake-git")
         UserDefaults.standard.set("/nonexistent/git", forKey: key)
-        check(GitRepo.program == program, "a git program that is gone falls back to the first found")
+        check(GitRepo.program == automatic, "a git program that is gone falls back to the first found")
         UserDefaults.standard.set(fake.path, forKey: key)
         check(GitRepo.run(["x"], in: root).1 == "fake-git\n", "the git program chosen in Settings is the one that runs")
         UserDefaults.standard.removeObject(forKey: key)
-        check(GitRepo.program == program, "back to automatic")
+        check(GitRepo.program == automatic, "back to automatic")
     }
 
     // MARK: Compare
@@ -165,7 +173,9 @@ extension SelfTest {
         let nasty = ["plain", "with space", "it's", "say \"hi\"", "$HOME", "`id`", "$(id)", "-n", "tab\there", "new\nline", "ünïcode ✓", "back\\slash", "{path}", "*", "~", "a;b|c&d"]
         func words(_ template: String, selection: [URL], other: URL? = nil) -> [String]? {
             let ctx = ToolContext(selection: selection, folder: scratch, other: other)
-            let r = ToolRunner.execute("echo RFBEGIN; printf '%s\\0' " + ToolCommand.expand(template, ctx), in: scratch)
+            var tool = ToolCommand.prepare("printf '%s\\0' " + template, ctx)
+            tool.script = "echo RFBEGIN; " + tool.script
+            let r = ToolRunner.execute(tool, in: scratch)
             guard r.status == 0, let mark = r.output.range(of: "RFBEGIN\n") else { return nil }
             return r.output[mark.upperBound...].split(separator: "\0", omittingEmptySubsequences: false).dropLast().map(String.init)
         }
@@ -182,10 +192,66 @@ extension SelfTest {
         check(words("\\{path\\}", selection: one) == ["{path}"], "tools: \\{path\\} is the text {path}, not the path")
         check(words("{folder}", selection: []) == [scratch.path] && words("{other}", selection: [], other: root) == [root.path], "tools: {folder} and {other}")
         let awk = ToolRunner.execute("echo hello world | awk '{print $2}'", in: scratch)
-        check(ToolCommand.expand("echo hello world | awk '{print $2}'", ToolContext(selection: [], folder: scratch)) == "echo hello world | awk '{print $2}'"
+        check(ToolCommand.rewrite("echo hello world | awk '{print $2}'") == "echo hello world | awk '{print $2}'"
               && awk.output.hasSuffix("world\n"), "tools: braces that are not placeholders stay as written")
         let sample = ToolContext(selection: [URL(fileURLWithPath: "/tmp/a b"), URL(fileURLWithPath: "/tmp/it's")], folder: scratch)
-        check(ToolCommand.expand("cat {paths} \"{folder}\"", sample) == "cat '/tmp/a b' '/tmp/it'\\''s' \"\(scratch.path)\"", "tools: the expanded text quotes each path with single quotes")
+        let prepared = ToolCommand.prepare("cat {paths} \"{folder}\" '{name}'", sample)
+        check(prepared.script == "cat \"$@\" \"${RF_FOLDER}\" ''\"${1:t}\"''" && prepared.arguments == ["/tmp/a b", "/tmp/it's"] && prepared.environment["RF_FOLDER"] == scratch.path,
+              "tools: the script holds references, the values travel as arguments and variables (\(prepared.script))")
+        check(!prepared.script.contains("/tmp/") && !prepared.script.contains("it's"), "tools: no value is written into the script text")
+
+        // injection: a name that is a command, in every place the shell would run one
+        let evil = scratch.appendingPathComponent("$(touch pwned1).txt")
+        let evil2 = scratch.appendingPathComponent("`touch pwned2`.txt")
+        let evil3 = scratch.appendingPathComponent("a\"; touch pwned3; \".txt")
+        for target in [evil, evil2, evil3] {
+            for template in ["echo \"$(basename \"{path}\")\"", "echo \"`basename \"{path}\"`\"", "echo $(basename {path})", "cat <<EOF\n{path}\nEOF", "echo '{name}' \"{names}\" \"x{path}y\""] {
+                let r = ToolRunner.execute(ToolCommand.prepare(template, ToolContext(selection: [target], folder: scratch)), in: scratch)
+                check(r.status == 0 && r.output.contains(target.lastPathComponent) || template.contains("<<EOF") && r.output.contains(target.path),
+                      "tools: `\(template.replacingOccurrences(of: "\n", with: "⏎"))` on “\(target.lastPathComponent)” prints the name (exit \(r.status))")
+            }
+        }
+        check(["pwned1", "pwned2", "pwned3"].allSatisfy { !fm.fileExists(atPath: scratch.appendingPathComponent($0).path) }, "tools: no file name ran as a command (nothing named pwned* was made)")
+
+        // Stop: the whole process group goes, a pipeline included; a Stop before the launch is kept
+        let handle = ToolHandle()
+        handle.grace = 1
+        var finished: (Int32, String)?
+        let stopStart = Date()
+        let runner = Thread {
+            finished = ToolRunner.execute(PreparedTool(script: "echo started; sleep 31 | cat; echo not-reached", arguments: [], environment: [:]), in: scratch, handle: handle)
+        }
+        runner.start()
+        Thread.sleep(forTimeInterval: 1)
+        handle.stop()
+        wait(10) { finished != nil }
+        check(finished != nil && Date().timeIntervalSince(stopStart) < 8, "tools: Stop ends a pipeline long before it would (\(Int(Date().timeIntervalSince(stopStart))) s)")
+        check(finished?.1.contains("started") == true && finished?.1.contains("not-reached") == false, "tools: what ran before Stop is kept, nothing after it ran")
+        Thread.sleep(forTimeInterval: 0.5)
+        check(ToolRunner.execute("pgrep -f 'sleep 31' || echo none", in: scratch).output.hasSuffix("none\n"), "tools: no `sleep 31` of the stopped pipeline is left")
+        let early = ToolHandle()
+        early.stop()
+        check(ToolRunner.execute(PreparedTool(script: "touch ran-after-early-stop", arguments: [], environment: [:]), in: scratch, handle: early).status == -1
+              && !fm.fileExists(atPath: scratch.appendingPathComponent("ran-after-early-stop").path), "tools: a Stop before the launch means it never starts")
+        let stubborn = ToolHandle()
+        stubborn.grace = 1
+        var stubbornResult: (Int32, String)?
+        let t0 = Date()
+        let stubbornRunner = Thread {
+            stubbornResult = ToolRunner.execute(PreparedTool(script: "trap '' TERM; sleep 32 & wait", arguments: [], environment: [:]), in: scratch, handle: stubborn)
+        }
+        stubbornRunner.start()
+        Thread.sleep(forTimeInterval: 1)
+        stubborn.stop()
+        wait(10) { stubbornResult != nil }
+        check(stubbornResult != nil && Date().timeIntervalSince(t0) < 8, "tools: a tool that ignores SIGTERM is killed after the grace period")
+        Thread.sleep(forTimeInterval: 0.5)
+        check(ToolRunner.execute("pgrep -f 'sleep 32' || echo none", in: scratch).output.hasSuffix("none\n"), "tools: its children went with it")
+        // a command left running in the background does not hold the card open
+        let bgStart = Date()
+        let bg = ToolRunner.execute("echo first; sleep 33 &", in: scratch)
+        check(bg.status == 0 && bg.output.contains("first") && Date().timeIntervalSince(bgStart) < 6, "tools: a trailing & does not hold the run (\(Int(Date().timeIntervalSince(bgStart))) s)")
+        _ = ToolRunner.execute("pkill -f 'sleep 33'; true", in: scratch)
 
         // what a tool needs
         let none = ToolContext(selection: [], folder: scratch, other: nil)
@@ -200,7 +266,7 @@ extension SelfTest {
         try? "hello".write(to: f1, atomically: true, encoding: .utf8)
         try? "abc".write(to: f2, atomically: true, encoding: .utf8)
         let ctx = ToolContext(selection: [f1, f2], folder: scratch, other: nil)
-        let wc = ToolRunner.execute(ToolCommand.expand("wc -c {names}", ctx), in: scratch)
+        let wc = ToolRunner.execute(ToolCommand.prepare("wc -c {names}", ctx), in: scratch)
         print("INFO `wc -c {names}` printed:\n" + wc.output.split(separator: "\n").map { "     " + $0 }.joined(separator: "\n"))
         let lines = wc.output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
         check(wc.status == 0 && lines.contains { $0.hasPrefix("5 ") && $0.hasSuffix("we ird 'one.txt") } && lines.contains { $0.hasPrefix("3 ") && $0.hasSuffix("$two \"x\".txt") },
@@ -215,10 +281,10 @@ extension SelfTest {
 
         // in Terminal: the script file does what the card route does
         let command = root.appendingPathComponent("terminal.command")
-        try? ToolRunner.terminalScript(ToolCommand.expand("wc -c {paths}", ctx) + "; false; exit 3", in: scratch).write(to: command, atomically: true, encoding: .utf8)
+        try? ToolRunner.terminalScript(ToolCommand.prepare("wc -c {paths}; echo \"$(basename {path})\"; false; exit 3", ctx), in: scratch).write(to: command, atomically: true, encoding: .utf8)
         try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: command.path)
         let viaScript = ToolRunner.execute(ToolCommand.quote(command.path), in: root)
-        check(viaScript.output.contains("8 total"), "tools: the Terminal script runs the command in the folder")
+        check(viaScript.output.contains("8 total") && viaScript.output.contains("we ird 'one.txt"), "tools: the Terminal script runs the command in the folder, with the same arguments")
         check(viaScript.output.contains("[exit code 3]") && viaScript.status == 3, "tools: the Terminal script says how the command ended and keeps its exit code (\(viaScript.status))")
 
         // the list, its shortcuts and the menu
@@ -236,4 +302,75 @@ extension SelfTest {
 
 private extension String {
     var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
+// MARK: Git edge cases
+
+extension SelfTest {
+    /// Renames, a commit a hook turns down, a file staged and deleted, "stage all".
+    fileprivate static func gitCommitEdgeChecks(_ root: URL) {
+        let fm = FileManager.default
+        let repo = root.appendingPathComponent("edge-repo")
+        try? fm.createDirectory(at: repo, withIntermediateDirectories: true)
+        func git(_ args: [String]) -> (Int32, String, String) { GitRepo.run(args, in: repo) }
+        func write(_ n: String, _ s: String) { try? s.write(to: repo.appendingPathComponent(n), atomically: true, encoding: .utf8) }
+        _ = git(["init", "-q", "-b", "main"])
+        for kv in [["user.name", "Self Test"], ["user.email", "selftest@example.invalid"], ["commit.gpgsign", "false"]] { _ = git(["config"] + kv) }
+        write("old.txt", "old text, long enough to be seen as a rename\nline two\nline three\n")
+        write("keep.txt", "keep")
+        _ = git(["add", "-A"])
+        check(git(["commit", "-qm", "first"]).0 == 0, "edge: the first commit")
+        func staged() -> [GitChange] { (GitRepo.changes(repo) ?? []).filter(\.isStaged) }
+        func head() -> Set<String> { Set(git(["ls-tree", "-r", "--name-only", "HEAD"]).1.split(separator: "\n").map(String.init)) }
+
+        // a rename: its old path is kept, and both are left out when it is unticked
+        _ = git(["mv", "old.txt", "new.txt"])
+        write("other.txt", "other")
+        _ = git(["add", "other.txt"])
+        let renamed = staged().first { $0.path == "new.txt" }
+        check(renamed?.origPath == "old.txt", "edge: a staged rename keeps its old path (\(renamed?.origPath ?? "nil"))")
+        let c1 = GitRepo.commit(repo, message: "Other only", amend: false, leaveOut: ["new.txt", "old.txt"])
+        check(c1.0 == 0 && head() == ["old.txt", "keep.txt", "other.txt"], "edge: an unticked rename stays out whole: old.txt is still in the commit (\(head().sorted()))")
+        let after = staged()
+        check(after.contains { $0.path == "new.txt" && $0.origPath == "old.txt" }, "edge: the unticked rename is still staged as a rename")
+        let c2 = GitRepo.commit(repo, message: "The rename", amend: false, leaveOut: [])
+        check(c2.0 == 0 && head() == ["new.txt", "keep.txt", "other.txt"], "edge: committed together, the rename is whole (\(head().sorted()))")
+
+        // a hook turns the commit down: the unticked file is still staged, as it was
+        write("a.txt", "a")
+        write("b.txt", "b")
+        _ = git(["add", "a.txt", "b.txt"])
+        let hook = repo.appendingPathComponent(".git/hooks/pre-commit")
+        script(hook, "echo 'no way' >&2; exit 1")
+        let c3 = GitRepo.commit(repo, message: "Rejected", amend: false, leaveOut: ["b.txt"])
+        check(c3.0 != 0 && c3.2.contains("no way"), "edge: a hook's refusal comes back as the error")
+        check(Set(staged().map(\.path)) == ["a.txt", "b.txt"], "edge: after a refused commit nothing was unstaged (\(staged().map(\.path).sorted()))")
+        try? fm.removeItem(at: hook)
+        let c4 = GitRepo.commit(repo, message: "A only", amend: false, leaveOut: ["b.txt"])
+        check(c4.0 == 0 && head().contains("a.txt") && !head().contains("b.txt") && staged().map(\.path) == ["b.txt"], "edge: without the hook: a is in, b waits staged")
+        check(!fm.fileExists(atPath: repo.appendingPathComponent(".git").path + "/rf-commit-index") && ((try? fm.contentsOfDirectory(atPath: repo.path + "/.git")) ?? []).allSatisfy { !$0.hasPrefix("rf-commit-index") }, "edge: the copy of the index is gone")
+
+        // staged, then deleted from disk: the index has the only copy, and a commit leaves it there
+        try? fm.removeItem(at: repo.appendingPathComponent("b.txt"))
+        let ad = (GitRepo.changes(repo) ?? []).first { $0.path == "b.txt" }
+        check(ad?.index == "A" && ad?.work == "D", "edge: a file staged and deleted reads as AD")
+        write("c.txt", "c")
+        _ = git(["add", "c.txt"])
+        let c5 = GitRepo.commit(repo, message: "C only", amend: false, leaveOut: ["b.txt"])
+        check(c5.0 == 0 && git(["ls-files", "--stage", "b.txt"]).1.contains("b.txt"), "edge: the staged copy of a deleted file survives a commit that leaves it out")
+
+        // stage all: tracked changes, never new files
+        write("keep.txt", "changed")
+        write("untracked.env", "SECRET=1")
+        let all = GitRepo.run(["add", "-u"], in: repo)
+        check(all.0 == 0 && staged().contains { $0.path == "keep.txt" } && !staged().contains { $0.path == "untracked.env" }
+              && git(["ls-files", "--others", "--exclude-standard"]).1.contains("untracked.env"), "edge: stage all takes the changed tracked file and leaves the new one alone")
+
+        // shortcuts: a key held by a tool is found
+        let combo = Shortcuts.Combo(key: "k", mods: NSEvent.ModifierFlags([.control, .option, .shift]).rawValue)
+        let saved = ToolStore.tools
+        ToolStore.tools = [CommandTool(name: "Holder", command: "ls", shortcut: combo)]
+        check(Shortcuts.toolHolding(combo)?.name == "Holder" && Shortcuts.toolHolding(Shortcuts.Combo(key: "k", mods: 0)) == nil, "shortcuts: a key a tool has is found when another command wants it")
+        ToolStore.tools = saved
+    }
 }

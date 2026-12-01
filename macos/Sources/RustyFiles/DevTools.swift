@@ -56,25 +56,27 @@ struct ToolContext {
     var other: URL?
 }
 
-/// Turns a tool's command line into the text the shell is given. Every value that goes in is
-/// quoted for the place it lands (plain, inside '…' or inside "…"), so a name with spaces,
-/// quotes, `$` or a line break stays one word and is never run as anything.
+/// A command line ready to run: the text for the shell, and the values it refers to.
+struct PreparedTool {
+    var script: String
+    /// The selected items' paths: the shell's positional arguments (`"$@"`, `"$1"`).
+    var arguments: [String]
+    var environment: [String: String]
+}
+
+/// Turns a tool's command line into a script and the values it uses. The values are never
+/// pasted into the script: `{path}` becomes `"${1}"`, `{paths}` becomes `"$@"` and so on, and
+/// the shell is handed the paths as arguments and the folders as variables. Whatever a name
+/// holds (spaces, quotes, `$(…)`, backticks, line breaks) is data the shell expands and never
+/// reads as commands, wherever the placeholder sits: in the user's own quotes, in `$(…)`,
+/// in a here-document.
 enum ToolCommand {
     static let selectionNames: Set<String> = ["paths", "path", "names", "name"]
     static let names = ["paths", "path", "names", "name", "folder", "other"]
 
-    /// POSIX single quotes: nothing inside is special but the quote itself.
+    /// POSIX single quotes: nothing inside is special but the quote itself. Used where text has
+    /// to be written into a script file (the Terminal route), never for the command line.
     static func quote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-
-    /// The same for inside "…", where \ " $ and ` are still special.
-    static func quoteInDouble(_ s: String) -> String {
-        var out = ""
-        for ch in s {
-            if "\\\"$`".contains(ch) { out.append("\\") }
-            out.append(ch)
-        }
-        return out
-    }
 
     private static func placeholder(_ c: [Character], at i: Int) -> (name: String, end: Int)? {
         guard c[i] == "{" else { return nil }
@@ -85,10 +87,27 @@ enum ToolCommand {
         return names.contains(name) ? (name, j + 1) : nil
     }
 
-    /// Replaces each known placeholder with its quoted values (`value` gives them raw); text
-    /// that is not a known placeholder (`{print $1}` in awk) stays as written, and a placeholder
-    /// with its braces escaped (`\{path\}`) is left as that text.
-    static func rewrite(_ template: String, _ value: (String) -> [String]) -> String {
+    /// The shell's reference to a placeholder's value. `inQuotes`: the user's own double quotes
+    /// are already round it, so it carries none. (zsh: `${@:t}` is each argument's last component.)
+    private static func reference(_ name: String, inQuotes: Bool) -> String {
+        let body: String
+        switch name {
+        case "paths": body = "$@"
+        case "path": body = "${1}"
+        case "names": body = "${@:t}"
+        case "name": body = "${1:t}"
+        case "folder": body = "${RF_FOLDER}"
+        default: body = "${RF_OTHER}"
+        }
+        return inQuotes ? body : "\"" + body + "\""
+    }
+
+    /// Replaces each known placeholder with its reference; `used` is told which ones. Text that
+    /// is not a known placeholder (`{print $1}` in awk) stays as written, and a placeholder with
+    /// its braces escaped (`\{path\}`) is left as that text. The quotes the user wrote are
+    /// followed so that a placeholder inside them still comes out as one word; where this
+    /// misreads a tangle of nested quotes, the reference is still a variable, never the value.
+    static func rewrite(_ template: String, used: (String) -> Void = { _ in }) -> String {
         enum Quoting { case none, single, double }
         var quoting = Quoting.none
         var out = ""
@@ -109,7 +128,8 @@ enum ToolCommand {
                 } else if ch == "\"" {
                     quoting = .double
                 } else if let p = placeholder(c, at: i) {
-                    out += value(p.name).map(quote).joined(separator: " ")
+                    used(p.name)
+                    out += reference(p.name, inQuotes: false)
                     i = p.end
                     continue
                 }
@@ -117,8 +137,9 @@ enum ToolCommand {
                 if ch == "'" {
                     quoting = .none
                 } else if let p = placeholder(c, at: i) {
-                    // out of the quotes, the quoted values, back in
-                    out += "'" + value(p.name).map(quote).joined(separator: " ") + "'"
+                    // out of the quotes, the reference, back in
+                    used(p.name)
+                    out += "'" + reference(p.name, inQuotes: false) + "'"
                     i = p.end
                     continue
                 }
@@ -132,7 +153,8 @@ enum ToolCommand {
                 if ch == "\"" {
                     quoting = .none
                 } else if let p = placeholder(c, at: i) {
-                    out += value(p.name).map(quoteInDouble).joined(separator: " ")
+                    used(p.name)
+                    out += reference(p.name, inQuotes: true)
                     i = p.end
                     continue
                 }
@@ -143,26 +165,16 @@ enum ToolCommand {
         return out
     }
 
-    static func expand(_ template: String, _ ctx: ToolContext) -> String {
-        rewrite(template) { name in
-            switch name {
-            case "paths": ctx.selection.map(\.path)
-            case "path": ctx.selection.first.map { [$0.path] } ?? []
-            case "names": ctx.selection.map(\.lastPathComponent)
-            case "name": ctx.selection.first.map { [$0.lastPathComponent] } ?? []
-            case "folder": [ctx.folder.path]
-            default: ctx.other.map { [$0.path] } ?? []
-            }
-        }
+    static func prepare(_ template: String, _ ctx: ToolContext) -> PreparedTool {
+        var env = ["RF_FOLDER": ctx.folder.path]
+        if let other = ctx.other { env["RF_OTHER"] = other.path }
+        return PreparedTool(script: rewrite(template), arguments: ctx.selection.map(\.path), environment: env)
     }
 
     /// The placeholders a command line uses.
     static func used(_ template: String) -> Set<String> {
         var found = Set<String>()
-        _ = rewrite(template) { name in
-            found.insert(name)
-            return []
-        }
+        _ = rewrite(template) { found.insert($0) }
         return found
     }
 }
@@ -206,23 +218,37 @@ private final class OutputSink: @unchecked Sendable {
     }
 }
 
-/// The running process, so that the card's Stop can end it.
-private final class ProcessBox: @unchecked Sendable {
+/// A running tool, so that the card's Stop can end all of it. The shell runs as the leader of a
+/// process group of its own; Stop signals the group (a pipeline, a subshell, whatever it started),
+/// first politely, then for good after a grace period. A Stop before the launch is remembered.
+final class ToolHandle: @unchecked Sendable {
     private let lock = NSLock()
-    private var process: Process?
+    private var pgid: pid_t = 0
     private(set) var stopped = false
+    /// Seconds between SIGTERM and SIGKILL.
+    var grace: Double = 3
 
-    func set(_ p: Process) {
+    /// The shell has started as group leader `pid`. A Stop that came first ends it at once.
+    func started(_ pid: pid_t) {
         lock.lock()
-        process = p
+        pgid = pid
+        let already = stopped
         lock.unlock()
+        if already { kill(-pid, SIGKILL) }
     }
 
     func stop() {
         lock.lock()
+        let first = !stopped
         stopped = true
-        process?.terminate()
+        let group = pgid
         lock.unlock()
+        guard first, group > 0 else { return }
+        kill(-group, SIGTERM)
+        DispatchQueue.global().asyncAfter(deadline: .now() + grace) {
+            // whatever is left of the group (an unreaped group keeps its id, so this is the same group)
+            if kill(-group, 0) == 0 { kill(-group, SIGKILL) }
+        }
     }
 }
 
@@ -232,69 +258,123 @@ enum ToolRunner {
     /// own PATH are there although the app was started from the Dock.
     nonisolated private static let shell = "/bin/zsh"
 
-    nonisolated private static func environment() -> [String: String] {
+    nonisolated private static func environment(_ extra: [String: String]) -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
         env["TERM"] = "dumb"
-        return env
+        return env.merging(extra) { $1 }
     }
 
-    /// Runs `script` in `cwd` and waits; (exit status, what it printed, both streams in order).
-    /// `progress` gets the output so far while it runs, at most five times a second.
-    nonisolated static func execute(_ script: String, in cwd: URL, progress: (@Sendable (String) -> Void)? = nil) -> (status: Int32, output: String) {
-        execute(script, in: cwd, box: ProcessBox(), progress: progress)
+    /// Runs a prepared tool in `cwd` and waits; (exit status, what it printed, both streams in
+    /// order). `progress` gets the output so far while it runs, at most five times a second.
+    nonisolated static func execute(_ tool: PreparedTool, in cwd: URL, progress: (@Sendable (String) -> Void)? = nil) -> (status: Int32, output: String) {
+        execute(tool, in: cwd, handle: ToolHandle(), progress: progress)
     }
 
-    nonisolated fileprivate static func execute(_ script: String, in cwd: URL, box: ProcessBox, progress: (@Sendable (String) -> Void)?) -> (status: Int32, output: String) {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: shell)
-        p.arguments = ["-l", "-c", script]
-        p.currentDirectoryURL = cwd
-        p.environment = environment()
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = pipe
-        // a tool that waits for input gets the end of the input, not a hang
-        p.standardInput = FileHandle.nullDevice
-        do { try p.run() } catch { return (-1, error.localizedDescription) }
-        box.set(p)
+    /// The same for a bare script: no arguments, no variables.
+    nonisolated static func execute(_ script: String, in cwd: URL) -> (status: Int32, output: String) {
+        execute(PreparedTool(script: script, arguments: [], environment: [:]), in: cwd)
+    }
+
+    /// posix_spawn rather than Process: it can make the shell a group leader (POSIX_SPAWN_SETPGROUP),
+    /// which Process cannot. The tool's standard output and error are one pipe, its input is
+    /// /dev/null. Reading ends when the shell has ended and the pipe is empty, so a command left
+    /// running in the background (`… &`) does not hold the card open.
+    nonisolated static func execute(_ tool: PreparedTool, in cwd: URL, handle: ToolHandle, progress: (@Sendable (String) -> Void)? = nil) -> (status: Int32, output: String) {
+        if handle.stopped { return (-1, "") }
+        var fds: [Int32] = [0, 0]
+        guard pipe(&fds) == 0 else { return (-1, "pipe failed") }
+        let (readEnd, writeEnd) = (fds[0], fds[1])
+        var actions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&actions)
+        posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
+        posix_spawn_file_actions_adddup2(&actions, writeEnd, 1)
+        posix_spawn_file_actions_adddup2(&actions, writeEnd, 2)
+        posix_spawn_file_actions_addclose(&actions, readEnd)
+        posix_spawn_file_actions_addclose(&actions, writeEnd)
+        posix_spawn_file_actions_addchdir_np(&actions, cwd.path)
+        var attr: posix_spawnattr_t?
+        posix_spawnattr_init(&attr)
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
+        posix_spawnattr_setpgroup(&attr, 0)
+        var defaults = sigset_t(), mask = sigset_t()
+        sigfillset(&defaults)
+        sigemptyset(&mask)
+        posix_spawnattr_setsigdefault(&attr, &defaults)
+        posix_spawnattr_setsigmask(&attr, &mask)
+        defer {
+            posix_spawn_file_actions_destroy(&actions)
+            posix_spawnattr_destroy(&attr)
+        }
+
+        // argv: zsh -l -c <script> zsh <paths…>  ($0 is "zsh", the paths are $1…)
+        let argv: [UnsafeMutablePointer<CChar>?] = (["zsh", "-l", "-c", tool.script, "zsh"] + tool.arguments).map { strdup($0) } + [nil]
+        let envp: [UnsafeMutablePointer<CChar>?] = environment(tool.environment).map { strdup("\($0.key)=\($0.value)") } + [nil]
+        defer {
+            argv.forEach { free($0) }
+            envp.forEach { free($0) }
+        }
+        var pid: pid_t = 0
+        let rc = posix_spawn(&pid, shell, &actions, &attr, argv, envp)
+        close(writeEnd)
+        guard rc == 0 else {
+            close(readEnd)
+            return (-1, String(cString: strerror(rc)))
+        }
+        handle.started(pid)
+
         let sink = OutputSink()
         var last = Date.distantPast
-        while true {
-            let chunk = (try? pipe.fileHandleForReading.read(upToCount: 16 * 1024)) ?? Data()
-            if chunk.isEmpty { break }
-            sink.append(chunk)
+        var status: Int32 = 0
+        var ended = false
+        var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+        func drain(wait: Int32) -> Bool {
+            var p = pollfd(fd: readEnd, events: Int16(POLLIN), revents: 0)
+            guard poll(&p, 1, wait) > 0, p.revents & Int16(POLLIN | POLLHUP) != 0 else { return false }
+            let n = read(readEnd, &buffer, buffer.count)
+            guard n > 0 else { return false }
+            sink.append(Data(buffer[0..<n]))
             if let progress, Date().timeIntervalSince(last) > 0.2 {
                 last = Date()
                 progress(sink.text)
             }
+            return true
         }
-        p.waitUntilExit()
-        return (p.terminationStatus, sink.text)
+        while !ended {
+            _ = drain(wait: 100)
+            if waitpid(pid, &status, WNOHANG) == pid { ended = true }
+        }
+        // what the shell wrote last
+        while drain(wait: 0) {}
+        close(readEnd)
+        // a stopped tool leaves nothing of its group behind
+        if handle.stopped { kill(-pid, SIGKILL) }
+        let code: Int32 = (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f)
+        return (code, sink.text)
     }
 
     /// Runs the tool on what is selected, as the tool says: a card in the Status Center with
     /// the output and the exit code, or the command in the terminal chosen in Settings.
     static func run(_ tool: CommandTool, _ ctx: ToolContext, onError: @escaping (String) -> Void) {
         guard tool.runnable(in: ctx) else { return }
-        let script = ToolCommand.expand(tool.command, ctx)
+        let prepared = ToolCommand.prepare(tool.command, ctx)
         let cwd = ctx.folder
         switch tool.output {
         case .terminal:
-            do { try openInTerminal(script, in: cwd) } catch { onError(error.localizedDescription) }
+            do { try openInTerminal(prepared, in: cwd) } catch { onError(error.localizedDescription) }
         case .card:
-            let box = ProcessBox()
+            let handle = ToolHandle()
             let name = tool.name
-            let card = StatusCenter.shared.add(title: String(localized: "Tool: \(name)"), folder: cwd, cancel: { box.stop() })
+            let card = StatusCenter.shared.add(title: String(localized: "Tool: \(name)"), folder: cwd, cancel: { handle.stop() })
             card.note = String(localized: "Running…")
             Task.detached(priority: .userInitiated) {
-                let result = execute(script, in: cwd, box: box) { text in
+                let result = execute(prepared, in: cwd, handle: handle) { text in
                     DispatchQueue.main.async { MainActor.assumeIsolated { card.setOutput(text) } }
                 }
                 await MainActor.run {
                     card.setOutput(result.output)
                     card.exitCode = result.status
-                    if box.stopped {
+                    if handle.stopped {
                         card.cancelled()
                     } else if result.status == 0 {
                         card.succeed()
@@ -308,15 +388,21 @@ enum ToolRunner {
         }
     }
 
-    /// The file's text: go to the folder, run the command (in a subshell, so an `exit` in it
-    /// still lets the script say how it ended), say how it ended.
-    nonisolated static func terminalScript(_ script: String, in cwd: URL) -> String {
+    /// The file's text: the values as the shell's own arguments and variables (written with
+    /// single quotes, here the only place a value is written into text), go to the folder, run
+    /// the command in a subshell (so an `exit` in it still lets the script say how it ended),
+    /// say how it ended.
+    nonisolated static func terminalScript(_ tool: PreparedTool, in cwd: URL) -> String {
         let ended = String(localized: "exit code")
+        let exports = tool.environment.sorted { $0.key < $1.key }.map { "export \($0.key)=\(ToolCommand.quote($0.value))" }.joined(separator: "\n")
+        let arguments = (["set", "--"] + tool.arguments.map(ToolCommand.quote)).joined(separator: " ")
         return """
             #!/bin/zsh -l
             cd \(ToolCommand.quote(cwd.path)) || exit 1
+            \(exports)
+            \(arguments)
             (
-            \(script)
+            \(tool.script)
             )
             rf_status=$?
             printf '\\n[%s %d]\\n' \(ToolCommand.quote(ended)) "$rf_status"
@@ -325,9 +411,8 @@ enum ToolRunner {
             """
     }
 
-    /// A script file the terminal runs: the folder, the command, then the exit code so the
-    /// window still says how it ended. (Terminal and iTerm2 run a .command file as it opens.)
-    static func openInTerminal(_ script: String, in cwd: URL) throws {
+    /// A script file the terminal runs. (Terminal and iTerm2 run a .command file as it opens.)
+    static func openInTerminal(_ tool: PreparedTool, in cwd: URL) throws {
         guard let terminal = Terminals.app() else { throw FileOps.Failure(message: String(localized: "No terminal was found.")) }
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rustyfiles-tools", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -337,7 +422,7 @@ enum ToolRunner {
             if date.timeIntervalSinceNow < -86_400 { try? FileManager.default.removeItem(at: old) }
         }
         let file = dir.appendingPathComponent(UUID().uuidString + ".command")
-        try terminalScript(script, in: cwd).write(to: file, atomically: true, encoding: .utf8)
+        try terminalScript(tool, in: cwd).write(to: file, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
         NSWorkspace.shared.open([file], withApplicationAt: terminal, configuration: NSWorkspace.OpenConfiguration())
     }

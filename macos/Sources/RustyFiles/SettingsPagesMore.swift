@@ -265,10 +265,25 @@ enum Shortcuts {
             overrides = o
             return
         }
+        // a command-line tool has these keys (the menu commands above do not list tools)
+        if let tool = toolHolding(combo) {
+            let a = NSAlert()
+            a.messageText = String(localized: "Same shortcut: \(tool.name)")
+            a.informativeText = String(localized: "\(combo.label) is already “\(tool.name)”. Use it here and take it from there?")
+            a.addButton(withTitle: String(localized: "Use it here"))
+            a.addButton(withTitle: String(localized: "Cancel"))
+            guard a.runModal() == .alertFirstButtonReturn else { return }
+            var all = ToolStore.tools
+            for i in all.indices where all[i].shortcut == combo { all[i].shortcut = nil }
+            ToolStore.tools = all
+        }
         var o = overrides
         o[selector] = combo
         overrides = o
     }
+
+    /// The command-line tool that has `combo` as its shortcut.
+    static func toolHolding(_ combo: Combo) -> CommandTool? { ToolStore.tools.first { $0.shortcut == combo } }
 
     static func clear(_ selector: String) {
         var o = overrides

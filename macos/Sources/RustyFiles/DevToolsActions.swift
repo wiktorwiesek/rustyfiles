@@ -71,7 +71,7 @@ extension FileListController {
         if let info = status.git {
             b.sub(String(localized: "Git"), "git-branch") { m in
                 if urls.isEmpty {
-                    m.add(String(localized: "Stage all changes"), "plus") { [weak self] in self?.gitStageAll(info) }
+                    m.add(String(localized: "Stage all tracked changes"), "plus") { [weak self] in self?.gitStageAll(info) }
                     m.add(String(localized: "Unstage all"), "minus", enabled: info.staged > 0) { [weak self] in self?.gitUnstageAll(info) }
                 } else {
                     m.add(String(localized: "Stage"), "plus") { [weak self] in self?.gitStage(urls, in: info) }

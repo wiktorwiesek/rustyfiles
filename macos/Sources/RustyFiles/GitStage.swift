@@ -1,8 +1,9 @@
 import AppKit
 
 /// Stage, unstage and commit (ForkLift's "add, commit, push and pull"): the other half of the
-/// Git bar. Pull and Push are in GitBar.swift. Nothing here ever discards work: unstaging only
-/// touches the index, and there is no reset --hard and no checkout of files.
+/// Git bar. Pull and Push are in GitBar.swift. Nothing here discards work silently: unstaging only
+/// touches the index (and asks first when the index holds the only copy of a file), a commit
+/// leaves unchecked files staged, and there is no reset --hard and no checkout of files.
 
 // MARK: - the git program
 
@@ -66,6 +67,8 @@ final class PipeReader: @unchecked Sendable {
 /// (X) and in the work tree (Y).
 struct GitChange: Sendable, Equatable {
     let path: String
+    /// Where a renamed or copied file was before: git stages the removal of that path too.
+    var origPath: String?
     let index: Character
     let work: Character
 
@@ -97,8 +100,12 @@ extension GitRepo {
             guard f.count > 3 else { continue }
             let chars = Array(f.prefix(2))
             // a rename or copy carries the old path in the next field
-            if chars[0] == "R" || chars[0] == "C" || chars[1] == "R" || chars[1] == "C" { i += 1 }
-            result.append(GitChange(path: String(f.dropFirst(3)), index: chars[0], work: chars[1]))
+            var orig: String?
+            if chars[0] == "R" || chars[0] == "C" || chars[1] == "R" || chars[1] == "C" {
+                if i < fields.count { orig = fields[i] }
+                i += 1
+            }
+            result.append(GitChange(path: String(f.dropFirst(3)), origPath: orig, index: chars[0], work: chars[1]))
         }
         return result
     }
@@ -131,22 +138,36 @@ extension GitRepo {
 
     /// Takes the paths out of the index; the files themselves are not touched. In a repository
     /// with no commit yet there is no HEAD to restore from, and the entries are dropped instead.
-    static func unstage(_ paths: [String], in root: URL) -> (Int32, String, String) {
+    static func unstage(_ paths: [String], in root: URL, env: [String: String] = [:]) -> (Int32, String, String) {
         if run(["rev-parse", "--verify", "-q", "HEAD"], in: root).0 == 0 {
-            return run(["--literal-pathspecs", "restore", "--staged", "--"] + paths, in: root)
+            return run(["--literal-pathspecs", "restore", "--staged", "--"] + paths, in: root, env: env)
         }
-        return run(["--literal-pathspecs", "rm", "--cached", "-r", "-q", "--ignore-unmatch", "--"] + paths, in: root)
+        return run(["--literal-pathspecs", "rm", "--cached", "-r", "-q", "--ignore-unmatch", "--"] + paths, in: root, env: env)
     }
 
     /// Commits what is staged, with `message` (through standard input: no editor, no quoting).
-    /// `leaveOut` are staged paths the user unchecked: they are unstaged first, so they stay out.
+    /// `leaveOut` are staged paths the user unchecked. They are taken out of a copy of the index
+    /// that the commit is made from, so the real index is never touched: whatever happens to the
+    /// commit (a hook turns it down), the unchecked files are still staged, even one staged and
+    /// then deleted from disk, whose staged content is nowhere else.
     static func commit(_ root: URL, message: String, amend: Bool, leaveOut: [String]) -> (Int32, String, String) {
+        var env: [String: String] = [:]
+        var copy: String?
+        defer { if let copy { try? FileManager.default.removeItem(atPath: copy) } }
         if !leaveOut.isEmpty {
-            let r = unstage(leaveOut, in: root)
+            let dir = run(["rev-parse", "--absolute-git-dir"], in: root)
+            guard dir.0 == 0 else { return dir }
+            // next to the real index: a split index finds its shared part by a relative name
+            let gitDir = dir.1.trimmingCharacters(in: .whitespacesAndNewlines)
+            let path = gitDir + "/rf-commit-index-" + UUID().uuidString
+            do { try FileManager.default.copyItem(atPath: gitDir + "/index", toPath: path) } catch { return (-1, "", error.localizedDescription) }
+            copy = path
+            env = ["GIT_INDEX_FILE": path]
+            let r = unstage(leaveOut, in: root, env: env)
             if r.0 != 0 { return r }
         }
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
-        return run(["commit", "-F", "-"] + (amend ? ["--amend"] : []), in: root, input: Data(text.utf8))
+        return run(["commit", "-F", "-"] + (amend ? ["--amend"] : []), in: root, input: Data(text.utf8), env: env)
     }
 }
 
@@ -164,22 +185,44 @@ extension FileListController {
     func gitUnstage(_ urls: [URL], in info: GitRepo.Info) {
         let paths = urls.compactMap { GitRepo.relativePath($0, in: info.root) }
         guard !paths.isEmpty else { return }
-        let root = info.root
-        gitJob(title: String(localized: "Unstage"), in: root, card: false, failure: String(localized: "git restore failed")) { GitRepo.unstage(paths, in: root) }
+        unstage(paths, title: String(localized: "Unstage"), in: info.root)
+    }
+
+    /// Unstages `paths` (relative to the root). A file staged and then deleted from disk (git
+    /// status AD, MD) has its only copy in the index: that is asked about first.
+    private func unstage(_ paths: [String], title: String, in root: URL) {
+        Task.detached(priority: .userInitiated) {
+            let lone = (GitRepo.changes(root) ?? []).filter { c in
+                c.work == "D" && "AMRC".contains(c.index) && paths.contains { $0 == "." || $0 == c.path || c.path.hasPrefix($0 + "/") }
+            }.map(\.path)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if !lone.isEmpty {
+                    let alert = NSAlert()
+                    alert.messageText = String(localized: "Unstaging would lose the only copy")
+                    alert.informativeText = String(localized: "These files were staged and then deleted from disk, so the staged version exists only in Git’s index:") + "\n\n"
+                        + lone.prefix(8).joined(separator: "\n") + (lone.count > 8 ? "\n…" : "")
+                    alert.alertStyle = .warning
+                    alert.addButton(withTitle: String(localized: "Cancel"))
+                    alert.addButton(withTitle: String(localized: "Unstage anyway"))
+                    guard alert.runModal() == .alertSecondButtonReturn else { return }
+                }
+                self.gitJob(title: title, in: root, card: false, failure: String(localized: "git restore failed")) { GitRepo.unstage(paths, in: root) }
+            }
+        }
     }
 
     func gitStageAll(_ info: GitRepo.Info) {
         let root = info.root
-        gitJob(title: String(localized: "Stage all changes"), in: root, card: false, failure: String(localized: "git add failed")) {
-            GitRepo.run(["add", "-A"], in: root)
+        // -u: what git already tracks. New files are never swept in (.env, build output): the
+        // bar and the lists do not show untracked files, so they are staged one by one
+        gitJob(title: String(localized: "Stage all tracked changes"), in: root, card: false, failure: String(localized: "git add failed")) {
+            GitRepo.run(["add", "-u"], in: root)
         }
     }
 
     func gitUnstageAll(_ info: GitRepo.Info) {
-        let root = info.root
-        gitJob(title: String(localized: "Unstage all"), in: root, card: false, failure: String(localized: "git restore failed")) {
-            GitRepo.unstage(["."], in: root)
-        }
+        unstage(["."], title: String(localized: "Unstage all"), in: info.root)
     }
 
     /// The Commit… sheet: the staged files with a check box each, a message, "Amend".
@@ -210,7 +253,7 @@ extension FileListController {
 struct GitCommitRequest {
     let message: String
     let amend: Bool
-    /// Staged paths whose box was unchecked.
+    /// Staged paths whose box was unchecked (a renamed file brings its old path too).
     let leaveOut: [String]
 }
 
@@ -317,7 +360,7 @@ final class GitCommitSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate
         tableScroll.hasVerticalScroller = true
         tableScroll.borderType = .bezelBorder
 
-        let leaveNote = NSTextField(wrappingLabelWithString: String(localized: "A file left unchecked stays out of this commit and is unstaged: its changes are still there."))
+        let leaveNote = NSTextField(wrappingLabelWithString: String(localized: "A file left unchecked stays out of this commit and stays staged for the next one."))
         leaveNote.font = .systemFont(ofSize: 11)
         leaveNote.textColor = .secondaryLabelColor
         let warning = NSTextField(wrappingLabelWithString: conflicts > 0 ? String(localized: "Files with unresolved conflicts are not listed; git will not commit until they are resolved.") : "")
@@ -418,7 +461,7 @@ final class GitCommitSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     @objc private func commitClicked() {
         guard go.isEnabled else { return }
-        let left = staged.indices.filter { !included.contains($0) }.map { staged[$0].path }
+        let left = staged.indices.filter { !included.contains($0) }.flatMap { [staged[$0].path] + (staged[$0].origPath.map { [$0] } ?? []) }
         let request = GitCommitRequest(message: text.string, amend: amend.state == .on, leaveOut: left)
         close()
         commit(request)
@@ -450,9 +493,10 @@ final class GitCommitSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate
             }
             return t
         default:
-            let t = NSTextField(labelWithString: change.path)
+            let shown = change.origPath.map { "\($0) → \(change.path)" } ?? change.path
+            let t = NSTextField(labelWithString: shown)
             t.lineBreakMode = .byTruncatingMiddle
-            t.toolTip = change.path
+            t.toolTip = shown
             return t
         }
     }
