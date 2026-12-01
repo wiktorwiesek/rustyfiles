@@ -351,6 +351,10 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
             diskValue.stringValue = Self.long(UInt64(v?.totalFileAllocatedSize ?? 0))
             rows += [(String(localized: "Size"), sizeValue), (String(localized: "Size on disk"), diskValue)]
         }
+        // the Finder comment, written when editing ends (as in Finder's Get Info)
+        let comment = CommentField(url: u)
+        comment.isEnabled = fm.isWritableFile(atPath: u.path)
+        rows.append((String(localized: "Comments"), comment))
         card(rows)
         if folder { measure() }
 
@@ -398,6 +402,50 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
 
     nonisolated private static func quarantined(_ u: URL) -> Bool { getxattr(u.path, "com.apple.quarantine", nil, 0, 0, 0) > 0 }
 
+    /// What `tally` counts: the sizes, and the items inside every folder, down all the levels.
+    struct Tally {
+        var bytes: UInt64 = 0
+        var disk: UInt64 = 0
+        var files = 0
+        var dirs = 0
+    }
+
+    /// Size, size on disk and item count of everything in `urls`, down every folder (hidden items
+    /// too; a folder's own entry is not counted for a single folder, as it is not "inside" itself,
+    /// but is when several items are chosen). `progress` is told how far it got about five times
+    /// a second and says whether to go on. Blocks: off the main thread.
+    nonisolated static func tally(_ urls: [URL], progress: (Tally) -> Bool) -> Tally {
+        var total = Tally()
+        var last = Date()
+        let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .totalFileAllocatedSizeKey]
+        for u in urls {
+            let top = try? u.resourceValues(forKeys: Set(keys))
+            guard top?.isDirectory == true else {
+                total.bytes += UInt64(top?.fileSize ?? 0)
+                total.disk += UInt64(top?.totalFileAllocatedSize ?? 0)
+                total.files += 1
+                continue
+            }
+            if urls.count > 1 { total.dirs += 1 }
+            let walker = FileManager.default.enumerator(at: u, includingPropertiesForKeys: keys, options: [], errorHandler: { _, _ in true })
+            while let item = walker?.nextObject() as? URL {
+                let v = try? item.resourceValues(forKeys: Set(keys))
+                if v?.isDirectory == true {
+                    total.dirs += 1
+                } else {
+                    total.files += 1
+                    total.bytes += UInt64(v?.fileSize ?? 0)
+                    total.disk += UInt64(v?.totalFileAllocatedSize ?? 0)
+                }
+                if Date().timeIntervalSince(last) > 0.2 {
+                    last = Date()
+                    if !progress(total) { return total }
+                }
+            }
+        }
+        return total
+    }
+
     /// Size, size on disk and contents of everything selected, down every folder, updated as it
     /// goes ("Calculating…" until the end).
     private func measure() {
@@ -406,49 +454,28 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         let token = work
         let urls = urls
         DispatchQueue.global(qos: .userInitiated).async {
-            var total: (bytes: UInt64, disk: UInt64, files: Int, dirs: Int) = (0, 0, 0, 0)
-            var last = Date()
-            let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .totalFileAllocatedSizeKey]
-            func post(_ done: Bool) {
-                let t = total
+            func post(_ t: Tally, done: Bool) {
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         guard token == self.work else { return }
                         let suffix = done ? "" : " — " + String(localized: "calculating…")
                         self.sizeValue.stringValue = Self.long(t.bytes) + suffix
                         self.diskValue.stringValue = Self.long(t.disk) + suffix
-                        self.contentsValue.stringValue = String(localized: "\(t.files) files, \(t.dirs) folders") + suffix
+                        // every item inside, folders and files, down all the levels
+                        let n = t.files + t.dirs
+                        self.contentsValue.stringValue = (urls.count == 1
+                            ? String(localized: "\(n) items (\(t.files) files, \(t.dirs) folders)")
+                            : String(localized: "\(t.files) files, \(t.dirs) folders")) + suffix
                     }
                 }
             }
-            for u in urls {
-                let top = try? u.resourceValues(forKeys: Set(keys))
-                guard top?.isDirectory == true else {
-                    total.bytes += UInt64(top?.fileSize ?? 0)
-                    total.disk += UInt64(top?.totalFileAllocatedSize ?? 0)
-                    total.files += 1
-                    continue
-                }
-                if urls.count > 1 { total.dirs += 1 }
-                let walker = FileManager.default.enumerator(at: u, includingPropertiesForKeys: keys, options: [], errorHandler: { _, _ in true })
-                while let item = walker?.nextObject() as? URL {
-                    let v = try? item.resourceValues(forKeys: Set(keys))
-                    if v?.isDirectory == true {
-                        total.dirs += 1
-                    } else {
-                        total.files += 1
-                        total.bytes += UInt64(v?.fileSize ?? 0)
-                        total.disk += UInt64(v?.totalFileAllocatedSize ?? 0)
-                    }
-                    if Date().timeIntervalSince(last) > 0.2 {
-                        last = Date()
-                        post(false)
-                        let stop = DispatchQueue.main.sync { MainActor.assumeIsolated { token != self.work } }
-                        if stop { return }
-                    }
-                }
+            var stopped = false
+            let total = Self.tally(urls) { t in
+                post(t, done: false)
+                stopped = DispatchQueue.main.sync { MainActor.assumeIsolated { token != self.work } }
+                return !stopped
             }
-            post(true)
+            if !stopped { post(total, done: true) }
         }
     }
 
@@ -669,6 +696,7 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
             (String(localized: "Kind"), text(kMDItemKind)),
             (String(localized: "Uniform type"), text(kMDItemContentType)),
             (String(localized: "Downloaded from"), text(kMDItemWhereFroms)),
+            (String(localized: "Date added"), text(kMDItemDateAdded)),
             (String(localized: "Last opened"), text(kMDItemLastUsedDate)),
             (String(localized: "Times opened"), text("kMDItemUseCount" as CFString)),
         ])

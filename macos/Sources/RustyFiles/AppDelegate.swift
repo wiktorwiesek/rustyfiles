@@ -31,6 +31,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let row = ProcessInfo.processInfo.environment["RF_DEMO_PREVIEW"].flatMap(Int.init) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.controllers.first?.demoPreview(row: row) }
         }
+        // RF_DEMO_EDIT=row (development): the preview pane open on that row, and its text file in the editor;
+        // RF_DEMO_COMMENT=text also writes that Finder comment on the row's item first
+        if let row = ProcessInfo.processInfo.environment["RF_DEMO_EDIT"].flatMap(Int.init) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.controllers.first?.demoEdit(row: row) }
+        }
         // RF_DEMO_PROPS=path[:page] (development): a Properties window on that path
         if let spec = ProcessInfo.processInfo.environment["RF_DEMO_PROPS"] {
             let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)
@@ -176,7 +181,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let main = self?.controllers.first?.window
             // RF_SNAPSHOT_POPOVER: the popover open over the window instead
             let popover = ProcessInfo.processInfo.environment["RF_SNAPSHOT_POPOVER"] != nil ? NSApp.windows.first { $0.className.contains("Popover") && $0.isVisible } : nil
-            let shown = popover ?? main?.attachedSheet ?? main?.childWindows?.last ?? main
+            // RF_SNAPSHOT_TITLE: the window whose title holds that text instead (Properties)
+            let titled = ProcessInfo.processInfo.environment["RF_SNAPSHOT_TITLE"].flatMap { t in NSApp.windows.first { $0.isVisible && $0.title.contains(t) } }
+            let shown = titled ?? popover ?? main?.attachedSheet ?? main?.childWindows?.last ?? main
             guard let view = shown?.contentView?.superview,
                 let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)
             else { exit(1) }
@@ -229,6 +236,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var frontController: BrowserWindowController? {
         (NSApp.keyWindow?.windowController as? BrowserWindowController) ?? (NSApp.mainWindow?.windowController as? BrowserWindowController)
             ?? controllers.first
+    }
+
+    /// Unsaved text edited in a preview pane: asks before quitting.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        PreviewPane.confirmDiscardingEdits() ? .terminateNow : .terminateCancel
     }
 
     /// Advanced › Keep running when the last window closes.

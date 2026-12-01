@@ -293,6 +293,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     func windowWillClose(_ notification: Notification) { onClose?(self) }
 
+    /// A text file edited in the preview pane with unsaved changes: asks before the window goes.
+    func windowShouldClose(_ sender: NSWindow) -> Bool { PreviewPane.confirmDiscardingEdits(in: sender) }
+
     /// A setting changed: the list takes what concerns it; colours redraw everywhere (and
     /// lenses find their places again, or go, when the material changed).
     @objc private func settingsChanged(_ note: Notification) {
@@ -1185,6 +1188,18 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         list.previewShown = true
         UserDefaults.standard.set(was, forKey: "previewShown")
         list.table.selectRowIndexes([row], byExtendingSelection: false)
+    }
+
+    /// Development aid (RF_DEMO_EDIT): the pane open on `row`, then its text file in the editor.
+    func demoEdit(row: Int) {
+        demoPreview(row: row)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.list.previewPane.demoEdit() }
+        // RF_DEMO_EDIT_LEAVE=row: then another item is selected, which asks about the unsaved changes
+        if let other = ProcessInfo.processInfo.environment["RF_DEMO_EDIT_LEAVE"].flatMap(Int.init) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                self?.list.table.selectRowIndexes([other], byExtendingSelection: false)
+            }
+        }
     }
 
     /// Development aid (RF_DEMO_MENU): opens the list's menu as a right-click would.

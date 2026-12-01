@@ -135,6 +135,8 @@ enum SelfTest {
         check(!tileItem.tile.hovered && tileItem.tile.hoverPoint == nil, "a reused grid tile forgets the old item's hover")
 
         appDeleterChecks(root)
+        // 0-. Finder comments, quick text edit, folder item counts
+        PreviewMetaSelfTest.run(in: root, check: check)
 
         // 0. the Git look-up ends at the disk's root and finds a repository from inside it (issue 429)
         check(GitRepo.repoRoot(URL(fileURLWithPath: "/")) == nil, "no repository above the root")

@@ -259,6 +259,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             guard let self else { return }
             self.gitMenu(info).popUp(positioning: nil, at: NSPoint(x: rect.minX, y: rect.minY - 4), in: view)
         }
+        previewPane.onStay = { [weak self] u in self?.reselect(u) }
+        NotificationCenter.default.addObserver(self, selector: #selector(commentChanged(_:)), name: FinderComment.didChange, object: nil)
         previewHandle.currentWidth = { [weak self] in self?.previewWidth ?? PreviewPane.defaultWidth }
         previewHandle.onDrag = { [weak self] w in
             self?.previewWidth = w
@@ -364,6 +366,25 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     }
 
     @objc func togglePreviewPane(_ sender: Any?) { previewShown.toggle() }
+
+    /// Selects `file` again when it is in this folder (the preview pane kept it for editing).
+    func reselect(_ file: URL) {
+        guard archive == nil, let folder, file.deletingLastPathComponent().standardizedFileURL == url?.standardizedFileURL else { return }
+        for r in 0..<Int(folder.count()) where folder.item(row: UInt32(r))?.name == file.lastPathComponent {
+            selectRows([r], scrollToFirst: true)
+            selectionChanged()
+            return
+        }
+    }
+
+    /// A comment was written (preview pane, Properties): the Comments column follows without
+    /// reading the folder again.
+    @objc private func commentChanged(_ note: Notification) {
+        guard let file = note.object as? URL, file.deletingLastPathComponent().standardizedFileURL == url?.standardizedFileURL else { return }
+        let text = note.userInfo?["text"] as? String ?? ""
+        propsByName[file.lastPathComponent, default: [:]][.comments] = text.isEmpty ? nil : text
+        if viewMode == .details, AppSettings.showsColumn(.comments) { table.reloadData() }
+    }
 
     func showProperties() {
         guard archive == nil else { return }
@@ -2101,7 +2122,9 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         case .created: cell.text = item.createdMs > 0 ? display.date(item.createdMs) : ""
         case .tags: cell.text = tagsByName[item.name] ?? ""
         case .git: cell.text = gitByName[item.name] ?? ""
-        case .dimensions, .duration, .artist, .album, .title, .camera: cell.text = propsByName[item.name]?[col] ?? ""
+        case .dateAdded, .lastOpened:
+            // the reader hands these over as milliseconds, worded here in the date style of the list
+            cell.text = propsByName[item.name]?[col].flatMap(Int64.init).map { display.date($0) } ?? ""
         case .folder:
             let dir = folder.childPath(row: UInt32(row)).map { ($0 as NSString).deletingLastPathComponent } ?? ""
             cell.text = (dir as NSString).abbreviatingWithTildeInPath
@@ -2129,6 +2152,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
                 cell.text = item.isDir ? "" : display.size(item)
             }
         case .name: break
+        default: cell.text = propsByName[item.name]?[col] ?? ""
         }
         return cell
     }
@@ -2884,7 +2908,44 @@ final class ProgressCard {
 }
 
 /// The property columns' values (Windows' "More columns…"), read from Spotlight's metadata.
+/// Finder comments are read from the file's own extended attribute instead: Spotlight takes a
+/// while to catch up with a comment just written, and the attribute is what it indexes.
 enum SpotlightProps {
+    nonisolated static func clock(_ s: Double) -> String {
+        let t = Int(s.rounded())
+        return t >= 3600 ? String(format: "%d:%02d:%02d", t / 3600, t / 60 % 60, t % 60) : String(format: "%d:%02d", t / 60, t % 60)
+    }
+
+    /// One item's text for `column`, nil when it has none. Dates are milliseconds since 1970.
+    nonisolated static func text(_ column: ListColumn, path: String, md: () -> MDItem?) -> String? {
+        func value(_ key: CFString) -> Any? { md().flatMap { MDItemCopyAttribute($0, key) } }
+        func number(_ key: CFString) -> Double? { (value(key) as? NSNumber)?.doubleValue }
+        func string(_ key: CFString) -> String? { (value(key) as? String).flatMap { $0.isEmpty ? nil : $0 } }
+        func list(_ key: CFString) -> String? { (value(key) as? [String]).flatMap { $0.isEmpty ? nil : $0.joined(separator: ", ") } }
+        func millis(_ key: CFString) -> String? { (value(key) as? Date).map { String(Int64($0.timeIntervalSince1970 * 1000)) } }
+        switch column {
+        case .dimensions:
+            guard let w = value(kMDItemPixelWidth) as? Int, let h = value(kMDItemPixelHeight) as? Int else { return nil }
+            return "\(w) × \(h)"
+        case .duration: return number(kMDItemDurationSeconds).flatMap { $0 > 0 ? clock($0) : nil }
+        case .artist: return list(kMDItemAuthors)
+        case .album: return string(kMDItemAlbum)
+        case .title: return string(kMDItemTitle)
+        case .camera: return string(kMDItemAcquisitionModel)
+        case .comments: return FinderComment.read(path: path) ?? string(kMDItemFinderComment)
+        case .dateAdded: return millis(kMDItemDateAdded)
+        case .lastOpened: return millis(kMDItemLastUsedDate)
+        case .version: return string(kMDItemVersion)
+        case .rating: return number(kMDItemStarRating).flatMap { $0 > 0 ? String(repeating: "★", count: min(Int($0), 5)) : nil }
+        case .genre: return string(kMDItemMusicalGenre)
+        case .year: return number(kMDItemRecordingYear).map { String(Int($0)) }
+        case .pages: return number(kMDItemNumberOfPages).map { String(Int($0)) }
+        case .bitRate: return number(kMDItemTotalBitRate).flatMap { $0 > 0 ? "\(Int($0 / 1000)) kbps" : nil }
+        case .whereFrom: return list(kMDItemWhereFroms)
+        default: return nil
+        }
+    }
+
     /// For each item in `dir` that has any of `columns`: its texts. Blocks: off the main thread.
     nonisolated static func read(_ dir: URL, _ columns: [ListColumn]) -> [String: [ListColumn: String]] {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
@@ -2892,28 +2953,16 @@ enum SpotlightProps {
         // a folder of many thousands: only the first 5000 are read, so it never holds up
         for n in names.prefix(5000) {
             let path = dir.appendingPathComponent(n).path
-            guard let md = MDItemCreate(nil, path as CFString) else { continue }
-            func value(_ key: CFString) -> Any? { MDItemCopyAttribute(md, key) }
+            // Spotlight's record is only fetched when a column needs it
+            var md: MDItem?
+            var fetched = false
+            func item() -> MDItem? {
+                if !fetched { fetched = true; md = MDItemCreate(nil, path as CFString) }
+                return md
+            }
             var row: [ListColumn: String] = [:]
             for c in columns {
-                switch c {
-                case .dimensions:
-                    if let w = value(kMDItemPixelWidth) as? Int, let h = value(kMDItemPixelHeight) as? Int { row[c] = "\(w) × \(h)" }
-                case .duration:
-                    if let s = value(kMDItemDurationSeconds) as? Double, s > 0 {
-                        let t = Int(s.rounded())
-                        row[c] = t >= 3600 ? String(format: "%d:%02d:%02d", t / 3600, t / 60 % 60, t % 60) : String(format: "%d:%02d", t / 60, t % 60)
-                    }
-                case .artist:
-                    if let a = value(kMDItemAuthors) as? [String], !a.isEmpty { row[c] = a.joined(separator: ", ") }
-                case .album:
-                    if let a = value(kMDItemAlbum) as? String { row[c] = a }
-                case .title:
-                    if let t = value(kMDItemTitle) as? String { row[c] = t }
-                case .camera:
-                    if let m = value(kMDItemAcquisitionModel) as? String { row[c] = m }
-                default: break
-                }
+                if let t = text(c, path: path, md: item) { row[c] = t }
             }
             if !row.isEmpty { out[n] = row }
         }
