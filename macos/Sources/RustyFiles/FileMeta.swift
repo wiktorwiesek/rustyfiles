@@ -380,7 +380,11 @@ enum AtomicSave {
     nonisolated static func write(_ data: Data, to url: URL) throws {
         let target = url.resolvingSymlinksInPath().path
         var st = stat()
-        guard stat(target, &st) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        guard stat(target, &st) == 0 else {
+            // nothing there to keep or to replace: a new file (the one that was thrown away, brought back on request)
+            if errno == ENOENT { return try create(data, target) }
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
         if st.st_uid != geteuid() || st.st_nlink > 1 { return try inPlace(data, target) }
         // short, so that a name near the limit still has room for it
         let temp = (target as NSString).deletingLastPathComponent + "/.rf-" + String(UUID().uuidString.prefix(12))
@@ -415,6 +419,22 @@ enum AtomicSave {
         }
     }
 
+    /// A new file: exclusive, so a file that appeared meanwhile is never written over; mode as a
+    /// new file gets it (0666 less the umask).
+    nonisolated static func create(_ data: Data, _ path: String) throws {
+        let fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0o666)
+        guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        do {
+            try writeAll(data, to: fd, at: 0)
+            if fsync(fd) != 0 { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            close(fd)
+        } catch {
+            close(fd)
+            unlink(path)
+            throw error
+        }
+    }
+
     nonisolated private static func writeAll(_ data: Data, to fd: Int32, at start: Int) throws {
         try data.withUnsafeBytes { buffer in
             var offset = 0
@@ -429,7 +449,29 @@ enum AtomicSave {
         }
     }
 
+    /// Writes `data` to a hidden sibling of `path` and removes it again; throws only when the disk is full.
+    nonisolated private static func proveRoom(for data: Data, besides path: String) throws {
+        let probe = (path as NSString).deletingLastPathComponent + "/.rf-" + String(UUID().uuidString.prefix(12))
+        let fd = open(probe, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard fd >= 0 else { return }
+        defer {
+            close(fd)
+            unlink(probe)
+        }
+        do {
+            try writeAll(data, to: fd, at: 0)
+            if fsync(fd) != 0 { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        } catch let error as POSIXError where error.code == .ENOSPC || error.code == .EDQUOT {
+            throw error
+        } catch {}
+    }
+
     nonisolated private static func inPlace(_ data: Data, _ path: String) throws {
+        // Overwriting needs fresh blocks for the whole text where a volume keeps old ones (APFS with
+        // snapshots), not only for the growth. So the whole text is written beside the file first:
+        // if there is no room for that, nothing of the file has been touched. (A folder that can't
+        // take the sibling is the usual reason to be here: then there is nothing to try.)
+        try proveRoom(for: data, besides: path)
         let fd = open(path, O_WRONLY)
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         defer { close(fd) }

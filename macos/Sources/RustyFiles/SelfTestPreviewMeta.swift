@@ -145,6 +145,37 @@ enum PreviewMetaSelfTest {
             } else { check(false, "a dated file loads") }
         } else { check(false, "the date added can be read") }
 
+        // "Save as New File": the file is gone, the text is written as a new one (never over a file that came back)
+        let gone = dir.appendingPathComponent("gone.txt")
+        try? Data("before\n".utf8).write(to: gone)
+        if var t = try? TextFile.load(gone) {
+            try? fm.removeItem(at: gone)
+            do { try t.save("brought back\n", to: gone) } catch { check(false, "a missing file is created: \(error)") }
+            check((try? String(contentsOf: gone, encoding: .utf8)) == "brought back\n", "saving a file that is gone creates it with the text")
+            var gst = stat()
+            stat(gone.path, &gst)
+            let mask = umask(0)
+            umask(mask)
+            check(gst.st_mode & 0o777 == 0o666 & ~mode_t(mask), "the new file has the mode a new file gets")
+            check(TextFile.stamp(of: gone) == t.stamp, "the new file is the one saved here")
+            check(((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).allSatisfy { !$0.hasPrefix(".rf-") }, "creating leaves no temporary file")
+            // the exclusive create: a file that is there is not written over by it
+            check((try? AtomicSave.create(Data("x".utf8), gone.path)) == nil, "the create path refuses a file that exists")
+        } else { check(false, "a file to be removed loads") }
+
+        // Revert while a save is out: the save's number can't match the text read afterwards
+        let editor = PreviewTextEditor(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
+        editor.load("a", monospaced: true)
+        editor.demoAppend("b")
+        let inFlight = editor.revision
+        check(editor.isDirty, "typing makes the editor dirty")
+        editor.load("a", monospaced: true)
+        editor.demoAppend("c")
+        editor.markSaved(revision: inFlight)
+        check(editor.isDirty, "a save begun before a Revert does not mark the new text as saved")
+        editor.markSaved(revision: editor.revision)
+        check(!editor.isDirty, "a save that covers the text marks it saved")
+
         // a single-byte file, a file that can't hold what was typed, and what is not editable
         let legacy = dir.appendingPathComponent("legacy.txt")
         let legacyBytes = Data([0x63, 0x61, 0x66, 0xE9, 0x0A])
