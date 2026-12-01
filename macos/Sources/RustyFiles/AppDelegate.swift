@@ -97,6 +97,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 BulkRenameSheet.show(urls, over: self?.controllers.first?.window) { _ in }
             }
         }
+        // RF_DEMO_RENAME=folder[:conflict] (development): the bulk rename for the files in that
+        // folder with several rules filled in (a replacement, a case, a date taken, a sequence
+        // number, text); with ":conflict" rules that make two names the same, a name with a
+        // forbidden character and a metadata field the files do not have
+        if var dir = ProcessInfo.processInfo.environment["RF_DEMO_RENAME"] {
+            let conflict = dir.hasSuffix(":conflict")
+            if conflict { dir.removeLast(":conflict".count) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                let urls = ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []).sorted().map { URL(fileURLWithPath: dir).appendingPathComponent($0) }
+                var replace = RenameRule(.replace)
+                replace.find = "IMG_"
+                replace.replacement = "Trip "
+                var date = RenameRule(.addDate)
+                date.dateSource = .taken
+                date.position = .start
+                var sequence = RenameRule(.addSequence)
+                sequence.position = .end
+                sequence.digits = 3
+                var text = RenameRule(.addText)
+                text.text = "-web"
+                text.position = .end
+                var upper = RenameRule(.changeCase)
+                upper.caseStyle = .sentence
+                var rules = [replace, upper, date, sequence, text]
+                if conflict {
+                    var colon = RenameRule(.replace)
+                    colon.find = "2490"
+                    colon.replacement = "a:b"
+                    var digits = RenameRule(.replace)
+                    digits.find = "_(\\d+)"
+                    digits.replacement = ""
+                    digits.regex = true
+                    var album = RenameRule(.metadata)
+                    album.meta = .album
+                    rules = [album, colon, digits]
+                }
+                BulkRenameSheet.show(urls, over: self?.controllers.first?.window, preset: RenamePreset(name: "Demo", rules: rules)) { _ in }
+            }
+        }
         // RF_DEMO_PALETTE=all|folders|tabs[:query] (development): the command palette, typed into
         if let spec = ProcessInfo.processInfo.environment["RF_DEMO_PALETTE"] {
             let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)

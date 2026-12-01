@@ -75,6 +75,43 @@ pub fn rename_preview(items: Vec<RenameInput>, mode: RenameMode, include_ext: bo
         .collect()
 }
 
+/// What is wrong with a new name. The app words these itself, in the interface's language.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Enum)]
+pub enum RenameProblem {
+    Empty,
+    InvalidChars,
+    TrailingDotSpace,
+    Reserved,
+    TooLong,
+    /// Another item of the batch gets the same name.
+    Duplicate,
+    /// The folder already has an item with that name.
+    Exists,
+}
+
+/// What is wrong with the new names of a rule-based rename (worked out by the app): one entry
+/// per item, `None` when it is fine. `old` and `new` have the same length and order.
+#[uniffi::export]
+pub fn rename_check(old: Vec<String>, new: Vec<String>, existing: Vec<String>) -> Vec<Option<RenameProblem>> {
+    let pairs: Vec<(String, String)> = old.into_iter().zip(new).collect();
+    rename::check(&pairs, &existing)
+        .into_iter()
+        .map(|r| {
+            r.err().map(|e| match e {
+                RenameError::Empty => RenameProblem::Empty,
+                RenameError::InvalidChars => RenameProblem::InvalidChars,
+                RenameError::TrailingDotSpace => RenameProblem::TrailingDotSpace,
+                RenameError::Reserved => RenameProblem::Reserved,
+                RenameError::TooLong => RenameProblem::TooLong,
+                RenameError::Duplicate => RenameProblem::Duplicate,
+                RenameError::Exists => RenameProblem::Exists,
+                // check() never builds a pattern
+                RenameError::BadRegex(_) => RenameProblem::InvalidChars,
+            })
+        })
+        .collect()
+}
+
 /// The renames to make, in an order that never overwrites (a name another item still has goes
 /// through a temporary name first). Names only: all in one folder.
 #[uniffi::export]
