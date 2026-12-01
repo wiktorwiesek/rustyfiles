@@ -1289,5 +1289,7 @@
 "A new list was started with this preset. The old data is kept in the settings under “renamePresets.unreadable”.": "Rozpoczęto nową listę z tym szablonem. Stare dane pozostały w ustawieniach pod kluczem „renamePresets.unreadable”.",
 "Search stopped at %@ hits · narrow it to see the rest": "Wyszukiwanie zatrzymane na %@ trafieniach · zawęź je, żeby zobaczyć resztę",
 "“%@” was not moved: it has no checked copy at the destination": "„%@” nie został przeniesiony: nie ma sprawdzonej kopii w miejscu docelowym",
-"“%@” could not be removed after its contents were moved": "Nie udało się usunąć „%@” po przeniesieniu jego zawartości"
+"“%@” could not be removed after its contents were moved": "Nie udało się usunąć „%@” po przeniesieniu jego zawartości",
+"Alternating row colors": "Naprzemienne kolory wierszy",
+"In Details, List and Columns, every other row is lightly shaded, so that rows next to each other are easier to tell apart.": "W widokach Szczegóły, Lista i Kolumny co drugi wiersz jest lekko zacieniony, żeby łatwiej było odróżnić sąsiednie wiersze."
 }
