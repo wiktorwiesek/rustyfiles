@@ -238,7 +238,7 @@ enum Shortcuts {
         var seen = Set<String>()
         for top in bar.items {
             guard let sub = top.submenu else { continue }
-            for item in allItems(sub) where item.action != nil && !item.isSeparatorItem && item.submenu == nil {
+            for item in allItems(sub) where item.action != nil && !item.isSeparatorItem && item.submenu == nil && item.tag != ToolStore.menuTag {
                 let sel = NSStringFromSelector(item.action!)
                 guard seen.insert(sel).inserted, !["terminate:", "hide:", "hideOtherApplications:", "unhideAllApplications:", "performMiniaturize:", "performZoom:", "orderFrontStandardAboutPanel:"].contains(sel)
                 else { continue }

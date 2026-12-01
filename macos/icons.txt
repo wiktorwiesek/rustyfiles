@@ -123,6 +123,10 @@ rows-2
 columns-3
 git-branch
 git-branch-plus
+git-compare
+git-commit-horizontal
+minus
+file-minus
 refresh-ccw
 refresh-cw
 arrow-down-to-line
