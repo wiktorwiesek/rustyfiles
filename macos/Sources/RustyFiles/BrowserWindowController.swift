@@ -13,6 +13,9 @@ final class BrowserTab {
     var selection: [String] = []
     var scrollY: CGFloat?
     var loadID = 0
+    /// A listing that stopped half way because its tab was not on screen (a password was to be
+    /// asked for): listed again when the tab is shown.
+    var needsListing = false
     /// A search's walk and what it has found so far.
     var search: SearchJob?
     /// The disk usage walk of a disk usage tab.
@@ -554,7 +557,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         // a tab that came from a saved session hasn't been listed yet: it is, now
         for (t, l) in panes {
             // (loadID 0: never listed. A load that is running isn't started again by switching tabs.)
-            if t.loadID == 0 { load(t) } else { show(t, in: l) }
+            if t.loadID == 0 || t.needsListing { load(t) } else { show(t, in: l) }
         }
         watch()
         updateChrome()
@@ -632,6 +635,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     /// How many times each tab's listing was started (the self-test's).
     var tabLoadCounts: [Int] { tabs.map(\.loadID) }
+    /// Which tabs wait to be listed again when shown (the self-test's).
+    var tabsNeedingListing: [Bool] { tabs.map(\.needsListing) }
 
     /// The tabs' addresses, in order (paths, or rustyfiles:home / :settings).
     var tabAddresses: [String] { tabs.map { Sessions.string($0.url) } }
@@ -906,6 +911,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     /// Lists the tab's folder off the main thread: a slow or hung disk never stalls the window.
     private func load(_ t: BrowserTab, keepScroll: Bool = false) {
         t.loadID += 1
+        t.needsListing = false
         let id = t.loadID
         let url = t.url
         if t.isPage {
@@ -1048,7 +1054,10 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
                 t.error = String(localized: "“\(place.inner)” is not in “\(place.archive.lastPathComponent)”.")
             }
         case .failure(ArchiveError.PasswordNeeded):
-            guard listFor(t) != nil else { return }
+            guard listFor(t) != nil else {
+                t.needsListing = true
+                return
+            }
             if let pw = ArchiveStore.askPassword(for: place.archive, in: window, wrong: triedPassword) {
                 ArchiveStore.setPassword(pw, for: place.archive)
                 return load(t)
