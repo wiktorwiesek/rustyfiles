@@ -283,6 +283,42 @@ final class SidebarView: FlippedView {
         NotificationCenter.default.addObserver(self, selector: #selector(volumesChanged), name: .rfPinsChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(volumesChanged), name: .rfSessionsChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged(_:)), name: .rfSettingsChanged, object: nil)
+        // the Trash's count: after anything recorded or trashed here, and when the app comes back (Finder may have trashed)
+        for name in [Notification.Name.rfTrashChanged, .rfHistoryChanged, NSApplication.didBecomeActiveNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(refreshTrash), name: name, object: nil)
+        }
+        refreshTrash()
+    }
+
+    /// What every disk's Trash holds, read off the main thread: the sidebar's Trash shows the total and its menu lists the disks.
+    private(set) var trashes: [(folder: URL, disk: String, count: Int)] = []
+
+    @objc private func refreshTrash() {
+        Task.detached(priority: .utility) {
+            let counts = TrashBin.counts()
+            await MainActor.run { [weak self] in
+                guard let self, counts.map({ "\($0.folder.path)#\($0.count)" }) != self.trashes.map({ "\($0.folder.path)#\($0.count)" }) else { return }
+                self.trashes = counts
+                self.reload()
+            }
+        }
+    }
+
+    /// The Trash's menu: open it, and the Trash of each other disk that has one.
+    func trashMenu() -> NSMenu? {
+        let b = MenuBuilder()
+        let home = Item(kind: .trash, title: String(localized: "Trash"), icon: "trash", url: TrashBin.url)
+        b.add(String(localized: "Open"), "square-arrow-out-up-right") { [weak self] in self?.onSelect?(home) }
+        b.add(String(localized: "Open in new tab"), "square-plus") { [weak self] in self?.onOpenInNewTab?(TrashBin.url) }
+        b.add(String(localized: "Open in new window"), "app-window") { [weak self] in self?.onOpenInNewWindow?(TrashBin.url) }
+        let others = trashes.dropFirst()
+        if !others.isEmpty { b.separator() }
+        for t in others {
+            let item = Item(kind: .place, title: String(localized: "Trash on “\(t.disk)”"), icon: "trash", url: t.folder)
+            let count = t.count
+            b.add(String(localized: "Trash on “\(t.disk)” (\(count))"), "trash") { [weak self] in self?.onSelect?(item) }
+        }
+        return b.done()
     }
 
     @objc private func settingsChanged(_ note: Notification) {
@@ -384,7 +420,8 @@ final class SidebarView: FlippedView {
             }
         }
         defer { needsLayout = true }
-        items.append(Item(kind: .trash, title: String(localized: "Trash"), icon: "trash", url: fm.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")))
+        items.append(Item(kind: .trash, title: String(localized: "Trash"), icon: "trash", url: fm.homeDirectoryForCurrentUser.appendingPathComponent(".Trash"),
+                          count: trashes.reduce(0) { $0 + $1.count }))
         list.items = items
         needsLayout = true
     }
@@ -666,8 +703,12 @@ final class SidebarListView: HoverView {
                 }
                 continue
             }
-            Draw.text(item.title, in: NSRect(x: r.minX + 8 + 16 + 8, y: r.minY, width: r.width - 40 - ejectW, height: r.height), font: Metrics.textSm,
+            Draw.text(item.title, in: NSRect(x: r.minX + 8 + 16 + 8, y: r.minY, width: r.width - 40 - ejectW - (item.kind == .trash && item.count > 0 ? 36 : 0), height: r.height), font: Metrics.textSm,
                       color: item.missing ? p.textTertiary : p.text)
+            // the Trash's items, on every disk
+            if item.kind == .trash, item.count > 0 {
+                Draw.text("\(item.count)", in: NSRect(x: r.maxX - 44, y: r.minY, width: 36, height: r.height), font: Metrics.textXs, color: p.textTertiary, align: .right)
+            }
         }
         // where a dragged favorite or group would land
         if let drop {
@@ -858,8 +899,8 @@ final class SidebarListView: HoverView {
     /// A place that is a folder (pinned, a drive, Applications, Library) gets the Windows app's
     /// sidebar menu (workspace.rs): open here / in a new tab / in a new window, pin or unpin,
     /// copy the path, Terminal; a drive that can be ejected also offers Eject. A favorite adds
-    /// its colour, group and place; the headers and the groups have menus of their own. Home,
-    /// Trash and Settings have none, as on Windows.
+    /// its colour, group and place; the headers and the groups have menus of their own. Home
+    /// and Settings have none, as on Windows; the Trash's lists its disks.
     override func menu(for event: NSEvent) -> NSMenu? {
         let p = convert(event.locationInWindow, from: nil)
         return row(at: p).flatMap(menu(forRow:))
@@ -873,7 +914,8 @@ final class SidebarListView: HoverView {
         if item.sessionHeader { return owner.sessionsHeaderMenu() }
         if item.kind == .group, let id = item.groupID { return owner.groupMenu(id) }
         if item.kind == .session { return owner.sessionMenu(item.title) }
-        guard item.kind != .header, let url = item.url, url.isFileURL, item.kind != .trash else { return nil }
+        if item.kind == .trash { return owner.trashMenu() }
+        guard item.kind != .header, let url = item.url, url.isFileURL else { return nil }
         let b = owner.folderMenu(url, pinnable: item.kind != .drive) { owner.clicked(item) }
         if item.kind == .pinned { owner.addFavoriteItems(b, url) }
         // a cloud folder, a drive, Applications or Library can be hidden on its own (issue 141)

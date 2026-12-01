@@ -13,6 +13,8 @@ enum SelfTest {
     }
 
     private static func finish(_ root: URL) {
+        // (the History file's last write must land before its folder goes)
+        FileUndo.shared.history.flush()
         try? FileManager.default.removeItem(at: root)
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
         exit(failures == 0 ? 0 : 1)
@@ -211,12 +213,15 @@ enum SelfTest {
         try? fm.createDirectory(at: b, withIntermediateDirectories: true)
         try? Data(repeating: 7, count: 3_000_000).write(to: a.appendingPathComponent("big.bin"))
         try? "hello".write(to: a.appendingPathComponent("folder/inner/note.txt"), atomically: true, encoding: .utf8)
+        // the History file goes in the scratch folder too, before anything records into it
+        setenv("RF_HISTORY", root.appendingPathComponent("history.json").path, 1)
         let um = FileUndo.shared.manager
         // what the self-test logs goes to its own file, and a transfer that has to ask answers Stop (as it always did)
         Log.url = root.appendingPathComponent("rustyfiles.log")
         Transfer.prompts = ScriptedPrompts()
 
         RenameSelfTest.run(root: root, check: check)
+        HistorySelfTest.run(root: root, check: check)
         SelectSearchTest.run(check)
 
         let tileItem = TileItem()

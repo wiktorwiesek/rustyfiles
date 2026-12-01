@@ -1833,8 +1833,16 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
 
     func emptyTrash() {
         let all = TrashBin.everything()
-        guard !all.isEmpty, TrashBin.confirmDelete(all, everything: true, in: card.window) else { return }
-        run { try TrashBin.delete(all) } done: { [weak self] in self?.reloadSelecting([]) }
+        // the Trash of every disk goes (Finder's does too); the question names the other disks'
+        let elsewhere = TrashBin.counts().dropFirst().filter { $0.count > 0 }
+            .map { t -> String in
+                let count = t.count
+                return String(localized: "\(t.disk): \(count) items")
+            }.joined(separator: ", ")
+        guard !all.isEmpty,
+              TrashBin.confirmDelete(all, everything: true, others: elsewhere.isEmpty ? nil : String(localized: "Also in the Trash of other disks — \(elsewhere)."), in: card.window)
+        else { return }
+        run { try TrashBin.empty() } done: { [weak self] in self?.reloadSelecting([]) }
     }
 
     func putBack(_ urls: [URL]) {

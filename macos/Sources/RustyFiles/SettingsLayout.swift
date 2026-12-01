@@ -213,22 +213,14 @@ enum Grouping {
 enum GitStatus {
     /// nil when the folder is not in a Git work tree.
     static func read(_ dir: URL) -> [String: String]? {
-        guard GitRepo.repoRoot(dir) != nil, let git = GitRepo.program else { return nil }
-        let p = Process()
-        p.executableURL = git
-        p.arguments = ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--", "."]
-        p.currentDirectoryURL = dir
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return nil }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        guard p.terminationStatus == 0 else { return nil }
+        guard GitRepo.repoRoot(dir) != nil, GitRepo.program != nil else { return nil }
+        // a read: the repository's own programs never run for a folder that is only looked at (GitSafety.swift)
+        let (status, text, _) = GitRepo.run(["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=dirty", "--", "."], in: dir)
+        guard status == 0 else { return nil }
         // paths are relative to the work tree's root; ask where we are in it
         let prefix = gitPrefix(dir)
         var result: [String: String] = [:]
-        let fields = data.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
+        let fields = text.split(separator: "\0").map(String.init)
         var i = 0
         while i < fields.count {
             let f = fields[i]
@@ -249,18 +241,8 @@ enum GitStatus {
     }
 
     private static func gitPrefix(_ dir: URL) -> String {
-        guard let git = GitRepo.program else { return "" }
-        let p = Process()
-        p.executableURL = git
-        p.arguments = ["rev-parse", "--show-prefix"]
-        p.currentDirectoryURL = dir
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return "" }
-        let s = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        p.waitUntilExit()
-        return s
+        let (status, out, _) = GitRepo.run(["rev-parse", "--show-prefix"], in: dir)
+        return status == 0 ? out.trimmingCharacters(in: .whitespacesAndNewlines) : ""
     }
 
     private static func describe(_ code: String) -> String {

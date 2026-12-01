@@ -279,6 +279,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.controllers.first?.toggleStatusCenter() }
         }
         if demo["RF_DEMO_LOG"] != nil { DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { TransferDemo.log() } }
+        // RF_DEMO_HISTORY=<scratch folder> (development, with RF_HISTORY): operations on scratch files recorded over the
+        // last days, and the History window over them
+        if let dir = demo["RF_DEMO_HISTORY"] { DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { HistoryDemo.show(in: URL(fileURLWithPath: dir)) } }
         NotificationCenter.default.addObserver(forName: NSColor.systemColorsDidChangeNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated {
                 Palette.invalidate()
@@ -484,6 +487,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Window › Log: what rustyfiles did and what failed.
     @objc func showLog(_ sender: Any?) { LogWindow.show() }
+    @objc func showHistory(_ sender: Any?) { HistoryWindow.show() }
 
     /// rustyfiles › Check for Updates…: a look now, its answer shown; a downloaded version
     /// offers the restart at once.

@@ -100,7 +100,7 @@ extension SelfTest {
         UserDefaults.standard.set("/nonexistent/git", forKey: key)
         check(GitRepo.program == automatic, "a git program that is gone falls back to the first found")
         UserDefaults.standard.set(fake.path, forKey: key)
-        check(GitRepo.run(["x"], in: root).1 == "fake-git\n", "the git program chosen in Settings is the one that runs")
+        check(GitRepo.run(["x"], in: root, explicit: true).1 == "fake-git\n", "the git program chosen in Settings is the one that runs")
         UserDefaults.standard.removeObject(forKey: key)
         check(GitRepo.program == automatic, "back to automatic")
     }

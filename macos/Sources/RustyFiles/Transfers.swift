@@ -75,10 +75,19 @@ final class FileUndo: NSObject {
         return m
     }()
 
-    /// Records an operation that `undo` takes back; `title` names it ("Rename", "Copy"…).
+    /// The operations recorded for undo, kept in a file (History window).
+    var history: HistoryStore = .shared
+
+    /// Records an operation that `undo` takes back; `title` names it ("Rename", "Copy"…). It is also
+    /// kept in the History, which can undo it later, even after a restart.
     func record(_ undo: FileOp, title: String) {
+        let id = history.add(undo, title: title)
+        register(undo, title: title, id: id, generation: 0)
+    }
+
+    private func register(_ undo: FileOp, title: String, id: UUID?, generation: Int) {
         manager.beginUndoGrouping()
-        manager.registerUndo(withTarget: self) { me in me.run(undo, title: title) }
+        manager.registerUndo(withTarget: self) { me in me.run(undo, title: title, id: id, generation: generation) }
         manager.setActionName(title)
         manager.endUndoGrouping()
     }
@@ -87,11 +96,19 @@ final class FileUndo: NSObject {
     /// an alert, the self-test listens instead.
     var onSkipped: (([URL]) -> Void)?
 
-    private func run(_ op: FileOp, title: String) {
+    private func run(_ op: FileOp, title: String, id: UUID?, generation: Int) {
+        // History did this one meanwhile (undone or redone there): ⌘Z must not do it twice
+        let entry = id.flatMap { history.entry($0) }
+        if let entry, entry.generation != generation { return }
         do {
             let (inverse, skipped) = try op.performReporting()
+            var next = generation
+            if let id, let entry {
+                history.didRun(id, next: inverse, undone: !entry.undone)
+                next = generation + 1
+            }
             // registered while undoing, this becomes the redo (and the other way round)
-            manager.registerUndo(withTarget: self) { me in me.run(inverse, title: title) }
+            manager.registerUndo(withTarget: self) { me in me.run(inverse, title: title, id: entry == nil ? nil : id, generation: next) }
             manager.setActionName(title)
             if !skipped.isEmpty { reportSkipped(skipped) }
         } catch {

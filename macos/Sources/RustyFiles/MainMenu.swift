@@ -184,6 +184,7 @@ enum MainMenu {
         m.addItem(item(String(localized: "Previous Tab"), #selector(W.selectPreviousTab(_:)), "\t", [.control, .shift]))
         m.addItem(item(String(localized: "Search Tabs…"), #selector(W.searchTabs(_:)), "\\", [.command, .shift]))
         m.addItem(.separator())
+        m.addItem(item(String(localized: "History"), #selector(AppDelegate.showHistory(_:)), "y", [.command, .option]))
         m.addItem(item(String(localized: "Log"), #selector(AppDelegate.showLog(_:)), "l", [.command, .shift]))
         return m
     }

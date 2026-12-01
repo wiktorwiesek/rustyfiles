@@ -1,7 +1,7 @@
 import AppKit
 import ScreenCaptureKit
 
-/// Development aid (RF_SHOT=<png>[,<seconds>]): after a while the first window (or the one titled RF_SHOT_TITLE)
+/// Development aid (RF_SHOT=<png>[,<seconds>]): after a while the first window (or the one titled RF_SHOT_TITLE, or "modal" for the open dialog)
 /// is written to the PNG as the window server draws it, glass and an open menu included, and the app quits.
 /// Only the app's own windows are asked for.
 @MainActor
@@ -20,21 +20,24 @@ enum DemoShot {
 
     private static func capture(to path: String, title: String?) {
         let windows = NSApp.windows.filter { $0.isVisible }
-        let target = title.flatMap { t in windows.first { $0.title == t } } ?? AppDelegate.shared.controllers.first?.window
+        // RF_SHOT_TITLE=modal: the dialog that is open (an alert has no title to find it by)
+        let target = title == "modal" ? NSApp.modalWindow : title.flatMap { t in windows.first { $0.title == t } } ?? AppDelegate.shared.controllers.first?.window
         guard let target, let screen = target.screen ?? NSScreen.screens.first else { exit(2) }
         let windowID = CGWindowID(target.windowNumber)
         let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
         let scale = screen.backingScaleFactor
         let debug = ProcessInfo.processInfo.environment["RF_SHOT_DEBUG"] != nil
         // off the main thread: an open menu keeps the main queue from running
-        Task.detached { await shoot(windowID, displayID, scale, path, debug) }
+        let modal = title == "modal"
+        Task.detached { await shoot(windowID, displayID, scale, path, debug, modal: modal) }
     }
 
-    private nonisolated static func shoot(_ windowID: CGWindowID, _ displayID: CGDirectDisplayID?, _ scale: CGFloat, _ path: String, _ debug: Bool) async {
+    private nonisolated static func shoot(_ windowID: CGWindowID, _ displayID: CGDirectDisplayID?, _ scale: CGFloat, _ path: String, _ debug: Bool, modal: Bool) async {
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             let own = content.windows.filter { $0.owningApplication?.processID == getpid() }
-            guard let main = own.first(where: { $0.windowID == windowID }),
+            // (the window server lists a dialog under its own number: the newest window is the dialog)
+            guard let main = modal ? own.max(by: { $0.windowID < $1.windowID }) : own.first(where: { $0.windowID == windowID }),
                 let display = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first
             else { exit(5) }
             if debug { for w in own { print("window", w.windowID, "layer", w.windowLayer, w.frame, w.title ?? "") } }

@@ -104,7 +104,8 @@ enum ConflictDialog {
         alert.informativeText = info.bothFolders
             ? String(localized: "Merge puts what is inside both in one folder; what clashes is asked again. What replaced goes to the Trash.")
             : String(localized: "What is there now goes to the Trash if you replace it. ⌘Z brings it back.")
-        alert.accessoryView = comparison(info)
+        // two text files: their differences side by side; two images: both pictures
+        alert.accessoryView = accessory(info, preview: ConflictPreview.make(existing: info.existing, incoming: info.incoming))
 
         var answers: [ConflictAnswer] = []
         func button(_ title: String, _ answer: ConflictAnswer, tip: String? = nil) {
@@ -130,17 +131,75 @@ enum ConflictDialog {
         return ConflictDecision(answer: answer, all: alert.suppressionButton?.state == .on)
     }
 
-    /// The existing item and the incoming one, each with its icon, size and date.
-    private static func comparison(_ info: ConflictInfo) -> NSView {
+    /// The comparison of the two items, and under it what `preview` has to show.
+    static func accessory(_ info: ConflictInfo, preview: ConflictPreview?) -> NSView {
+        switch preview {
+        case nil:
+            return comparison(info)
+        case .images(let a, let b):
+            return comparison(info, images: (a, b))
+        case .textTooBig:
+            let top = comparison(info, width: 560)
+            return stacked(top, note(String(localized: "These files are too big to compare line by line.")), nil)
+        case .text(let rows):
+            let top = comparison(info, width: 640)
+            let (changed, removed, added) = TextDiff.summary(rows)
+            guard changed + removed + added > 0 else {
+                return stacked(top, note(String(localized: "The two files hold the same text.")), nil)
+            }
+            var parts: [String] = []
+            if changed > 0 { let n = changed; parts.append(String(localized: "\(n) lines changed")) }
+            if removed > 0 { let n = removed; parts.append(String(localized: "\(n) only in the file there now")) }
+            if added > 0 { let n = added; parts.append(String(localized: "\(n) only in the incoming file")) }
+            let summary = String(localized: "Differences") + ": " + parts.joined(separator: ", ")
+            let diff = DiffView(rows: rows, frame: NSRect(x: 0, y: 0, width: 640, height: 230))
+            return stacked(top, note(summary), diff)
+        }
+    }
+
+    private static func note(_ text: String) -> NSTextField {
+        let t = NSTextField(labelWithString: text)
+        t.font = .systemFont(ofSize: 11, weight: .medium)
+        t.textColor = .secondaryLabelColor
+        t.lineBreakMode = .byTruncatingTail
+        return t
+    }
+
+    private static func stacked(_ top: NSView, _ label: NSView, _ diff: NSView?) -> NSView {
+        let views = [top, label] + (diff.map { [$0] } ?? [])
+        let stack = NSStackView(views: views)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        let width = top.frame.width
+        for v in views where v !== label { v.translatesAutoresizingMaskIntoConstraints = false; v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        top.heightAnchor.constraint(equalToConstant: top.frame.height).isActive = true
+        if let diff { diff.heightAnchor.constraint(equalToConstant: diff.frame.height).isActive = true }
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.widthAnchor.constraint(lessThanOrEqualToConstant: width).isActive = true
+        let height = top.frame.height + 8 + 16 + (diff.map { 8 + $0.frame.height } ?? 0)
+        stack.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.widthAnchor.constraint(equalToConstant: width).isActive = true
+        stack.heightAnchor.constraint(equalToConstant: height).isActive = true
+        return stack
+    }
+
+    /// The existing item and the incoming one, each with its icon (or, for images, a picture), size and date.
+    private static func comparison(_ info: ConflictInfo, images: (NSImage, NSImage)? = nil, width: CGFloat = 400) -> NSView {
         func newer(_ a: Date?, _ b: Date?) -> Bool? {
             guard let a, let b, abs(a.timeIntervalSince(b)) > 2 else { return nil }
             return a > b
         }
-        func column(_ title: String, _ item: ItemInfo, newer: Bool?) -> NSView {
-            let icon = NSImageView(image: NSWorkspace.shared.icon(forFile: item.url.path))
+        func column(_ title: String, _ item: ItemInfo, newer: Bool?, picture: NSImage? = nil) -> NSView {
+            let icon = NSImageView(image: picture ?? NSWorkspace.shared.icon(forFile: item.url.path))
             icon.translatesAutoresizingMaskIntoConstraints = false
-            icon.widthAnchor.constraint(equalToConstant: 40).isActive = true
-            icon.heightAnchor.constraint(equalToConstant: 40).isActive = true
+            icon.widthAnchor.constraint(equalToConstant: picture == nil ? 40 : 140).isActive = true
+            icon.heightAnchor.constraint(equalToConstant: picture == nil ? 40 : 105).isActive = true
+            if picture != nil {
+                icon.imageScaling = .scaleProportionallyUpOrDown
+                icon.imageAlignment = .alignTop
+            }
             func label(_ s: String, bold: Bool = false, color: NSColor = .secondaryLabelColor) -> NSTextField {
                 let t = NSTextField(labelWithString: s)
                 t.font = NSFont.systemFont(ofSize: 12, weight: bold ? .semibold : .regular)
@@ -154,6 +213,7 @@ enum ConflictDialog {
             } else if let n = item.entries {
                 lines.append(label(String(localized: "Folder · \(n) items")))
             }
+            if picture != nil, let dims = ConflictPreview.dimensions(item.url) { lines.append(label(dims)) }
             if let date = item.modified {
                 lines.append(label(date.formatted(date: .abbreviated, time: .shortened)))
             }
@@ -170,14 +230,20 @@ enum ConflictDialog {
             row.spacing = 10
             return row
         }
-        let there = column(String(localized: "Already there"), info.existing, newer: newer(info.existing.modified, info.incoming.modified))
-        let coming = column(String(localized: "Incoming"), info.incoming, newer: newer(info.incoming.modified, info.existing.modified))
+        let there = column(String(localized: "Already there"), info.existing, newer: newer(info.existing.modified, info.incoming.modified), picture: images?.0)
+        let coming = column(String(localized: "Incoming"), info.incoming, newer: newer(info.incoming.modified, info.existing.modified), picture: images?.1)
         let both = NSStackView(views: [there, coming])
         both.orientation = .horizontal
         both.alignment = .top
         both.distribution = .fillEqually
         both.spacing = 16
-        both.frame = NSRect(x: 0, y: 0, width: 400, height: 84)
+        both.frame = NSRect(x: 0, y: 0, width: images == nil ? width : 600, height: images == nil ? 84 : 130)
+        // the alert sizes its accessory by what it fits, not by its frame: a bigger comparison says how big it is
+        if images != nil || width != 400 {
+            both.translatesAutoresizingMaskIntoConstraints = false
+            both.widthAnchor.constraint(equalToConstant: both.frame.width).isActive = true
+            both.heightAnchor.constraint(equalToConstant: both.frame.height).isActive = true
+        }
         return both
     }
 }
@@ -230,12 +296,51 @@ enum TransferDemo {
         try? FileManager.default.setAttributes([.modificationDate: date, .posixPermissions: mode], ofItemAtPath: url.path)
     }
 
-    /// RF_DEMO_CONFLICT=file|folder: copies an item whose name is taken, so the question appears.
+    private static func textFile(_ url: URL, _ text: String, date: Date) {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? text.write(to: url, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+    }
+
+    /// A picture of a sky and a hill, in the given colours and size (a PNG).
+    private static func imageFile(_ url: URL, width: Int, height: Int, sky: NSColor, hill: NSColor, date: Date) {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let image = NSImage(size: NSSize(width: width, height: height), flipped: false) { r in
+            NSGradient(starting: sky, ending: sky.blended(withFraction: 0.6, of: .white) ?? sky)?.draw(in: r, angle: 90)
+            hill.setFill()
+            let path = NSBezierPath()
+            path.move(to: NSPoint(x: 0, y: 0))
+            path.curve(to: NSPoint(x: r.width, y: 0), controlPoint1: NSPoint(x: r.width * 0.3, y: r.height * 0.7), controlPoint2: NSPoint(x: r.width * 0.7, y: r.height * 0.1))
+            path.fill()
+            NSColor.systemYellow.setFill()
+            NSBezierPath(ovalIn: NSRect(x: r.width * 0.72, y: r.height * 0.68, width: r.height * 0.18, height: r.height * 0.18)).fill()
+            return true
+        }
+        if let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) {
+            try? rep.representation(using: .png, properties: [:])?.write(to: url)
+        }
+        try? FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+    }
+
+    /// RF_DEMO_CONFLICT=file|folder|text|image: copies an item whose name is taken, so the question appears
+    /// (text: two versions of a text file, shown side by side; image: two pictures).
     static func conflict(_ which: String) {
         let root = fresh("conflict"), src = root.appendingPathComponent("From"), dst = root.appendingPathComponent("To")
         let day: TimeInterval = 86400
-        let item = which == "folder" ? "Holiday photos" : "Quarterly report.txt"
-        if which == "folder" {
+        let item = which == "folder" ? "Holiday photos" : which == "text" ? "Meeting notes.txt" : which == "image" ? "Lisbon harbour.png" : "Quarterly report.txt"
+        if which == "text" {
+            let before = ["Meeting notes", "", "Date: 12 March", "Present: Anna, Piotr, Marek", "", "Agenda", "1. Budget for the spring campaign",
+                          "2. New supplier for packaging", "3. Warehouse inventory", "", "Decisions", "- Budget stays as it is", "- Piotr asks two suppliers for a quote",
+                          "- Inventory on the last Friday of the month", "", "Next meeting: 26 March"]
+            let after = ["Meeting notes", "", "Date: 12 March", "Present: Anna, Piotr, Marek, Zofia", "", "Agenda", "1. Budget for the spring campaign",
+                         "2. New supplier for packaging", "3. Warehouse inventory", "4. Holiday rota", "", "Decisions", "- Budget goes up by 10%",
+                         "- Piotr asks three suppliers for a quote", "- Inventory on the last Friday of the month", "- Zofia prepares the rota", "", "Next meeting: 26 March"]
+            textFile(dst.appendingPathComponent(item), before.joined(separator: "\n") + "\n", date: Date().addingTimeInterval(-9 * day))
+            textFile(src.appendingPathComponent(item), after.joined(separator: "\n") + "\n", date: Date().addingTimeInterval(-1 * day))
+        } else if which == "image" {
+            imageFile(dst.appendingPathComponent(item), width: 1600, height: 1000, sky: .systemTeal, hill: .systemGreen, date: Date().addingTimeInterval(-60 * day))
+            imageFile(src.appendingPathComponent(item), width: 3200, height: 1800, sky: .systemOrange, hill: .systemIndigo, date: Date().addingTimeInterval(-2 * day))
+        } else if which == "folder" {
             for n in ["IMG_0412.jpg", "IMG_0413.jpg", "IMG_0414.jpg"] { file(src.appendingPathComponent(item + "/" + n), bytes: 4000, date: Date()) }
             for n in ["IMG_0412.jpg", "notes.txt"] { file(dst.appendingPathComponent(item + "/" + n), bytes: 2500, date: Date().addingTimeInterval(-40 * day)) }
             // (a folder's own date is the last change inside it: set after the files)

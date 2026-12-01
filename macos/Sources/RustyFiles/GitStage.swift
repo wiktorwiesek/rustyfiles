@@ -89,7 +89,7 @@ struct GitChange: Sendable, Equatable {
 extension GitRepo {
     /// The tracked files that differ from HEAD or the index; nil when git fails.
     static func changes(_ root: URL) -> [GitChange]? {
-        let (st, out, _) = run(["status", "--porcelain=v1", "-z", "--untracked-files=no"], in: root)
+        let (st, out, _) = run(["status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=dirty"], in: root)
         guard st == 0 else { return nil }
         var result: [GitChange] = []
         let fields = out.split(separator: "\0").map(String.init)
@@ -134,7 +134,7 @@ extension GitRepo {
     /// `git add`: new and changed files, and the removal of deleted ones. The paths are taken
     /// literally (a name with `*` or `[` is that name, not a pattern).
     static func stage(_ paths: [String], in root: URL) -> (Int32, String, String) {
-        run(["--literal-pathspecs", "add", "--"] + paths, in: root)
+        run(["--literal-pathspecs", "add", "--"] + paths, in: root, explicit: true)
     }
 
     /// Takes the paths out of the index; the files themselves are not touched. In a repository
@@ -171,7 +171,7 @@ extension GitRepo {
             if r.0 != 0 { return r }
         }
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
-        let result = run(["commit", "-F", "-"] + (amend ? ["--amend"] : []), in: root, input: Data(text.utf8), env: env)
+        let result = run(["commit", "-F", "-"] + (amend ? ["--amend"] : []), in: root, input: Data(text.utf8), env: env, explicit: true)
         // Git's own partial commit does this as well: the real index takes the committed paths from
         // the new HEAD. A hook that rewrote and re-added a file worked on the copy, and the real
         // index still holds the version from before.
@@ -229,7 +229,7 @@ extension FileListController {
         // -u: what git already tracks. New files are never swept in (.env, build output): the
         // bar and the lists do not show untracked files, so they are staged one by one
         gitJob(title: String(localized: "Stage all tracked changes"), in: root, card: false, failure: String(localized: "git add failed")) {
-            GitRepo.run(["add", "-u"], in: root)
+            GitRepo.run(["add", "-u"], in: root, explicit: true)
         }
     }
 
@@ -297,7 +297,7 @@ final class GitCommitSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private var typedBeforeAmend: String?
     private var filledByAmend: String?
 
-    private let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 580, height: 600), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+    private let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 580, height: 640), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
     private let scroll = NSTextView.scrollableTextView()
     private var text: NSTextView { scroll.documentView as! NSTextView }
     private let table = NSTableView()
@@ -375,6 +375,10 @@ final class GitCommitSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate
         let leaveNote = NSTextField(wrappingLabelWithString: String(localized: "A file left unchecked stays out of this commit and stays staged for the next one."))
         leaveNote.font = .systemFont(ofSize: 11)
         leaveNote.textColor = .secondaryLabelColor
+        // browsing never runs this repository's own programs (GitSafety.swift), but a commit you ask for does
+        let hooksNote = NSTextField(wrappingLabelWithString: String(localized: "Committing runs this repository’s own git hooks (pre-commit, commit-msg…) and filters, as git does in Terminal. Browsing never does."))
+        hooksNote.font = .systemFont(ofSize: 11)
+        hooksNote.textColor = .secondaryLabelColor
         let warning = NSTextField(wrappingLabelWithString: conflicts > 0 ? String(localized: "Files with unresolved conflicts are not listed; git will not commit until they are resolved.") : "")
         warning.font = .systemFont(ofSize: 11)
         warning.textColor = .systemOrange
@@ -407,14 +411,15 @@ final class GitCommitSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate
         buttons.orientation = .horizontal
         buttons.spacing = 10
 
-        let stack = NSStackView(views: [heading, place, messageLabel, scroll, hint, filesLabel, tableScroll, leaveNote, warning, amend, amendNote, buttons])
+        let stack = NSStackView(views: [heading, place, messageLabel, scroll, hint, filesLabel, tableScroll, leaveNote, hooksNote, warning, amend, amendNote, buttons])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 6
         stack.setCustomSpacing(2, after: heading)
         stack.setCustomSpacing(14, after: place)
         stack.setCustomSpacing(14, after: hint)
-        stack.setCustomSpacing(14, after: leaveNote)
+        stack.setCustomSpacing(4, after: leaveNote)
+        stack.setCustomSpacing(14, after: hooksNote)
         stack.setCustomSpacing(12, after: warning)
         stack.setCustomSpacing(2, after: amend)
         stack.setCustomSpacing(16, after: amendNote)
@@ -426,7 +431,7 @@ final class GitCommitSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate
             stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 18),
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
         ])
-        for v in [scroll, tableScroll, buttons, hint, leaveNote, warning, place, amendNote] as [NSView] {
+        for v in [scroll, tableScroll, buttons, hint, leaveNote, hooksNote, warning, place, amendNote] as [NSView] {
             v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
         scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 110).isActive = true

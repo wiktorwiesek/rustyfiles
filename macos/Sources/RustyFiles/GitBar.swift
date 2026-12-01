@@ -17,19 +17,42 @@ enum GitRepo {
 
     /// Runs git in `dir`; (exit status, output, error output). `input` goes to its standard
     /// input (a commit message), else it reads nothing.
-    static func run(_ args: [String], in dir: URL, input: Data? = nil, env: [String: String] = [:]) -> (Int32, String, String) {
+    ///
+    /// A folder you only look at may hold a repository that came from somewhere else, and its
+    /// `.git/config` can name programs that git runs during plain reads (see GitSafety.swift). So
+    /// every call is hardened, unless `explicit` says the user asked for this very change
+    /// (stage, commit, fetch, pull, push, switch): then git works as it does in a terminal, the
+    /// repository's own hooks and filters included.
+    static func run(_ args: [String], in dir: URL, input: Data? = nil, env: [String: String] = [:], explicit: Bool = false) -> (Int32, String, String) {
         guard let git = program else { return (-1, "", "git could not be started") }
+        var extra: [String] = []
+        if !explicit {
+            // Fail closed: when the filter and diff drivers can't be listed, git does not run in that folder at all.
+            guard let overrides = GitSafety.driverOverrides(in: dir, git: git) else {
+                return (-1, "", "the repository’s git configuration could not be read safely")
+            }
+            extra = GitSafety.readArguments + overrides
+        } else {
+            extra = GitSafety.explicitArguments
+        }
+        let environment = GitSafety.environment(ProcessInfo.processInfo.environment, explicit: explicit).merging(env) { $1 }
+        let r = execute((explicit ? [] : ["--no-optional-locks"]) + extra + args, program: git, in: dir, input: input, environment: environment)
+        return (r.status, String(decoding: r.output, as: UTF8.self), String(decoding: r.error, as: UTF8.self))
+    }
+
+    /// Starts the git program and collects what it says; `arguments` and `environment` are final.
+    static func execute(_ arguments: [String], program git: URL, in dir: URL, input: Data? = nil, environment: [String: String])
+        -> (status: Int32, output: Data, error: Data) {
         let p = Process()
         p.executableURL = git
-        p.arguments = args
+        p.arguments = arguments
         p.currentDirectoryURL = dir
-        // never a password prompt nobody can answer
-        p.environment = ProcessInfo.processInfo.environment.merging(["GIT_TERMINAL_PROMPT": "0"]) { $1 }.merging(env) { $1 }
+        p.environment = environment
         let out = Pipe(), err = Pipe(), inp = Pipe()
         p.standardOutput = out
         p.standardError = err
         p.standardInput = input == nil ? FileHandle.nullDevice : inp
-        guard (try? p.run()) != nil else { return (-1, "", "git could not be started") }
+        guard (try? p.run()) != nil else { return (-1, Data(), Data("git could not be started".utf8)) }
         // the output is read while the input is written: a full pipe either way would stop both
         let errBox = PipeReader(err.fileHandleForReading)
         if let input {
@@ -39,7 +62,7 @@ enum GitRepo {
         let o = out.fileHandleForReading.readDataToEndOfFile()
         let e = errBox.finish()
         p.waitUntilExit()
-        return (p.terminationStatus, String(decoding: o, as: UTF8.self), String(decoding: e, as: UTF8.self))
+        return (p.terminationStatus, o, e)
     }
 
     /// The repository `dir` is in, or nil.
@@ -64,7 +87,7 @@ enum GitRepo {
         guard dir.isFileURL, program != nil else { return nil }
         // a quick look for a .git above, so folders outside any repository cost nothing
         guard let d = repoRoot(dir) else { return nil }
-        let (st, out, _) = run(["status", "--porcelain=v2", "--branch", "--untracked-files=no"], in: dir)
+        let (st, out, _) = run(["status", "--porcelain=v2", "--branch", "--untracked-files=no", "--ignore-submodules=dirty"], in: dir)
         guard st == 0 else { return nil }
         var branch = "", ahead = 0, behind = 0, upstream = false, staged = 0
         for line in out.split(separator: "\n") {
@@ -158,7 +181,7 @@ extension FileListController {
     }
 
     func git(_ args: [String], title: String, in root: URL, network: Bool, then: (() -> Void)? = nil) {
-        gitJob(title: title, in: root, card: network, failure: String(localized: "git \(args.first ?? "") failed"), then: then) { GitRepo.run(args, in: root) }
+        gitJob(title: title, in: root, card: network, failure: String(localized: "git \(args.first ?? "") failed"), then: then) { GitRepo.run(args, in: root, explicit: true) }
     }
 
     /// The same for work of several git calls (staging, a commit): `work` runs off the main
