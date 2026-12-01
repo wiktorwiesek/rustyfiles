@@ -46,6 +46,8 @@ enum TrashBin {
             try fm.moveItem(at: p.trashed, to: dest)
             done.append((from: dest, to: p.trashed))
         }
+        let n = done.count
+        Log.record(.move, n == 1 ? String(localized: "Put back “\(done[0].from.lastPathComponent)”") : String(localized: "Put back \(n) items"))
         return done
     }
 
@@ -74,6 +76,8 @@ enum TrashBin {
             try? w.setResourceValues(v)
             try fm.removeItem(at: u)
         }
+        let n = urls.count
+        Log.record(.delete, n == 1 ? String(localized: "Deleted “\(urls[0].lastPathComponent)” for good") : String(localized: "Deleted \(n) items for good"))
     }
 
     nonisolated static func everything() -> [URL] {

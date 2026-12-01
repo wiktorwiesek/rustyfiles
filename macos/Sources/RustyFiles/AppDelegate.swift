@@ -115,6 +115,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.controllers.first?.toggleStatusCenter()
             }
         }
+        // RF_DEMO_CONFLICT=file|folder, RF_DEMO_ERROR, RF_DEMO_QUEUE, RF_DEMO_LOG (development): a real transfer on
+        // scratch files whose question, queue or Log window is there to be looked at (TransferDemo)
+        let demo = ProcessInfo.processInfo.environment
+        if let which = demo["RF_DEMO_CONFLICT"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { TransferDemo.conflict(which) }
+        }
+        if demo["RF_DEMO_ERROR"] != nil { DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { TransferDemo.failure() } }
+        if demo["RF_DEMO_QUEUE"] != nil {
+            TransferDemo.queue()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.controllers.first?.toggleStatusCenter() }
+        }
+        if demo["RF_DEMO_LOG"] != nil { DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { TransferDemo.log() } }
         NotificationCenter.default.addObserver(forName: NSColor.systemColorsDidChangeNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated {
                 Palette.invalidate()
@@ -286,6 +298,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let key = NSApp.keyWindow?.windowController as? BrowserWindowController
         openWindow(at: key?.current ?? home)
     }
+
+    /// Window › Log: what rustyfiles did and what failed.
+    @objc func showLog(_ sender: Any?) { LogWindow.show() }
 
     /// rustyfiles › Check for Updates…: a look now, its answer shown; a downloaded version
     /// offers the restart at once.

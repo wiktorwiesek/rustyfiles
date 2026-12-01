@@ -59,6 +59,12 @@ extension AppSettings {
         set { store(max(newValue, 0), "copyLimit") }
     }
 
+    /// Copies and moves one at a time, the rest waiting in the Status Center, instead of all at once.
+    static var queueTransfers: Bool {
+        get { d.bool(forKey: "queueTransfers") }
+        set { store(newValue, "queueTransfers") }
+    }
+
     static var performanceInfo: Bool {
         get { d.bool(forKey: "performanceInfo") }
         set { store(newValue, "performanceInfo") }
@@ -140,32 +146,6 @@ enum SettingsFile {
             NSApp.mainMenu = MainMenu.make()
             NotificationCenter.default.post(name: .rfSettingsChanged, object: nil, userInfo: ["key": "import"])
         } catch { NSAlert(error: error).runModal() }
-    }
-}
-
-// MARK: - log
-
-/// The log file (~/Library/Logs/rustyfiles/rustyfiles.log): what went wrong, with the time.
-enum Log {
-    static let url: URL = {
-        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/rustyfiles")
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("rustyfiles.log")
-    }()
-
-    private static let queue = DispatchQueue(label: "rustyfiles.log")
-
-    static func write(_ text: String) {
-        let line = ISO8601DateFormatter().string(from: Date()) + "  " + text + "\n"
-        queue.async {
-            if let h = try? FileHandle(forWritingTo: url) {
-                h.seekToEndOfFile()
-                h.write(Data(line.utf8))
-                try? h.close()
-            } else {
-                try? Data(line.utf8).write(to: url)
-            }
-        }
     }
 }
 
@@ -317,6 +297,10 @@ extension SettingsContent {
                 control: .choice(
                     options: [("0", String(localized: "No limit"))] + [5, 10, 20, 50, 100, 200].map { ("\($0)", "\($0) MB/s") },
                     get: { "\(AppSettings.copyLimit)" }, set: { AppSettings.copyLimit = Int($0) ?? 0 })),
+            .card(
+                title: String(localized: "Run transfers one at a time"),
+                detail: String(localized: "A copy or move started while another runs waits in the Status Center, where it can be moved up or down or cancelled."), icon: "list",
+                control: .toggle(get: { AppSettings.queueTransfers }, set: { AppSettings.queueTransfers = $0 })),
             .section(String(localized: "Tools")),
             .card(
                 title: String(localized: "Show “Flatten folder” in the menu"),
@@ -334,7 +318,10 @@ extension SettingsContent {
                 ])),
             .card(
                 title: String(localized: "Log file"), detail: Log.url.path, icon: "scroll-text",
-                control: .buttons([(String(localized: "Show in folder"), { NSWorkspace.shared.activateFileViewerSelecting([Log.url]) })])),
+                control: .buttons([
+                    (String(localized: "Open the log"), { LogWindow.show() }),
+                    (String(localized: "Show in folder"), { NSWorkspace.shared.activateFileViewerSelecting([Log.url]) }),
+                ])),
             .card(
                 title: String(localized: "Cache"), detail: String(localized: "Thumbnails, and files taken out of archives to be opened."), icon: "database",
                 control: .buttons([(String(localized: "Clear"), {
