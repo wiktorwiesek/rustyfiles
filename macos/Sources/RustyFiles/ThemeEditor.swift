@@ -69,11 +69,18 @@ final class ThemeEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     }
 
     /// Development aid (RF_DEMO_THEME_SAVE=<name>,<#accent>): the open editor gets that name and accent and Save is pressed.
-    static func demoSave(name: String, accent: String) {
+    static func demoSave(name: String, accent: String, dark: Bool = true) {
         guard let e = current, let c = RGBA(hex: accent) else { return }
+        e.dark = dark
         e.nameField.stringValue = name
         e.set(.accent, c)
         e.saveTapped()
+    }
+
+    /// Self-test: the hex field of `key` is left with nothing typed (a Tab through it).
+    static func demoLeaveField(_ key: ThemeKey) {
+        guard let e = current, let field = e.wells[key]?.hex else { return }
+        e.controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification, object: field))
     }
 
     private let window: NSWindow
@@ -84,7 +91,7 @@ final class ThemeEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private var kept: ThemeFile
     private var dark: Bool
     /// The custom theme being changed in place (its folder name); nil for a new one or a copy.
-    private let editing: String?
+    private var editing: String?
     private var saved = false
 
     private let nameField = NSTextField()
@@ -271,7 +278,8 @@ final class ThemeEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     func controlTextDidEndEditing(_ note: Notification) {
         guard let field = note.object as? NSTextField, ThemeKey.allCases.indices.contains(field.tag) else { return }
         let k = ThemeKey.allCases[field.tag]
-        if let c = RGBA(hex: field.stringValue) {
+        // leaving a field with nothing typed must not make the colour the theme's own
+        if let c = RGBA(hex: field.stringValue), c != table[k] {
             set(k, c)
         } else if let c = table[k] {
             field.stringValue = c.hex
@@ -298,7 +306,12 @@ final class ThemeEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         // a theme keeps its folder when only the letter case of its name changes
         let target = editing?.lowercased() == name.lowercased() ? name : ThemeStore.freeName(name)
         do {
-            if let editing, editing != target { try ThemeStore.rename(editing, to: target) }
+            if let old = editing, old != target {
+                try ThemeStore.rename(old, to: target)
+                // from now on it is the renamed folder, and the chosen theme follows it
+                editing = target
+                if AppSettings.themeFolder == old { AppSettings.themeFolder = target }
+            }
             let id = try ThemeStore.save(kept, name: target)
             saved = true
             finish()

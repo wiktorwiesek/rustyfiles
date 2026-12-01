@@ -192,6 +192,38 @@ extension SelfTest {
         check(saved == "My- theme-1" && found.count == 1 && found[0].file == file && found[0].id == saved, "a theme is saved as a folder with a theme.toml and found again (\(saved))")
         check(ThemeStore.freeName(saved) == saved + " 2" && ThemeStore.freeName("Other") == "Other", "a name taken in the themes folder gets a number")
         check(ThemeStore.entry(saved)?.file == file && ThemeStore.entry("builtin:Nord")?.builtin == true && ThemeStore.entry("") == nil, "a theme is found by its id")
+        // saving a theme that is on disk changes its colours and leaves comments, unknown keys and tables
+        let original = """
+            # my theme
+            [dark] # dark look
+            accent = "#111111"   # keep this comment
+            mystery = 5
+            border = "#222222"
+
+            [extra]
+            x = 1
+
+            [light]
+            text = '#000000'
+
+            """
+        let parsed = ThemeFile.parse(original)
+        check(parsed.rewriting(original) == original, "rewriting a theme with nothing changed gives the text back")
+        var changed = parsed
+        changed.dark[.accent] = rgba("#999999")
+        changed.dark[.border] = nil
+        changed.dark[.windowBg] = rgba("#010203")
+        changed.light[.accent] = rgba("#0000FF")
+        let rewritten = changed.rewriting(original)
+        check(ThemeFile.parse(rewritten) == changed, "rewriting a theme gives the new colours (changed, dropped and added ones)")
+        check(["# my theme", "[dark] # dark look", "accent = \"#999999\"   # keep this comment", "mystery = 5", "[extra]", "x = 1", "text = '#000000'"].allSatisfy { rewritten.contains($0) }
+            && !rewritten.contains("border"), "rewriting keeps comments, unknown keys and tables, and a comment after a changed colour")
+        let dottedOriginal = "dark.accent = \"#111111\"\n"
+        var dottedNew = ThemeFile.parse(dottedOriginal)
+        dottedNew.dark[.text] = rgba("#FFFFFF")
+        dottedNew.light[.text] = rgba("#000000")
+        check(ThemeFile.parse(dottedNew.rewriting(dottedOriginal)) == dottedNew, "rewriting a theme written with dotted keys adds to it validly")
+
         // names that differ only in case, and what the editor saves
         let fm = FileManager.default
         try? fm.removeItem(at: themes)
@@ -200,10 +232,11 @@ extension SelfTest {
         check(!folded || ThemeStore.freeName("mini") == "mini 2", "a name that differs only in case from a theme folder on disk is taken")
         let keptTheme = AppSettings.themeFolder
         ThemeEditor.show(ThemeStore.entry("Mini"))
+        ThemeEditor.demoLeaveField(.windowBg)
         ThemeEditor.demoSave(name: "mini", accent: "#445566")
         let renamed = ThemeStore.custom()
         check(renamed.count == 1 && renamed[0].id == "mini" && renamed[0].file == ThemeFile(dark: [.accent: rgba("#445566")]),
-              "the editor renames a theme by letter case without losing it, and a minimal theme stays minimal (\(renamed.map(\.id)): \(renamed.first?.file.dark.count ?? -1) keys)")
+              "the editor renames a theme by letter case without losing it, and a minimal theme stays minimal after a Tab through a field (\(renamed.map(\.id)): \(renamed.first?.file.dark.count ?? -1) keys)")
         ThemeEditor.show(builtins.first { $0.name == "Polar Night" })
         ThemeEditor.demoSave(name: "Polar copy", accent: "#FF8800")
         let copy = ThemeStore.entry("Polar copy")?.file
