@@ -101,6 +101,10 @@ struct FavoritesData: Codable, Equatable {
 
     // MARK: changing (`stamp`: when, for the other Macs to compare)
 
+    /// A change is stamped with the time, but never earlier than the record it changes: a Mac whose
+    /// clock runs slow can't have its newer edit lose to an older one (Lamport-style).
+    private static func later(_ stamp: Double, than previous: Double) -> Double { max(stamp, previous + 0.001) }
+
     private func nextOrder(in group: String) -> Double { (live(in: group).last?.order ?? 0) + 1 }
 
     /// A favorite, at the end of `group`; one that was removed before comes back.
@@ -109,7 +113,7 @@ struct FavoritesData: Codable, Equatable {
         let target = groups.contains { $0.id == group && !$0.deleted } ? group : FavGroup.defaultID
         let order = nextOrder(in: target)
         if let i = items.firstIndex(where: { $0.path == key }) {
-            items[i] = Favorite(path: key, group: target, order: order, color: nil, stamp: stamp)
+            items[i] = Favorite(path: key, group: target, order: order, color: nil, stamp: Self.later(stamp, than: items[i].stamp))
         } else {
             items.append(Favorite(path: key, group: target, order: order, color: nil, stamp: stamp))
         }
@@ -118,13 +122,13 @@ struct FavoritesData: Codable, Equatable {
     mutating func unpin(_ key: String, at stamp: Double) {
         guard let i = items.firstIndex(where: { $0.path == key && !$0.deleted }) else { return }
         items[i].deleted = true
-        items[i].stamp = stamp
+        items[i].stamp = Self.later(stamp, than: items[i].stamp)
     }
 
     mutating func setColor(_ key: String, _ color: FavColor?, at stamp: Double) {
         guard let i = items.firstIndex(where: { $0.path == key && !$0.deleted }) else { return }
         items[i].color = color?.rawValue
-        items[i].stamp = stamp
+        items[i].stamp = Self.later(stamp, than: items[i].stamp)
     }
 
     /// A sort key between `prev` and `next` (either end may be open).
@@ -145,12 +149,12 @@ struct FavoritesData: Codable, Equatable {
         var siblings = live(in: group).filter { $0.path != key }
         var order: Double
         if let target, let t = siblings.firstIndex(where: { $0.path == target }) {
-            // orders that halve down to nothing are written out again as 1, 2, 3…
+            // orders that halve down to nothing, or collide, are written out again as 1, 2, 3…
             if t > 0, siblings[t].order - siblings[t - 1].order < 1e-6 {
                 for (n, s) in siblings.enumerated() {
                     guard let j = items.firstIndex(where: { $0.path == s.path }) else { continue }
                     items[j].order = Double(n + 1)
-                    items[j].stamp = stamp
+                    items[j].stamp = Self.later(stamp, than: items[j].stamp)
                 }
                 siblings = live(in: group).filter { $0.path != key }
             }
@@ -160,7 +164,7 @@ struct FavoritesData: Codable, Equatable {
         }
         items[i].group = group
         items[i].order = order
-        items[i].stamp = stamp
+        items[i].stamp = Self.later(stamp, than: items[i].stamp)
     }
 
     /// A new group at the end; returns its id.
@@ -174,7 +178,7 @@ struct FavoritesData: Codable, Equatable {
     mutating func renameGroup(_ id: String, to name: String, at stamp: Double) {
         guard let i = groups.firstIndex(where: { $0.id == id && !$0.deleted }) else { return }
         groups[i].name = name
-        groups[i].stamp = stamp
+        groups[i].stamp = Self.later(stamp, than: groups[i].stamp)
     }
 
     /// The group goes; its favorites move on to the default group, in their order, after the
@@ -183,19 +187,28 @@ struct FavoritesData: Codable, Equatable {
         guard let g = groups.firstIndex(where: { $0.id == id && !$0.deleted }) else { return }
         for f in live(in: id) { move(f.path, to: FavGroup.defaultID, before: nil, at: stamp) }
         groups[g].deleted = true
-        groups[g].stamp = stamp
+        groups[g].stamp = Self.later(stamp, than: groups[g].stamp)
     }
 
     /// Group `id` goes before group `target` (nil: last).
     mutating func moveGroup(_ id: String, before target: String?, at stamp: Double) {
         guard let i = groups.firstIndex(where: { $0.id == id && !$0.deleted }) else { return }
-        let others = liveGroups.filter { $0.id != id }
+        var others = liveGroups.filter { $0.id != id }
         if let target, let t = others.firstIndex(where: { $0.id == target }) {
+            // two Macs that each made a group give them the same order: written out again as 1, 2, 3…
+            if t > 0, others[t].order - others[t - 1].order < 1e-6 {
+                for (n, g) in others.enumerated() {
+                    guard let j = groups.firstIndex(where: { $0.id == g.id }) else { continue }
+                    groups[j].order = Double(n + 1)
+                    groups[j].stamp = Self.later(stamp, than: groups[j].stamp)
+                }
+                others = liveGroups.filter { $0.id != id }
+            }
             groups[i].order = Self.between(t > 0 ? others[t - 1].order : nil, others[t].order)
         } else {
             groups[i].order = (others.last?.order ?? 0) + 1
         }
-        groups[i].stamp = stamp
+        groups[i].stamp = Self.later(stamp, than: groups[i].stamp)
     }
 
     // MARK: merging two copies (this Mac's and the file's)
@@ -419,8 +432,26 @@ final class FavoritesSync {
         case failed(String)
     }
 
+    /// What reading the file found (read off the main thread, merged on it).
+    enum Remote: Sendable {
+        case missing
+        case data(FavoritesData)
+        case noICloud, downloading, unreadable
+        case failed(String)
+    }
+
+    /// Whether the file's contents are on this Mac. iCloud can keep a file only in the cloud
+    /// under its real name ("dataless"): reading it would wait for the download, so it is asked
+    /// for instead and the file's change says when it came. Anything not in iCloud is current.
+    nonisolated static let iCloudHasContents: @Sendable (URL) -> Bool = { url in
+        guard let status = try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]).ubiquitousItemDownloadingStatus else { return true }
+        return status == .current
+    }
+
     private let store: FavoritesStore
     private let folder: URL
+    /// The check for a file that is only in the cloud (the self-test swaps it).
+    private let hasContents: @Sendable (URL) -> Bool
     private var watcher: DirectoryWatcher?
     /// The file itself (its contents changing in place leaves the folder alone); a file that is
     /// replaced is a new one, so this is made again after every round.
@@ -428,54 +459,102 @@ final class FavoritesSync {
     private var watching = false
     private var observer: NSObjectProtocol?
     private var pending: DispatchWorkItem?
+    /// A round is under way (asked for again while it runs: one more follows) and who waits for it.
+    private var busy = false
+    private var rerun = false
+    private var waiting: [(Outcome) -> Void] = []
     /// How the last sync ended (Settings shows it).
     private(set) var last: Outcome?
 
-    init(store: FavoritesStore, folder: URL) {
+    init(store: FavoritesStore, folder: URL, hasContents: @escaping @Sendable (URL) -> Bool = FavoritesSync.iCloudHasContents) {
         self.store = store
         self.folder = folder
+        self.hasContents = hasContents
     }
 
     var file: URL { folder.appendingPathComponent("favorites.json") }
 
-    /// One round: read the file, merge, keep this Mac's side, write the file when it differs.
-    @discardableResult
-    func sync() -> Outcome {
-        let outcome = run()
-        last = outcome
-        if watching { fileWatcher = DirectoryWatcher(url: file) { [weak self] in self?.sync() } }
-        return outcome
+    /// One round: the file is read and decoded off the main thread; then, here, merged with this
+    /// Mac's favorites, this Mac's side kept, and the file written when it differs. `done` hears how it ended.
+    func sync(then done: ((Outcome) -> Void)? = nil) {
+        if let done { waiting.append(done) }
+        guard !busy else {
+            rerun = true
+            return
+        }
+        busy = true
+        let (folder, file, hasContents) = (folder, file, hasContents)
+        DispatchQueue.global(qos: .utility).async {
+            let remote = Self.read(folder: folder, file: file, hasContents: hasContents)
+            DispatchQueue.main.async { MainActor.assumeIsolated { self.finish(remote) } }
+        }
     }
 
-    private func run() -> Outcome {
+    private func finish(_ remote: Remote) {
+        let outcome = merge(remote)
+        last = outcome
+        if watching { fileWatcher = DirectoryWatcher(url: file) { [weak self] in self?.sync() } }
+        busy = false
+        let callbacks = waiting
+        waiting = []
+        for callback in callbacks { callback(outcome) }
+        if rerun {
+            rerun = false
+            sync()
+        }
+    }
+
+    /// Looks at the folder and the file; never waits for iCloud (see `iCloudHasContents`).
+    nonisolated static func read(folder: URL, file: URL, hasContents: @Sendable (URL) -> Bool) -> Remote {
         let fm = FileManager.default
         if !fm.fileExists(atPath: folder.path) {
             // the folder is made inside iCloud Drive, never the drive itself
             guard fm.fileExists(atPath: folder.deletingLastPathComponent().path) else { return .noICloud }
             do { try fm.createDirectory(at: folder, withIntermediateDirectories: true) } catch { return .failed(error.localizedDescription) }
         }
-        var remote: FavoritesData?
         if fm.fileExists(atPath: file.path) {
+            guard hasContents(file) else {
+                try? fm.startDownloadingUbiquitousItem(at: file)
+                return .downloading
+            }
             guard let bytes = try? Data(contentsOf: file), let decoded = try? JSONDecoder().decode(FavoritesData.self, from: bytes) else { return .unreadable }
-            remote = decoded
-        } else if fm.fileExists(atPath: folder.appendingPathComponent(".favorites.json.icloud").path) {
-            // evicted: asked for again; writing a new one beside it would make a conflict copy
+            return .data(decoded)
+        }
+        // (older macOS keeps an evicted file as a hidden placeholder; a new file beside it would make a conflict copy)
+        let placeholder = folder.appendingPathComponent(".favorites.json.icloud")
+        if fm.fileExists(atPath: placeholder.path) {
             try? fm.startDownloadingUbiquitousItem(at: file)
             return .downloading
         }
-        let cutoff = store.now() - 90 * 86_400
-        let merged = (remote.map { store.data.merged(with: $0) } ?? store.data.normalized).pruned(before: cutoff)
-        let localChanged = merged != store.data.normalized
-        if localChanged { store.replace(with: merged) }
-        let fileChanged = remote?.normalized != merged
-        if fileChanged {
+        return .missing
+    }
+
+    private func merge(_ remote: Remote) -> Outcome {
+        let theirs: FavoritesData?
+        switch remote {
+        case .noICloud: return .noICloud
+        case .downloading: return .downloading
+        case .unreadable: return .unreadable
+        case .failed(let why): return .failed(why)
+        case .missing: theirs = nil
+        case .data(let d): theirs = d
+        }
+        let merged = theirs.map { store.data.merged(with: $0) } ?? store.data.normalized
+        // Whether to write is settled by the merge. Deletions nobody can still be waiting for are
+        // dropped only when the file is written anyway: two Macs whose clocks differ would
+        // otherwise each "change" it back and forth.
+        let writing = theirs?.normalized != merged
+        let result = writing ? merged.pruned(before: store.now() - 90 * 86_400) : merged
+        let localChanged = result != store.data.normalized
+        if localChanged { store.replace(with: result) }
+        if writing {
             do {
                 let json = JSONEncoder()
                 json.outputFormatting = [.prettyPrinted, .sortedKeys]
-                try json.encode(merged).write(to: file, options: .atomic)
+                try json.encode(result).write(to: file, options: .atomic)
             } catch { return .failed(error.localizedDescription) }
         }
-        return .merged(local: localChanged, file: fileChanged)
+        return .merged(local: localChanged, file: writing)
     }
 
     /// At the start: sync when the setting is on, and follow the setting from then on. A

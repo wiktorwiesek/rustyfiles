@@ -103,6 +103,8 @@ final class SidebarView: FlippedView {
     var onSelect: ((Item) -> Void)?
     var onEject: ((URL) -> Void)?
     var onOpenInNewTab: ((URL) -> Void)?
+    /// Several folders as tabs, in this order.
+    var onOpenTabs: (([URL]) -> Void)?
     var onOpenInNewWindow: ((URL) -> Void)?
     var onDiskUsage: ((URL) -> Void)?
     /// A saved session in the sidebar was chosen (see `SessionAction`), or "Save session…" from its header.
@@ -197,7 +199,7 @@ final class SidebarView: FlippedView {
         let b = MenuBuilder()
         let folders = store.data.live(in: id).map { store.url($0.path) }.filter { FileManager.default.fileExists(atPath: $0.path) }
         b.add(String(localized: "Open all in tabs"), "square-plus", enabled: !folders.isEmpty) { [weak self] in
-            for u in folders { self?.onOpenInNewTab?(u) }
+            self?.onOpenTabs?(folders)
         }
         b.separator()
         b.add(String(localized: "Rename group…"), "pencil") { [weak self] in self?.renameGroup(id, groups[i].name) }
@@ -802,7 +804,9 @@ final class SidebarListView: HoverView {
         guard let last = heads.last, let id = items[i].groupID else { return nil }
         let store = FavoritesStore.shared
         if let before = heads.first(where: { r[$0].midY > p.y }) {
-            return (line(r[before], at: r[before].minY - 1), nil, { store.moveGroup(id, before: self.items[before].groupID) })
+            // (the target is named now: the list may be reloaded by the time the pointer is let go)
+            let beforeID = items[before].groupID
+            return (line(r[before], at: r[before].minY - 1), nil, { store.moveGroup(id, before: beforeID) })
         }
         // after the last group and its favorites
         var end = last

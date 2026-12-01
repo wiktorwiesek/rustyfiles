@@ -474,6 +474,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         sidebar.onOpenInNewTab = { [weak self] url in self?.openTab(url) }
         sidebar.onOpenInNewWindow = { url in AppDelegate.shared.openWindow(at: url) }
         sidebar.onDiskUsage = { [weak self] url in self?.navigate(to: BrowserTab.diskUsageURL(url)) }
+        sidebar.onOpenTabs = { [weak self] urls in self?.openTabs(urls) }
         titleBar.strip.menuFor = { [weak self] i in self?.tabMenu(i) }
         titleBar.strip.onMove = { [weak self] from, to in self?.moveTab(from, to) }
         titleBar.strip.onTearOff = { [weak self] i, at in self?.tearOff(i, at: at) }
@@ -626,7 +627,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         root.needsLayout = true
         // a tab that came from a saved session hasn't been listed yet: it is, now
         for (t, l) in panes {
-            if !t.isPage, t.folder == nil, t.error == nil, t.search == nil { load(t) } else { show(t, in: l) }
+            // (loadID 0: never listed. A load that is running isn't started again by switching tabs.)
+            if t.loadID == 0 { load(t) } else { show(t, in: l) }
         }
         watch()
         updateChrome()
@@ -695,6 +697,15 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         load(t)
         refreshTabs()
     }
+
+    /// Several tabs after the active one, in the order given (when new tabs don't take over, each
+    /// lands right after the active one, so they go in last to first).
+    func openTabs(_ urls: [URL]) {
+        for url in AppSettings.switchToNewTab ? urls : urls.reversed() { openTab(url) }
+    }
+
+    /// How many times each tab's listing was started (the self-test's).
+    var tabLoadCounts: [Int] { tabs.map(\.loadID) }
 
     /// The tabs' addresses, in order (paths, or rustyfiles:home / :settings).
     var tabAddresses: [String] { tabs.map { Sessions.string($0.url) } }
