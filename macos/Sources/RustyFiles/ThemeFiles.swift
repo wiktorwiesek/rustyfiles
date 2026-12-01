@@ -167,6 +167,94 @@ struct ThemeFile: Equatable {
         return out
     }
 
+    /// `original` (a theme.toml text) with this theme's colours in it: lines of colours that did not change
+    /// stay as they are, changed ones get the new value (a comment after it stays), colours this theme
+    /// no longer has are dropped, new ones go at the end of their table. Comments, unknown keys and
+    /// unknown tables are kept.
+    func rewriting(_ original: String) -> String {
+        var out: [String] = []
+        var section: Bool?
+        var inTable = false
+        // the last line of each look's table (its header or a colour in it), and of its dotted keys
+        var lastInTable: [Bool: Int] = [:], lastDotted: [Bool: Int] = [:]
+        var seen = Set<String>()
+        func look(_ name: String) -> Bool? {
+            switch name.trimmingCharacters(in: .whitespaces).lowercased() {
+            case "dark": true
+            case "light": false
+            default: nil
+            }
+        }
+        for raw in original.components(separatedBy: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("#") { out.append(raw); continue }
+            if line.hasPrefix("[") {
+                section = look(String(line.dropFirst().prefix { $0 != "]" }))
+                inTable = true
+                out.append(raw)
+                if let s = section { lastInTable[s] = out.count - 1 }
+                continue
+            }
+            guard let eq = raw.firstIndex(of: "=") else { out.append(raw); continue }
+            var key = raw[..<eq].trimmingCharacters(in: .whitespaces)
+            var isDark = section
+            var dotted = false
+            if !inTable, let dot = key.firstIndex(of: ".") {
+                isDark = look(String(key[..<dot]))
+                key = key[key.index(after: dot)...].trimmingCharacters(in: .whitespaces)
+                dotted = true
+            }
+            guard let isDark, let k = ThemeKey(rawValue: key), seen.insert("\(isDark)\(k.rawValue)").inserted else { out.append(raw); continue }
+            // the value and what follows it (a comment)
+            let after = raw[raw.index(after: eq)...]
+            let lead = after.prefix { $0 == " " || $0 == "\t" }
+            let body = after.dropFirst(lead.count)
+            var valueEnd = body.endIndex
+            if let quote = body.first, quote == "\"" || quote == "'" {
+                if let close = body.dropFirst().firstIndex(of: quote) { valueEnd = body.index(after: close) }
+            } else {
+                valueEnd = body.firstIndex { $0 == " " || $0 == "\t" || $0 == "#" } ?? body.endIndex
+            }
+            let old = RGBA(hex: String(body[..<valueEnd]).trimmingCharacters(in: CharacterSet(charactersIn: "\"'")))
+            switch self[dark: isDark][k] {
+            case nil:
+                // a value that was not a colour is not ours to drop
+                if old == nil { out.append(raw) }
+                else { continue }
+            case let new?:
+                if new == old {
+                    out.append(raw)
+                } else {
+                    out.append(String(raw[..<eq]) + "=" + (lead.isEmpty ? " " : String(lead)) + "\"\(new.hex)\"" + String(body[valueEnd...]))
+                }
+            }
+            if dotted { lastDotted[isDark] = out.count - 1 } else { lastInTable[isDark] = out.count - 1 }
+        }
+        for isDark in [true, false] {
+            let missing = ThemeKey.allCases.filter { self[dark: isDark][$0] != nil && !seen.contains("\(isDark)\($0.rawValue)") }
+            guard !missing.isEmpty else { continue }
+            let name = isDark ? "dark" : "light"
+            if let at = lastInTable[isDark] {
+                out.insert(contentsOf: missing.map { "\($0.rawValue) = \"\(self[dark: isDark][$0]!.hex)\"" }, at: at + 1)
+                // the other table's recorded places move down with the insertion
+                for (t, i) in lastInTable where i > at { lastInTable[t] = i + missing.count }
+                for (t, i) in lastDotted where i > at { lastDotted[t] = i + missing.count }
+            } else if let at = lastDotted[isDark] {
+                out.insert(contentsOf: missing.map { "\(name).\($0.rawValue) = \"\(self[dark: isDark][$0]!.hex)\"" }, at: at + 1)
+                for (t, i) in lastInTable where i > at { lastInTable[t] = i + missing.count }
+                for (t, i) in lastDotted where i > at && t != isDark { lastDotted[t] = i + missing.count }
+            } else {
+                while let last = out.last, last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { out.removeLast() }
+                if !out.isEmpty { out.append("") }
+                out.append("[\(name)]")
+                out += missing.map { "\($0.rawValue) = \"\(self[dark: isDark][$0]!.hex)\"" }
+                lastInTable[isDark] = out.count - 1
+                out.append("")
+            }
+        }
+        return out.joined(separator: "\n")
+    }
+
     var isEmpty: Bool { dark.isEmpty && light.isEmpty }
 }
 
@@ -280,9 +368,20 @@ enum ThemeStore {
         let fm = FileManager.default
         let from = folder.appendingPathComponent(id, isDirectory: true), to = folder.appendingPathComponent(name, isDirectory: true)
         if id.lowercased() == name.lowercased() {
+            // a different folder that already has the new name (case-sensitive volumes) is not ours to replace
+            if fm.fileExists(atPath: to.path) {
+                let a = try? from.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
+                let b = try? to.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
+                guard let a, let b, a.isEqual(b) else { throw CocoaError(.fileWriteFileExists) }
+            }
             let temp = folder.appendingPathComponent(".rename-" + UUID().uuidString, isDirectory: true)
             try fm.moveItem(at: from, to: temp)
-            try fm.moveItem(at: temp, to: to)
+            do {
+                try fm.moveItem(at: temp, to: to)
+            } catch {
+                try? fm.moveItem(at: temp, to: from)
+                throw error
+            }
         } else {
             try fm.moveItem(at: from, to: to)
         }
@@ -300,7 +399,10 @@ enum ThemeStore {
     static func save(_ file: ThemeFile, name: String) throws -> String {
         let dir = folder.appendingPathComponent(folderName(name), isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try file.serialised(title: name).write(to: dir.appendingPathComponent("theme.toml"), atomically: true, encoding: .utf8)
+        // a theme file that is there is changed where the colours changed, its comments and other keys kept
+        let target = dir.appendingPathComponent("theme.toml")
+        let text = (try? String(contentsOf: target, encoding: .utf8)).map { file.rewriting($0) } ?? file.serialised(title: name)
+        try text.write(to: target, atomically: true, encoding: .utf8)
         return dir.lastPathComponent
     }
 
