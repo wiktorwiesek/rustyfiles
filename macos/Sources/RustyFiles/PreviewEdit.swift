@@ -126,6 +126,19 @@ final class PreviewActionBar: FlippedView {
     var onRevert: (() -> Void)?
     var onSave: (() -> Void)?
     var onDone: (() -> Void)?
+    var onSummarise: (() -> Void)?
+
+    /// "Summarise" under the picture of a PDF or document, and what it answered.
+    enum Summary: Equatable {
+        case none
+        case available
+        case working
+        case result(String, byModel: Bool)
+    }
+
+    private(set) var summary: Summary = .none
+    private var summarise: ClosureButton!
+    private let summaryNote = NSTextField(wrappingLabelWithString: "")
 
     private(set) var state: State = .hidden
     private var edit: ClosureButton!
@@ -148,6 +161,12 @@ final class PreviewActionBar: FlippedView {
         revert = make(String(localized: "Revert")) { [weak self] in self?.onRevert?() }
         save = make(String(localized: "Save")) { [weak self] in self?.onSave?() }
         done = make(String(localized: "Done")) { [weak self] in self?.onDone?() }
+        summarise = make(String(localized: "Summarise")) { [weak self] in self?.onSummarise?() }
+        summarise.toolTip = String(localized: "A short summary of this document, made on this Mac")
+        summaryNote.font = Metrics.textXs
+        summaryNote.textColor = .labelColor
+        summaryNote.isSelectable = true
+        addSubview(summaryNote)
         edit.toolTip = String(localized: "Edit this text file here")
         save.keyEquivalent = ""
         save.toolTip = String(localized: "Write the changes to the file (⌘S)")
@@ -182,16 +201,33 @@ final class PreviewActionBar: FlippedView {
             dirty = d
         }
         [revert, save, done].forEach { $0.isHidden = !editing }
+        summarise.isHidden = summary == .none || summary == .working || editing
         revert.isEnabled = dirty
         save.isEnabled = dirty
-        isHidden = state == .hidden
+        isHidden = state == .hidden && summary == .none
+        needsLayout = true
+    }
+
+    func setSummary(_ s: Summary) {
+        summary = s
+        summarise.isHidden = s == .none || s == .working
+        if case .result(let text, let byModel) = s {
+            let head = byModel ? String(localized: "Summary (Apple Intelligence)") : String(localized: "Key sentences")
+            summaryNote.stringValue = head + "\n" + text
+        } else if s == .working {
+            summaryNote.stringValue = String(localized: "Summarising…")
+        } else {
+            summaryNote.stringValue = ""
+        }
+        if case .result = s { summarise.title = String(localized: "Summarise Again") } else { summarise.title = String(localized: "Summarise") }
+        isHidden = state == .hidden && summary == .none
         needsLayout = true
     }
 
     /// Lays the strip out for `width` and returns how high it is (0 when hidden).
     @discardableResult
     func fit(width: CGFloat) -> CGFloat {
-        guard state != .hidden else { return 0 }
+        guard state != .hidden || summary != .none else { return 0 }
         var y: CGFloat = 0
         switch state {
         case .canEdit:
@@ -209,6 +245,20 @@ final class PreviewActionBar: FlippedView {
             }
             y = 22
         default: break
+        }
+        if !summarise.isHidden {
+            summarise.sizeToFit()
+            let x: CGFloat = state == .canEdit ? edit.frame.maxX + 6 : 0
+            summarise.frame = NSRect(x: x, y: 0, width: max(summarise.frame.width, 70), height: 22)
+            y = 22
+        }
+        if !summaryNote.stringValue.isEmpty {
+            summaryNote.preferredMaxLayoutWidth = width
+            let h = summaryNote.sizeThatFits(NSSize(width: width, height: 2000)).height
+            summaryNote.frame = NSRect(x: 0, y: y == 0 ? 0 : y + 6, width: width, height: h)
+            y = summaryNote.frame.maxY
+        } else {
+            summaryNote.frame = .zero
         }
         if !note.stringValue.isEmpty {
             note.preferredMaxLayoutWidth = width

@@ -46,7 +46,7 @@ enum ViewMode: String, CaseIterable {
 @MainActor
 final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate,
     NSCollectionViewDataSource, NSCollectionViewDelegate, NSCollectionViewDelegateFlowLayout,
-    @preconcurrency QLPreviewPanelDataSource, @preconcurrency QLPreviewPanelDelegate
+    @preconcurrency QLPreviewPanelDataSource, @preconcurrency QLPreviewPanelDelegate, QuickLookOwner
 {
     let card = CardView()
     let commandBar = CommandBarView()
@@ -2372,16 +2372,25 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
 
     private var previewURLs: [URL] = []
 
+    /// Space: the app's own panel (rich previews, folders and archives as lists, pictures with Live Text, a
+    /// filmstrip, arrows that step through the list); Apple's Quick Look panel stays for items inside an open
+    /// archive and when asked for by the panel's "macOS Quick Look" button.
     func toggleQuickLook() {
+        if QuickLookPanel.shared.isVisible {
+            return QuickLookPanel.shared.closePanel()
+        }
         guard let panel = QLPreviewPanel.shared() else { return }
         if QLPreviewPanel.sharedPreviewPanelExists() && panel.isVisible {
             panel.orderOut(nil)
+        } else if archive == nil, !selectedURLs.isEmpty {
+            QuickLookPanel.shared.present(owner: self)
         } else {
             panel.makeKeyAndOrderFront(nil)
         }
     }
 
     private func refreshQuickLook() {
+        if QuickLookPanel.shared.isVisible, QuickLookPanel.shared.owner === self { QuickLookPanel.shared.refresh() }
         if let archive {
             previewURLs = []
             guard QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.isVisible, panel.dataSource === self
@@ -2412,6 +2421,44 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         panel.dataSource = nil
         panel.delegate = nil
     }
+
+    // MARK: the app's Quick Look panel (QuickLookOwner)
+
+    /// The selection, and the files around the one in focus (or the selection itself when there are several).
+    func quickLookContext() -> QuickLookContext {
+        let selection = selectedURLs
+        let focusRow = viewMode == .details && selectedRows.contains(table.selectedRow) ? table.selectedRow : selectedRows.first
+        guard let folder, let focusRow else { return QuickLookContext(selection: selection, neighbours: selection, current: 0) }
+        if selection.count > 1 {
+            let focus = folder.childPath(row: UInt32(focusRow)).map(URL.init(fileURLWithPath:))
+            return QuickLookContext(selection: selection, neighbours: selection, current: focus.flatMap { selection.firstIndex(of: $0) } ?? 0)
+        }
+        let lo = max(focusRow - 12, 0), hi = min(focusRow + 12, Int(folder.count()) - 1)
+        var urls: [URL] = []
+        var current = 0
+        for r in lo...max(hi, lo) {
+            // folders are shown too: their own list is the preview
+            guard let p = folder.childPath(row: UInt32(r)) else { continue }
+            if r == focusRow { current = urls.count }
+            urls.append(URL(fileURLWithPath: p))
+        }
+        return QuickLookContext(selection: selection, neighbours: urls, current: current)
+    }
+
+    func quickLookStep(_ event: NSEvent) {
+        (viewMode == .details ? table as NSView : tiles).keyDown(with: event)
+    }
+
+    func quickLookChoose(_ url: URL) { reselect(url) }
+
+    func quickLookUseSystem() {
+        QuickLookPanel.shared.closePanel()
+        guard let panel = QLPreviewPanel.shared() else { return }
+        card.window?.makeKeyAndOrderFront(nil)
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    func quickLookClosed() {}
 
     func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { previewURLs.count }
 

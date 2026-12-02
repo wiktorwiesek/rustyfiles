@@ -1554,6 +1554,17 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         }
     }
 
+    /// Development aid (RF_DEMO_RICH): presses things in the rich preview, in the pane or on Space's panel.
+    func demoRich(_ spec: String) {
+        if QuickLookPanel.shared.isVisible { QuickLookPanel.shared.stage.demo(spec) } else { list.previewPane.demoRich(spec) }
+    }
+
+    /// Development aid (RF_DEMO_QUICKLOOK=1 or 1,3): those rows selected and Space's panel open on them.
+    func demoQuickLook(rows: [Int]) {
+        list.table.selectRowIndexes(IndexSet(rows), byExtendingSelection: false)
+        QuickLookPanel.shared.present(owner: list)
+    }
+
     /// Development aid (RF_DEMO_MENU): opens the list's menu as a right-click would.
     func demoMenu(item: Bool, rows: Int = 1) {
         if item { list.table.selectRowIndexes(IndexSet(0..<rows), byExtendingSelection: false) } else { list.table.deselectAll(nil) }
