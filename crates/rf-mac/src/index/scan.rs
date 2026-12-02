@@ -41,10 +41,20 @@ impl Filter {
         self.skip_names.contains(name) || self.excludes.iter().any(|e| e == path)
     }
 
+    /// Whether `path` is an excluded folder or inside one.
+    pub fn in_excluded(&self, path: &str) -> bool {
+        self.excludes.iter().any(|e| path == e || (path.len() > e.len() && path.starts_with(e.as_str()) && path.as_bytes()[e.len()] == b'/'))
+    }
+
     /// Whether a change at `path` is inside what is left out (a path under an excluded folder, or
     /// with a skipped folder on the way). `rest` is the path below its root.
-    pub fn is_inside_skipped(&self, path: &str, rest: &str) -> bool {
-        if self.excludes.iter().any(|e| path.len() > e.len() && path.starts_with(e.as_str()) && path.as_bytes()[e.len()] == b'/') {
+    /// `root` is the index folder that holds the path: an excluded folder outside it (the exclusion of an outer
+    /// root) does not apply inside it.
+    pub fn is_inside_skipped(&self, root: &str, path: &str, rest: &str) -> bool {
+        let root = root.trim_end_matches('/');
+        if self.excludes.iter().any(|e| {
+            path.len() > e.len() && path.starts_with(e.as_str()) && path.as_bytes()[e.len()] == b'/' && e.len() > root.len() && e.starts_with(root)
+        }) {
             return true;
         }
         let mut comps = rest.split('/').filter(|c| !c.is_empty()).peekable();
@@ -112,6 +122,31 @@ pub fn list_dir(path: &str) -> Option<Vec<Listed>> {
 pub enum Change {
     Upsert { path: String, flags: u8, size: u64, mtime: u32 },
     Remove(String),
+}
+
+/// The roots to index: real folders, once each; a root that lies inside another is dropped unless the other leaves the
+/// area out (an excluded folder, which is then read through the inner root). Order is kept.
+pub fn normalize_roots(roots: &[String], excludes: &[String]) -> Vec<String> {
+    let f = Filter { excludes: excludes.iter().map(|e| e.trim_end_matches('/').to_string()).filter(|e| !e.is_empty()).collect(), skip_names: HashSet::new() };
+    let clean: Vec<String> = {
+        let mut seen = Vec::new();
+        for r in roots {
+            let r = if r.len() > 1 { r.trim_end_matches('/').to_string() } else { r.clone() };
+            if !r.is_empty() && !seen.contains(&r) {
+                seen.push(r);
+            }
+        }
+        seen
+    };
+    clean
+        .iter()
+        .filter(|r| {
+            !clean.iter().any(|o| {
+                o != *r && (o == "/" || r.starts_with(&format!("{o}/"))) && !f.in_excluded(r)
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 fn child_path(dir: &str, name: &str) -> String {
@@ -299,10 +334,12 @@ mod tests {
         assert!(s.lookup(&format!("{root}/ex")).is_some() && s.lookup(&format!("{root}/ex/inner")).is_none());
         assert!(s.lookup(&format!("{root}/.hid/h")).is_some());
         let f = Filter::new(&cfg);
-        assert!(f.is_inside_skipped(&format!("{root}/ex/inner"), "ex/inner"));
-        assert!(f.is_inside_skipped(&format!("{root}/node_modules/p"), "node_modules/p"));
-        assert!(!f.is_inside_skipped(&format!("{root}/node_modules"), "node_modules"));
-        assert!(!f.is_inside_skipped(&format!("{root}/a"), "a"));
+        assert!(f.is_inside_skipped(&root, &format!("{root}/ex/inner"), "ex/inner"));
+        assert!(f.is_inside_skipped(&root, &format!("{root}/node_modules/p"), "node_modules/p"));
+        assert!(!f.is_inside_skipped(&root, &format!("{root}/node_modules"), "node_modules"));
+        assert!(!f.is_inside_skipped(&root, &format!("{root}/a"), "a"));
+        // another root's exclusion does not apply inside a root that lies below it
+        assert!(!f.is_inside_skipped(&format!("{root}/ex/inner"), &format!("{root}/ex/inner/x"), "x"));
 
         // a folder compared with the disk: one new, one gone, one changed
         let mut s = s;

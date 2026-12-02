@@ -29,9 +29,41 @@ pub fn size_groups(s: &Store, min: u64) -> Vec<(u64, Vec<String>)> {
         }
         by_size.entry(s.size[id]).or_default().push(id as u32);
     }
-    let mut groups: Vec<(u64, Vec<String>)> = by_size.into_iter().filter(|(_, v)| v.len() > 1).map(|(size, v)| (size, v.into_iter().map(|id| s.path_of(id)).collect())).collect();
+    // a path once only (folders indexed twice, or inside one another, list a file twice)
+    let mut groups: Vec<(u64, Vec<String>)> = by_size
+        .into_iter()
+        .filter(|(_, v)| v.len() > 1)
+        .filter_map(|(size, v)| {
+            let mut paths: Vec<String> = v.into_iter().map(|id| s.path_of(id)).collect();
+            paths.sort();
+            paths.dedup();
+            (paths.len() > 1).then_some((size, paths))
+        })
+        .collect();
     groups.sort_by(|a, b| (b.0 * b.1.len() as u64).cmp(&(a.0 * a.1.len() as u64)).then(a.0.cmp(&b.0)));
     groups
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::store::{Item, Store};
+    use super::*;
+
+    #[test]
+    fn a_path_listed_twice_is_one_file() {
+        let mut s = Store::default();
+        // two roots over one tree (a folder indexed twice) give the same path twice
+        let a = s.add_root("/r");
+        let b = s.add_root("/r");
+        for root in [a, b] {
+            s.insert(root, &Item { name: "big.bin".into(), flags: 0, size: 5000, mtime: 1 });
+        }
+        assert!(size_groups(&s, 1000).is_empty());
+        s.insert(a, &Item { name: "twin.bin".into(), flags: 0, size: 5000, mtime: 1 });
+        let g = size_groups(&s, 1000);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].1, ["/r/big.bin", "/r/twin.bin"]);
+    }
 }
 
 fn store_dead() -> u8 {
@@ -84,7 +116,12 @@ impl IndexDuplicateScan {
             .name("rf-duplicates".into())
             .spawn(move || {
                 super::scan::low_priority();
-                candidates.par_iter().for_each(|(size, paths)| {
+                // a pool of its own: reads that wait on the disk must not hold up the searches, which use rayon's global pool
+                let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(3).thread_name(|i| format!("rf-dup-{i}")).build() else {
+                    done.store(true, Ordering::Release);
+                    return;
+                };
+                pool.install(|| candidates.par_iter().for_each(|(size, paths)| {
                     let split = |paths: &[String], head_only: bool| -> Vec<Vec<String>> {
                         let hashed: Vec<(Option<u64>, &String)> = paths.par_iter().map(|p| (hash_file(p, head_only, &cancelled, &bytes), p)).collect();
                         let mut m: HashMap<u64, Vec<String>> = HashMap::new();
@@ -102,7 +139,7 @@ impl IndexDuplicateScan {
                         }
                     }
                     files_done.fetch_add(paths.len() as u64, Ordering::Relaxed);
-                });
+                }));
                 groups.lock().unwrap().sort_by(|a, b| (b.size * b.paths.len() as u64).cmp(&(a.size * a.paths.len() as u64)));
                 done.store(true, Ordering::Release);
             })

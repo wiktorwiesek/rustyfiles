@@ -176,20 +176,29 @@ impl Store {
     }
 
     /// The root that holds `path` (or is it), and what is left of the path below it.
+    /// With roots inside one another the longest (most specific) one holds the path.
     pub fn root_for<'a>(&self, path: &'a str) -> Option<(u32, &'a str)> {
+        let mut best: Option<(u32, &'a str, usize)> = None;
         for &r in &self.roots {
             let rn = self.name_str(r);
             let rn: &str = rn.trim_end_matches('/');
-            if path == rn || (rn.is_empty() && path.starts_with('/')) {
-                return Some((r, ""));
-            }
-            if let Some(rest) = path.strip_prefix(rn) {
-                if let Some(rest) = rest.strip_prefix('/') {
-                    return Some((r, rest));
+            let rest = if path == rn || (rn.is_empty() && path.starts_with('/')) {
+                Some(if rn.is_empty() { path.trim_start_matches('/') } else { "" })
+            } else {
+                path.strip_prefix(rn).and_then(|rest| rest.strip_prefix('/'))
+            };
+            if let Some(rest) = rest {
+                if best.is_none_or(|b| rn.len() > b.2) {
+                    best = Some((r, rest, rn.len()));
                 }
             }
         }
-        None
+        best.map(|b| (b.0, b.1))
+    }
+
+    /// The names of the roots (full paths).
+    pub fn root_names(&self) -> Vec<String> {
+        self.roots.iter().map(|&r| self.name_str(r).into_owned()).collect()
     }
 
     /// The row for an absolute path.

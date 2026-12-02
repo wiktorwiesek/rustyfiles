@@ -59,6 +59,8 @@ impl From<&Config> for IndexConfig {
 
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct IndexStats {
+    /// False when another app holds the index folder: this index is kept in memory only.
+    pub persistent: bool,
     /// "empty", "building" or "ready".
     pub phase: String,
     pub entries: u64,
@@ -119,7 +121,23 @@ struct Meta {
     base_len: u64,
 }
 
+unsafe extern "C" {
+    fn flock(fd: i32, op: i32) -> i32;
+}
+
+/// Takes the folder's lock for this process (None: another process, or another handle, has it).
+fn lock_folder(dir: &Path) -> Option<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("index.lock")).ok()?;
+    // LOCK_EX | LOCK_NB
+    (unsafe { flock(f.as_raw_fd(), 2 | 4) } == 0).then_some(f)
+}
+
 struct Inner {
+    /// Held while this index owns its folder; without it (another app has the folder) the index lives in memory only.
+    lock: Option<std::fs::File>,
+    /// Set while `clear` waits for a long refresh: the refresh stops between folders.
+    stopping: AtomicBool,
     dir: PathBuf,
     store: RwLock<Store>,
     meta: Mutex<Meta>,
@@ -157,8 +175,21 @@ impl Inner {
         self.dir.join("index.log")
     }
 
+    fn persists(&self) -> bool {
+        self.lock.is_some()
+    }
+
     fn load(&self) {
-        let Some(l) = persist::load_base(&self.base_path()) else { return };
+        if !self.persists() {
+            return;
+        }
+        // a base that panics the loader is as good as a corrupt one: the index is built again
+        let loaded = std::panic::catch_unwind(|| persist::load_base(&self.base_path())).ok().flatten();
+        let Some(l) = loaded else {
+            let _ = std::fs::remove_file(self.base_path());
+            let _ = std::fs::remove_file(self.log_path());
+            return;
+        };
         let mut store = l.store;
         let mut checkpoint = l.checkpoint;
         let journal = match persist::replay(&self.log_path(), l.base_id, &mut store) {
@@ -214,9 +245,11 @@ impl Inner {
                 }
                 let built_at = now_secs();
                 *this.store.write().unwrap() = fresh;
-                let saved = {
+                let saved = if this.persists() {
                     let s = this.store.read().unwrap();
                     persist::save_base(&s, &cfg, built_at, checkpoint, &this.base_path())
+                } else {
+                    Err(std::io::Error::other("in memory"))
                 };
                 let mut base_len = 0;
                 let mut base_id = 0;
@@ -261,7 +294,21 @@ impl Inner {
             self.refresh_path(p, false, &filter, &mut changes);
         }
         for p in &deep {
-            self.refresh_path(p, true, &filter, &mut changes);
+            // a rescan reported for a folder above the index folders (events are merged upwards) is a rescan of each
+            // index folder below it
+            let p = if p.len() > 1 { p.trim_end_matches('/') } else { p.as_str() };
+            let inside = self.store.read().unwrap().root_for(p).is_some();
+            if inside {
+                self.refresh_path(p, true, &filter, &mut changes);
+            } else {
+                let below: Vec<String> = {
+                    let s = self.store.read().unwrap();
+                    s.root_names().into_iter().filter(|r| p == "/" || r.starts_with(&format!("{p}/"))).collect()
+                };
+                for r in below {
+                    self.refresh_path(&r, true, &filter, &mut changes);
+                }
+            }
         }
         self.commit(changes, event_id);
     }
@@ -275,7 +322,7 @@ impl Inner {
                 None => return,
             }
         };
-        if filter.is_inside_skipped(path, &rest) {
+        if filter.is_inside_skipped(&root_name, path, &rest) {
             return;
         }
         let dev = {
@@ -318,6 +365,9 @@ impl Inner {
         };
         let mut stack = vec![start];
         while let Some(p) = stack.pop() {
+            if self.stopping.load(Ordering::Relaxed) {
+                return;
+            }
             let Some(listing) = scan::list_dir(&p) else {
                 if !Path::new(&p).exists() {
                     let mut s = self.store.write().unwrap();
@@ -384,6 +434,9 @@ impl Inner {
             }
             (m.cfg.clone(), m.built_at, m.checkpoint)
         };
+        if !self.persists() {
+            return;
+        }
         let saved = {
             let s = self.store.read().unwrap();
             persist::save_base(&s, &cfg, built_at, checkpoint, &self.base_path())
@@ -406,7 +459,10 @@ impl IndexHandle {
     pub fn open(dir: String) -> Arc<IndexHandle> {
         let dir = PathBuf::from(dir);
         let _ = std::fs::create_dir_all(&dir);
+        let lock = lock_folder(&dir);
         let inner = Arc::new(Inner {
+            lock,
+            stopping: AtomicBool::new(false),
             dir,
             store: RwLock::new(Store::default()),
             meta: Mutex::new(Meta::default()),
@@ -431,7 +487,8 @@ impl IndexHandle {
     /// are read in the background. `event_id` is the file-event id now (changes after it are
     /// reported to `refresh`). Returns whether a scan is running.
     pub fn configure(&self, cfg: IndexConfig, event_id: u64) -> bool {
-        let want: Config = (&cfg).into();
+        let mut want: Config = (&cfg).into();
+        want.roots = scan::normalize_roots(&want.roots, &want.excludes);
         {
             let m = self.inner.meta.lock().unwrap();
             if m.cfg == want && m.phase != 0 {
@@ -493,7 +550,7 @@ impl IndexHandle {
         let s = self.inner.store.read().unwrap();
         let path = if path.len() > 1 { path.trim_end_matches('/') } else { path.as_str() };
         match s.root_for(path) {
-            Some((_, rest)) => !scan::Filter::new(&cfg).is_inside_skipped(path, rest) && s.lookup(path).is_some(),
+            Some((r, rest)) => !scan::Filter::new(&cfg).is_inside_skipped(&s.name_str(r), path, rest) && s.lookup(path).is_some(),
             None => false,
         }
     }
@@ -505,6 +562,7 @@ impl IndexHandle {
             (s.live() as u64, s.mem_bytes())
         };
         IndexStats {
+            persistent: self.inner.persists(),
             phase: match m.phase {
                 0 => "empty",
                 1 => "building",
@@ -607,12 +665,17 @@ impl IndexHandle {
     pub fn clear(&self) {
         self.inner.build_id.fetch_add(1, Ordering::SeqCst);
         self.inner.cancel.lock().unwrap().store(true, Ordering::Relaxed);
+        self.inner.stopping.store(true, Ordering::Relaxed);
         let _b = self.inner.build_lock.lock().unwrap();
         let _g = self.inner.refresh_lock.lock().unwrap();
+        self.inner.stopping.store(false, Ordering::Relaxed);
         *self.inner.journal.lock().unwrap() = None;
         *self.inner.store.write().unwrap() = Store::default();
-        let _ = std::fs::remove_file(self.inner.base_path());
-        let _ = std::fs::remove_file(self.inner.log_path());
+        // only the index that owns the folder deletes what is in it
+        if self.inner.persists() {
+            let _ = std::fs::remove_file(self.inner.base_path());
+            let _ = std::fs::remove_file(self.inner.log_path());
+        }
         let mut m = self.inner.meta.lock().unwrap();
         *m = Meta::default();
         self.inner.log_len_cache.store(0, Ordering::Relaxed);
@@ -690,6 +753,12 @@ pub fn index_generate_tree(root: String, files: u64, per_dir: u32) -> u64 {
         }
     }
     made
+}
+
+/// The folders an index is to read: real paths once each, a folder inside another dropped (unless that one leaves it out).
+#[uniffi::export]
+pub fn index_normalize_roots(roots: Vec<String>, excludes: Vec<String>) -> Vec<String> {
+    scan::normalize_roots(&roots, &excludes)
 }
 
 /// Reads a typed search as a query, without an index (for showing how it was understood).
@@ -848,6 +917,98 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&store_dir);
         let _ = std::fs::metadata("/").map(|m| m.dev());
+    }
+
+    #[test]
+    fn nested_roots_longest_wins_and_normalise() {
+        let data = scratch("nest");
+        let store_dir = scratch("nest-store");
+        for p in ["lib/skipme/in/inner.txt", "lib/keep.txt", "top.txt", "other/o.txt"] {
+            let f = data.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(&f, b"x").unwrap();
+        }
+        let root = data.display().to_string();
+        let lib = format!("{root}/lib");
+        // the outer root leaves lib out; lib/skipme is read through its own root
+        let inner = format!("{root}/lib/skipme");
+        assert_eq!(index_normalize_roots(vec![root.clone(), format!("{root}/other"), root.clone(), inner.clone()], vec![lib.clone()]), [root.clone(), inner.clone()]);
+        assert_eq!(index_normalize_roots(vec![format!("{root}/other"), root.clone()], vec![]), [root.clone()]);
+        assert_eq!(index_normalize_roots(vec!["/".into(), root.clone()], vec![]), ["/"]);
+        let cfg = IndexConfig { roots: vec![root.clone(), inner.clone()], excludes: vec![lib.clone()], skip_names: vec![], journal: String::new() };
+        let h = IndexHandle::open(store_dir.display().to_string());
+        h.configure(cfg, 1);
+        wait_ready(&h);
+        assert!(find(&h, "inner").len() == 1 && find(&h, "keep").is_empty() && find(&h, "top") == ["top.txt"]);
+        // the inner root is kept up to date although the outer one excludes its folder
+        assert!(h.covers(inner.clone()));
+        std::fs::write(data.join("lib/skipme/in/new-file.txt"), b"y").unwrap();
+        std::fs::remove_file(data.join("lib/skipme/in/inner.txt")).unwrap();
+        h.refresh(vec![format!("{inner}/in")], false, 2);
+        assert_eq!(find(&h, "new-file"), ["new-file.txt"]);
+        assert!(find(&h, "inner").is_empty());
+        // …and what the outer root excludes outside it is not read
+        std::fs::write(data.join("lib/keep2.txt"), b"y").unwrap();
+        h.refresh(vec![lib.clone()], false, 3);
+        assert!(find(&h, "keep2").is_empty());
+        // a rescan reported for a folder above the roots reads each root below it
+        std::fs::write(data.join("late.txt"), b"y").unwrap();
+        h.refresh(vec![data.parent().unwrap().display().to_string()], true, 4);
+        assert_eq!(find(&h, "late"), ["late.txt"]);
+        h.clear();
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    #[test]
+    fn a_second_handle_on_a_folder_lives_in_memory_and_leaves_the_files_alone() {
+        let data = scratch("lock-data");
+        let store_dir = scratch("lock-store");
+        std::fs::write(data.join("a.txt"), b"x").unwrap();
+        let cfg = IndexConfig { roots: vec![data.display().to_string()], excludes: vec![], skip_names: vec![], journal: String::new() };
+        let first = IndexHandle::open(store_dir.display().to_string());
+        assert!(first.stats().persistent);
+        first.configure(cfg.clone(), 1);
+        wait_ready(&first);
+        let on_disk = first.disk_bytes();
+        assert!(on_disk > 0);
+        let second = IndexHandle::open(store_dir.display().to_string());
+        assert!(!second.stats().persistent && second.stats().phase == "empty", "it does not read the other's files");
+        second.configure(cfg, 1);
+        wait_ready(&second);
+        std::fs::write(data.join("b.txt"), b"x").unwrap();
+        second.refresh(vec![data.display().to_string()], false, 2);
+        assert_eq!(find(&second, "b.txt"), ["b.txt"]);
+        assert_eq!(second.stats().written_base + second.stats().written_log, 0);
+        second.clear();
+        assert_eq!(first.disk_bytes(), on_disk, "a clear of the one without the lock deletes nothing");
+        first.clear();
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    #[test]
+    fn a_corrupt_base_on_disk_means_a_fresh_index_not_a_crash() {
+        let data = scratch("bad-data");
+        let store_dir = scratch("bad-store");
+        std::fs::write(data.join("a.txt"), b"x").unwrap();
+        let cfg = IndexConfig { roots: vec![data.display().to_string()], excludes: vec![], skip_names: vec![], journal: String::new() };
+        let h = IndexHandle::open(store_dir.display().to_string());
+        h.configure(cfg, 1);
+        wait_ready(&h);
+        drop(h);
+        let base = store_dir.join("index.base");
+        let mut bytes = std::fs::read(&base).unwrap();
+        let n = bytes.len();
+        for b in &mut bytes[n / 2..n - 8] {
+            *b = 0xEE;
+        }
+        std::fs::write(&base, &bytes).unwrap();
+        let h2 = IndexHandle::open(store_dir.display().to_string());
+        assert_eq!(h2.stats().phase, "empty");
+        h2.clear();
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&store_dir);
     }
 
     /// A scan of real folders: `RF_INDEX_BENCH_ROOTS=/a:/b cargo test --release real_roots -- --nocapture`.

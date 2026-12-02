@@ -71,13 +71,30 @@ final class IndexService {
     static var storeDir: URL {
         if let o = storeDirOverride { return o }
         if let d = ProcessInfo.processInfo.environment["RF_INDEX_DIR"] { return URL(fileURLWithPath: d, isDirectory: true) }
-        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("rustyfiles/index", isDirectory: true)
+        return defaultDir(bundleID: Bundle.main.bundleIdentifier, development: ProcessInfo.processInfo.environment["RF_NOFERRY"] != nil)
+    }
+
+    /// The installed app keeps its index in Application Support; another bundle id (a development copy) has a folder of its own,
+    /// and a copy run for development (RF_NOFERRY) keeps it in the temporary folder, so none of them touches the real index.
+    static func defaultDir(bundleID: String?, development: Bool) -> URL {
+        let id = bundleID ?? "com.rustyfiles.mac"
+        if development {
+            return FileManager.default.temporaryDirectory.appendingPathComponent("rustyfiles-index-\(id)", isDirectory: true)
+        }
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("rustyfiles", isDirectory: true)
+        return support.appendingPathComponent(id == "com.rustyfiles.mac" ? "index" : "index-\(id)", isDirectory: true)
     }
 
     private(set) var handle: IndexHandle?
     private var watcher: IndexWatcher?
     private var starting = false
     private var buildTimer: Timer?
+    /// Counts the times the index was turned off: a start that began before one must not bring the index back.
+    private var epoch = 0
+    /// A start was asked for while one was under way: it runs again when that one ends.
+    private var restartAfter = false
+    /// The files of an index turned off are deleted in the background; a start waits for that.
+    private var clearTask: Task<Void, Never>?
 
     /// The real path of `path` (links resolved, "/tmp" as "/private/tmp"): what file events and the index name. Foundation's
     /// `resolvingSymlinksInPath` turns "/private/var" back into "/var", which is not what the file system reports.
@@ -118,21 +135,31 @@ final class IndexService {
         var roots: [String] = []
         for f in AppSettings.indexFolders {
             let p = Self.realPath(f)
-            if !roots.contains(p), FileManager.default.fileExists(atPath: p) { roots.append(p) }
+            if FileManager.default.fileExists(atPath: p) { roots.append(p) }
         }
         var excludes: [String] = []
         if roots.contains(home), !roots.contains(home + "/Library") { excludes.append(home + "/Library") }
+        // one folder inside another is read once (unless the outer one leaves it out)
+        roots = indexNormalizeRoots(roots: roots, excludes: excludes)
         return IndexConfig(roots: roots, excludes: excludes, skipNames: AppSettings.indexSkipDeps ? Self.skipNames : [], journal: IndexWatcher.journalID(roots))
     }
 
     /// Opens the index, makes it cover the settings' folders (a scan in the background when it does not yet) and
     /// follows the folders' changes. First use starts it; later calls do nothing unless the settings changed.
     func start(force: Bool = false) {
-        guard enabled, !starting, force || handle == nil || watcher == nil && !config().roots.isEmpty else { return }
+        guard enabled else { return }
+        if starting {
+            if force { restartAfter = true }
+            return
+        }
+        guard force || handle == nil || watcher == nil && !config().roots.isEmpty else { return }
         starting = true
         let dir = Self.storeDir
         let existing = handle
+        let mine = epoch
+        let pendingClear = clearTask
         Task.detached(priority: .utility) {
+            await pendingClear?.value
             let h = existing ?? IndexHandle.open(dir: dir.path)
             let cfg = await MainActor.run { IndexService.shared.config() }
             let since = h.stats().checkpoint
@@ -142,27 +169,53 @@ final class IndexService {
             let scanning = !cfg.roots.isEmpty && h.configure(cfg: cfg, eventId: now)
             await MainActor.run {
                 let s = IndexService.shared
+                // turned off while this was starting: nothing is kept
+                guard s.epoch == mine, s.enabled else {
+                    s.starting = false
+                    let before = s.clearTask
+                    s.clearTask = Task.detached {
+                        await before?.value
+                        h.clear()
+                    }
+                    if s.restartAfter, s.enabled {
+                        s.restartAfter = false
+                        s.start(force: true)
+                    }
+                    return
+                }
                 s.handle = h
                 s.starting = false
+                s.watcher?.invalidate()
                 s.watcher = nil
                 if !cfg.roots.isEmpty {
-                    s.watcher = IndexWatcher(handle: h, roots: cfg.roots, since: sameJournal && !scanning && since > 0 ? since : UInt64.max, skip: IndexService.skipFilter(cfg)) {
+                    // a scan reads folders while changes arrive: the feed starts at the id the scan began at, so none is lost
+                    let from = scanning ? now : (sameJournal && since > 0 ? since : UInt64.max)
+                    s.watcher = IndexWatcher(handle: h, roots: cfg.roots, since: from, skip: IndexService.skipFilter(cfg)) {
                         NotificationCenter.default.post(name: .rfIndexChanged, object: nil)
                     }
                 }
                 s.watchBuild()
                 NotificationCenter.default.post(name: .rfIndexChanged, object: nil)
+                if s.restartAfter {
+                    s.restartAfter = false
+                    s.start(force: true)
+                }
             }
         }
     }
 
     /// Whether a change at `path` is worth reporting to the index (cheap checks only; the core checks again).
     nonisolated static func skipFilter(_ cfg: IndexConfig) -> @Sendable (String) -> Bool {
+        let roots = cfg.roots.map { $0.hasSuffix("/") ? $0 : $0 + "/" }
         let excludes = cfg.excludes.map { $0 + "/" }
         let names = cfg.skipNames.map { "/" + $0 + "/" }
         return { path in
             let p = path.hasSuffix("/") ? path : path + "/"
-            return excludes.contains { p.hasPrefix($0) } || names.contains { p.contains($0) }
+            // what is left out is judged inside the most specific index folder that holds the path
+            guard let root = roots.filter({ p.hasPrefix($0) }).max(by: { $0.count < $1.count }) else { return false }
+            if excludes.contains(where: { p.hasPrefix($0) && $0.count > root.count && $0.hasPrefix(root) }) { return true }
+            let below = p.dropFirst(root.count - 1)
+            return names.contains { below.contains($0) }
         }
     }
 
@@ -174,13 +227,22 @@ final class IndexService {
 
     /// Turns the index off: nothing is watched, held or kept (the files are deleted).
     func stop(deleteFiles: Bool) {
+        epoch += 1
+        restartAfter = false
+        watcher?.invalidate()
         watcher = nil
         buildTimer?.invalidate()
         buildTimer = nil
-        if deleteFiles { handle?.clear() }
-        if deleteFiles { try? FileManager.default.removeItem(at: Self.storeDir.appendingPathComponent("index.base")) }
+        // emptying the index can wait for a long refresh to stop: not on the main thread
+        if deleteFiles, let h = handle {
+            let before = clearTask
+            clearTask = Task.detached {
+                await before?.value
+                h.clear()
+            }
+        }
         handle = nil
-        starting = false
+        // (a start under way ends by itself: it sees it was turned off and clears what it opened)
     }
 
     func rebuild() {
@@ -296,7 +358,16 @@ final class IndexWatcher: @unchecked Sendable {
         self.skip = skip
         self.changed = changed
         lastGeneration = handle.stats().generation
-        var ctx = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(), retain: nil, release: nil, copyDescription: nil)
+        // the stream holds the watcher while it runs (a callback in flight never meets a freed one); `invalidate` lets go
+        var ctx = FSEventStreamContext(
+            version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
+            retain: { info in
+                if let info { _ = Unmanaged<IndexWatcher>.fromOpaque(info).retain() }
+                return info
+            },
+            release: { info in
+                if let info { Unmanaged<IndexWatcher>.fromOpaque(info).release() }
+            }, copyDescription: nil)
         let callback: FSEventStreamCallback = { _, info, count, paths, flags, ids in
             guard let info else { return }
             let me = Unmanaged<IndexWatcher>.fromOpaque(info).takeUnretainedValue()
@@ -313,13 +384,6 @@ final class IndexWatcher: @unchecked Sendable {
         }
     }
 
-    deinit {
-        if let stream {
-            FSEventStreamStop(stream)
-            FSEventStreamInvalidate(stream)
-            FSEventStreamRelease(stream)
-        }
-    }
 
     static func currentEventID() -> UInt64 { FSEventsGetCurrentEventId() }
 
@@ -340,6 +404,19 @@ final class IndexWatcher: @unchecked Sendable {
         if flags & lost != 0 { deep.insert(path) } else { shallow.insert(path) }
     }
 
+    /// Ends the feed: after this returns no callback runs or will run, and the watcher can go.
+    func invalidate() {
+        queue.sync {
+            guard let stream else { return }
+            FSEventStreamStop(stream)
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+            self.stream = nil
+            shallow.removeAll()
+            deep.removeAll()
+        }
+    }
+
     /// Waits for the burst to end (a second of quiet is not needed: a short wait gathers what comes together).
     private func schedule() {
         guard !scheduled else { return }
@@ -353,8 +430,9 @@ final class IndexWatcher: @unchecked Sendable {
         shallow.removeAll()
         deep.removeAll()
         guard !s.isEmpty || !d.isEmpty else { return }
+        // the event id is saved with the last call: a crash between the two replays the rescan
+        if !d.isEmpty { handle.refresh(paths: d, deep: true, eventId: s.isEmpty ? lastID : 0) }
         if !s.isEmpty { handle.refresh(paths: s, deep: false, eventId: lastID) }
-        if !d.isEmpty { handle.refresh(paths: d, deep: true, eventId: lastID) }
         let g = handle.stats().generation
         if g != lastGeneration {
             lastGeneration = g

@@ -15,7 +15,8 @@ final class DuplicatesView: FlippedView, NSTableViewDataSource, NSTableViewDeleg
 
     private var scan: IndexDuplicateScan?
     private var groups: [IndexDupGroup] = []
-    private var keep: [String: Int] = [:]
+    /// The copies chosen to stay, by path (a path stays right when the groups around it change).
+    private var chosen: Set<String> = []
     private var rows: [Row] = []
     private var timer: Timer?
     private var minMB: Int = 1
@@ -60,7 +61,7 @@ final class DuplicatesView: FlippedView, NSTableViewDataSource, NSTableViewDeleg
         scan?.cancel()
         scan = nil
         groups = []
-        keep = [:]
+        chosen = []
         rebuildRows()
         guard IndexService.shared.enabled else {
             status = String(localized: "Duplicates need the search index, which is off. Turn it on in Settings › Search and index.")
@@ -107,12 +108,17 @@ final class DuplicatesView: FlippedView, NSTableViewDataSource, NSTableViewDeleg
         needsDisplay = true
     }
 
-    private func defaultKeep(_ g: IndexDupGroup) -> Int {
-        // the shortest path stays unless one was chosen
-        g.paths.indices.min { g.paths[$0].count != g.paths[$1].count ? g.paths[$0].count < g.paths[$1].count : g.paths[$0] < g.paths[$1] } ?? 0
+    private func kept(_ gi: Int) -> Int { Self.keptIndex(groups[gi].paths, chosen: chosen) ?? defaultKeepIndex(groups[gi].paths) }
+
+    /// The copy of a group that was chosen to stay: the one path of the group in `chosen` (none, or more than one: no choice).
+    nonisolated static func keptIndex(_ paths: [String], chosen: Set<String>) -> Int? {
+        let hits = paths.indices.filter { chosen.contains(paths[$0]) }
+        return hits.count == 1 ? hits[0] : nil
     }
 
-    private func kept(_ gi: Int) -> Int { keep[groups[gi].paths.first ?? ""] ?? defaultKeep(groups[gi]) }
+    private func defaultKeepIndex(_ paths: [String]) -> Int {
+        paths.indices.min { paths[$0].count != paths[$1].count ? paths[$0].count < paths[$1].count : paths[$0] < paths[$1] } ?? 0
+    }
 
     private func rebuildRows() {
         rows = []
@@ -144,12 +150,16 @@ final class DuplicatesView: FlippedView, NSTableViewDataSource, NSTableViewDeleg
         var plan: [(kept: String, others: [String])] = []
         for gi in indices where groups.indices.contains(gi) {
             let k = kept(gi)
-            let others = groups[gi].paths.enumerated().filter { $0.offset != k }.map(\.element)
-            if !others.isEmpty { plan.append((groups[gi].paths[k], others)) }
+            let keptPath = groups[gi].paths[k]
+            var seen: Set<String> = [keptPath]
+            let others = groups[gi].paths.filter { seen.insert($0).inserted }
+            if !others.isEmpty { plan.append((keptPath, others)) }
         }
         let count = plan.reduce(0) { $0 + $1.others.count }
         guard count > 0 else { return }
-        let bytes = indices.filter { groups.indices.contains($0) }.reduce(UInt64(0)) { $0 + groups[$1].size * UInt64(groups[$1].paths.count - 1) }
+        let bytes = plan.reduce(UInt64(0)) { total, step in
+            total + UInt64(step.others.count) * (groups.first(where: { $0.paths.contains(step.kept) })?.size ?? 0)
+        }
         let alert = NSAlert()
         alert.messageText = String(localized: "Move \(count.formatted()) copies to the Trash?")
         alert.informativeText = String(localized: "\(formatSize(bytes: bytes)) is freed. One copy of each file stays. ⌘Z brings them back.")
@@ -157,25 +167,23 @@ final class DuplicatesView: FlippedView, NSTableViewDataSource, NSTableViewDeleg
         alert.addButton(withTitle: String(localized: "Cancel"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         Task.detached(priority: .userInitiated) {
-            let (result, trashed, different) = Self.trashCopies(plan)
-            let urls = trashed.map { URL(fileURLWithPath: $0) }
+            let outcome = Self.trashCopies(plan)
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                switch result {
-                case .success(let pairs):
-                    FileUndo.shared.record(.moves(pairs), title: String(localized: "Move to Trash"))
-                    let gone = Set(urls.map(\.path))
-                    self.groups = self.groups.compactMap { g in
-                        let left = g.paths.filter { !gone.contains($0) }
-                        return left.count > 1 ? IndexDupGroup(size: g.size, paths: left) : nil
-                    }
-                    let free = self.groups.reduce(UInt64(0)) { $0 + $1.size * UInt64($1.paths.count - 1) }
-                    self.status = self.groups.isEmpty ? String(localized: "No duplicates found") : String(localized: "\(self.groups.count.formatted()) groups · \(formatSize(bytes: free)) can be freed")
-                    if different > 0 { self.status += " · " + String(localized: "\(different.formatted()) changed since the scan and stayed") }
-                    self.rebuildRows()
-                    self.trashAll.isHidden = self.groups.isEmpty
-                    self.needsDisplay = true
-                case .failure(let e):
+                // what went is undone with one ⌘Z, also when part of it failed
+                if !outcome.pairs.isEmpty { FileUndo.shared.record(.moves(outcome.pairs), title: String(localized: "Move to Trash")) }
+                let gone = Set(outcome.trashed)
+                self.groups = self.groups.compactMap { g in
+                    let left = g.paths.filter { !gone.contains($0) }
+                    return left.count > 1 ? IndexDupGroup(size: g.size, paths: left) : nil
+                }
+                let free = self.groups.reduce(UInt64(0)) { $0 + $1.size * UInt64($1.paths.count - 1) }
+                self.status = self.groups.isEmpty ? String(localized: "No duplicates found") : String(localized: "\(self.groups.count.formatted()) groups · \(formatSize(bytes: free)) can be freed")
+                if outcome.different > 0 { self.status += " · " + String(localized: "\(outcome.different.formatted()) changed since the scan and stayed") }
+                self.rebuildRows()
+                self.trashAll.isHidden = self.groups.isEmpty
+                self.needsDisplay = true
+                if let e = outcome.error {
                     let a = NSAlert()
                     a.messageText = e.localizedDescription
                     a.runModal()
@@ -184,23 +192,53 @@ final class DuplicatesView: FlippedView, NSTableViewDataSource, NSTableViewDeleg
         }
     }
 
-    /// Moves the copies to the Trash, each only if it has the same content as the one that stays (a copy that changed since the
-    /// scan stays where it is). Returns the moves, the paths that went and how many were left alone.
-    nonisolated static func trashCopies(_ plan: [(kept: String, others: [String])]) -> (Result<[(from: URL, to: URL)], Error>, [String], Int) {
-        var urls: [URL] = []
+    struct TrashOutcome {
+        var pairs: [(from: URL, to: URL)] = []
+        var trashed: [String] = []
+        /// Copies that differ from the one that stays, so were left.
         var different = 0
+        /// The first copy that could not be moved (the rest were still tried).
+        var error: Error?
+    }
+
+    /// The file system's identity of a path (device and inode), if it is there.
+    nonisolated static func identity(_ path: String) -> (dev: UInt64, ino: UInt64)? {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return nil }
+        return (UInt64(bitPattern: Int64(st.st_dev)), UInt64(st.st_ino))
+    }
+
+    /// Moves the copies to the Trash one by one, each only if it is another file with the same content as the one that stays: never
+    /// the one that stays (by path, or by device and inode, so a link to it is left too), and a copy that changed since the scan
+    /// stays where it is. A copy that cannot be moved is reported and the rest go on, so what went can all be undone.
+    nonisolated static func trashCopies(_ plan: [(kept: String, others: [String])]) -> TrashOutcome {
+        var out = TrashOutcome()
+        var done = Set<String>()
         for step in plan {
-            for p in step.others {
-                if FileManager.default.contentsEqual(atPath: step.kept, andPath: p) { urls.append(URL(fileURLWithPath: p)) } else { different += 1 }
+            let keptID = identity(step.kept)
+            guard keptID != nil else { continue }
+            for p in step.others where done.insert(p).inserted {
+                if p == step.kept { continue }
+                if let id = identity(p), id == keptID! { continue }
+                guard FileManager.default.contentsEqual(atPath: step.kept, andPath: p) else {
+                    out.different += 1
+                    continue
+                }
+                do {
+                    out.pairs += try FileOps.trash([URL(fileURLWithPath: p)])
+                    out.trashed.append(p)
+                } catch {
+                    if out.error == nil { out.error = error }
+                }
             }
         }
-        return (Result { try FileOps.trash(urls) }, urls.map(\.path), different)
+        return out
     }
 
     /// Development: picks the second copy of the first group to keep.
     func demoKeepSecond() {
         guard let g = groups.first, g.paths.count > 1 else { return }
-        keep[g.paths[0]] = 1
+        chosen = [g.paths[1]]
         table.reloadData()
     }
 
@@ -217,7 +255,8 @@ final class DuplicatesView: FlippedView, NSTableViewDataSource, NSTableViewDeleg
             if x > table.bounds.width - 44 {
                 onShowInFolder?(URL(fileURLWithPath: groups[gi].paths[fi]))
             } else {
-                keep[groups[gi].paths[0]] = fi
+                chosen.subtract(groups[gi].paths)
+                chosen.insert(groups[gi].paths[fi])
                 table.reloadData()
             }
         }

@@ -149,7 +149,8 @@ pub fn save_base(store: &Store, cfg: &Config, built_at: i64, checkpoint: u64, pa
         }
     }
     let map = |x: u32| if x == store::NONE { x } else { remap[x as usize] };
-    let tmp = path.with_extension("base.tmp");
+    // named by the process: two apps on one folder never write into each other's temporary file
+    let tmp = path.with_extension(format!("base.tmp.{}", std::process::id()));
     let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
     let mut head = Vec::new();
     head.extend_from_slice(BASE_MAGIC);
@@ -266,13 +267,84 @@ pub fn load_base(path: &Path) -> Option<Loaded> {
     if crc32(&data[tail_start..tail_end]) != c.u32()? {
         return None;
     }
-    // every link must point inside the rows, or the file is not one this code wrote
-    let bad = |x: u32| x != store::NONE && x as usize >= count;
-    if s.roots.iter().any(|&r| bad(r) || r == store::NONE) || s.parent.iter().chain(&s.first_child).chain(&s.next_sib).any(|&x| bad(x)) {
+    if !validate(&s, count) || s.used.keys().any(|&id| id as usize >= count) {
         return None;
     }
     s.finish_load();
     Some(Loaded { store: s, cfg, built_at, checkpoint, base_id })
+}
+
+/// Whether the columns of a loaded base hang together: names inside the arena, links inside the rows, every row's
+/// parent chain ending at a root (no cycles), every child list a plain chain whose members name its folder as parent.
+/// A file that is not one this code wrote (or was cut or overwritten) is refused here, not trusted until it panics.
+fn validate(s: &Store, count: usize) -> bool {
+    let bad = |x: u32| x != store::NONE && x as usize >= count;
+    if s.roots.is_empty() && count > 0 {
+        return false;
+    }
+    for i in 0..count {
+        let end = s.off[i] as usize + s.nlen[i] as usize;
+        if end > s.names.len() || s.flags[i] & DEAD != 0 || bad(s.parent[i]) || bad(s.first_child[i]) || bad(s.next_sib[i]) {
+            return false;
+        }
+    }
+    let mut is_root = vec![false; count];
+    for &r in &s.roots {
+        if r == store::NONE || r as usize >= count || s.parent[r as usize] != store::NONE || is_root[r as usize] {
+            return false;
+        }
+        is_root[r as usize] = true;
+    }
+    // child lists: each row appears in exactly one, under the parent it names
+    let mut listed = vec![false; count];
+    for d in 0..count {
+        let mut c = s.first_child[d];
+        while c != store::NONE {
+            let ci = c as usize;
+            if listed[ci] || s.parent[ci] != d as u32 || is_root[ci] {
+                return false;
+            }
+            listed[ci] = true;
+            c = s.next_sib[ci];
+        }
+    }
+    for i in 0..count {
+        if is_root[i] {
+            if s.next_sib[i] != store::NONE {
+                return false;
+            }
+        } else if !listed[i] {
+            return false;
+        }
+    }
+    // parent chains: 0 unknown, 1 on the way, 2 reaches a root
+    let mut state = vec![0u8; count];
+    let mut path: Vec<usize> = Vec::new();
+    for i in 0..count {
+        let mut cur = i;
+        path.clear();
+        loop {
+            match state[cur] {
+                2 => break,
+                1 => return false,
+                _ => {}
+            }
+            state[cur] = 1;
+            path.push(cur);
+            let p = s.parent[cur];
+            if p == store::NONE {
+                if !is_root[cur] {
+                    return false;
+                }
+                break;
+            }
+            cur = p as usize;
+        }
+        for &n in &path {
+            state[n] = 2;
+        }
+    }
+    true
 }
 
 // MARK: log
@@ -295,20 +367,22 @@ pub struct Journal {
 impl Journal {
     /// Starts a log for `base_id` (replacing any other).
     pub fn create(path: &Path, base_id: u64) -> io::Result<Journal> {
-        let mut file = OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
-        let mut h = Vec::with_capacity(LOG_HEADER);
-        h.extend_from_slice(LOG_MAGIC);
-        h.extend_from_slice(&base_id.to_le_bytes());
-        file.write_all(&h)?;
+        {
+            let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
+            let mut h = Vec::with_capacity(LOG_HEADER);
+            h.extend_from_slice(LOG_MAGIC);
+            h.extend_from_slice(&base_id.to_le_bytes());
+            f.write_all(&h)?;
+        }
+        // appended with O_APPEND: every write goes to the end, whoever else writes
+        let file = OpenOptions::new().append(true).open(path)?;
         Ok(Journal { file, buf: Vec::new(), len: LOG_HEADER as u64 })
     }
 
     /// Opens the log of `base_id` for appending after `valid_len` (what `replay` found good).
     pub fn append_to(path: &Path, valid_len: u64) -> io::Result<Journal> {
-        let file = OpenOptions::new().write(true).open(path)?;
+        let file = OpenOptions::new().append(true).open(path)?;
         file.set_len(valid_len)?;
-        let mut file = file;
-        io::Seek::seek(&mut file, io::SeekFrom::End(0))?;
         Ok(Journal { file, buf: Vec::new(), len: valid_len })
     }
 
@@ -475,6 +549,60 @@ mod tests {
         assert!(st.lookup("/r/a/y.txt").is_some() && st.lookup("/r/a/x.txt").is_none());
         // another base's log is not applied
         assert!(replay(&d.join("l"), id + 2, &mut st).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn sample(d: &std::path::Path) -> (Vec<u8>, u64) {
+        let mut s = Store::default();
+        let r = s.add_root("/r");
+        let a = s.insert(r, &Item { name: "a".into(), flags: DIR, size: 0, mtime: 1 });
+        s.insert(a, &Item { name: "x.txt".into(), flags: 0, size: 10, mtime: 2 });
+        s.insert(r, &Item { name: "y.txt".into(), flags: 0, size: 1, mtime: 1 });
+        let cfg = Config { roots: vec!["/r".into()], ..Config::default() };
+        save_base(&s, &cfg, 1, 1, &d.join("b")).unwrap();
+        (std::fs::read(d.join("b")).unwrap(), 0)
+    }
+
+    /// A damaged base is refused (never a panic): every single-byte change and every cut of a small base is tried.
+    #[test]
+    fn a_corrupted_base_is_refused_or_loads_whole_never_panics() {
+        let d = dir();
+        let (good, _) = sample(&d);
+        assert!(load_base(&d.join("b")).is_some());
+        let mut refused = 0;
+        for i in 0..good.len() {
+            for flip in [0xFFu8, 0x01, 0x80] {
+                let mut bad = good.clone();
+                bad[i] ^= flip;
+                std::fs::write(d.join("bad"), &bad).unwrap();
+                match std::panic::catch_unwind(|| load_base(&d.join("bad"))) {
+                    Ok(None) => refused += 1,
+                    Ok(Some(l)) => {
+                        // what loads must be usable: every name readable, every path buildable
+                        for id in 0..l.store.len_slots() as u32 {
+                            let _ = l.store.path_of(id);
+                        }
+                    }
+                    Err(_) => panic!("panic at byte {i} flipped by {flip:#x}"),
+                }
+            }
+        }
+        assert!(refused > good.len() / 2, "{refused} of {}", good.len());
+        for cut in 0..good.len() {
+            std::fs::write(d.join("bad"), &good[..cut]).unwrap();
+            assert!(std::panic::catch_unwind(|| load_base(&d.join("bad"))).is_ok(), "cut {cut}");
+        }
+        // a parent cycle and an offset past the names are refused
+        let mut s = Store::default();
+        let r = s.add_root("/r");
+        let a = s.insert(r, &Item { name: "a".into(), flags: DIR, size: 0, mtime: 1 });
+        let b = s.insert(a, &Item { name: "b".into(), flags: DIR, size: 0, mtime: 1 });
+        assert!(validate(&s, s.len_slots()));
+        s.parent[a as usize] = b;
+        assert!(!validate(&s, s.len_slots()), "a cycle");
+        s.parent[a as usize] = r;
+        s.off[b as usize] = 1 << 20;
+        assert!(!validate(&s, s.len_slots()), "an offset outside the names");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

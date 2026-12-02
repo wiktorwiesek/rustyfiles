@@ -61,7 +61,7 @@ enum IndexSelfTest {
 
         // 1. a scan of the tree
         let cfg = IndexConfig(roots: [data.path], excludes: [], skipNames: ["node_modules"], journal: "selftest")
-        let h = IndexHandle.open(dir: storeURL.path)
+        var h = IndexHandle.open(dir: storeURL.path)
         check(h.stats().phase == "empty", "an index with nothing saved is empty")
         let began = Date()
         check(h.configure(cfg: cfg, eventId: 1), "a first configuration starts a scan")
@@ -171,8 +171,16 @@ enum IndexSelfTest {
         // 5. restart: base and log give the same answers, nothing is read again
         let usedRank = names(h, "budget", ctx: ctx)
         let checkpoint = h.stats().checkpoint
+        let entriesBefore = h.stats().entries
+        // a second index on the folder of a live one lives in memory and leaves the files alone
+        let twin = IndexHandle.open(dir: storeURL.path)
+        check(!twin.stats().persistent && twin.stats().phase == "empty" && h.stats().persistent, "a second index on the same folder does not share it: it lives in memory")
+        twin.clear()
+        check(h.diskBytes() == diskBefore, "…and its clear deletes nothing of the first one's files")
+        // (the first one is let go, so the reopened one gets the folder)
+        h = IndexHandle.open(dir: root.appendingPathComponent("index-unused").path)
         let h2 = IndexHandle.open(dir: storeURL.path)
-        check(h2.stats().phase == "ready" && h2.stats().entries == h.stats().entries, "a reopened index is ready with the same \(h2.stats().entries) rows")
+        check(h2.stats().phase == "ready" && h2.stats().entries == entriesBefore, "a reopened index is ready with the same \(h2.stats().entries) rows")
         check(names(h2, "budget", ctx: ctx) == usedRank && usedRank.first == "budget-b.txt" && names(h2, "tiny", ctx: ctx) == ["tiny.mp4"] && names(h2, "change-500", ctx: ctx) == ["change-500.txt"], "…and answers the same, what was opened too")
         check(h2.stats().checkpoint == checkpoint && !h2.configure(cfg: cfg, eventId: 9), "the file-event position is kept, and the same configuration is not scanned again")
         check(h2.diskBytes() == diskBefore, "opening writes nothing")
@@ -194,18 +202,16 @@ enum IndexSelfTest {
         check(groups.count == 1 && groups[0].paths.count == 2 && groups[0].paths.allSatisfy { $0.hasSuffix("copy1.bin") || $0.hasSuffix("copy2.bin") }, "duplicates: two files of the same content, not the one of the same size: \(groups.map(\.paths))")
         if let g = groups.first, g.paths.count == 2 {
             let keep = g.paths[0], other = g.paths[1]
-            let (result, trashed, different) = DuplicatesView.trashCopies([(keep, [other])])
-            var pairs: [(from: URL, to: URL)] = []
-            if case .success(let p) = result { pairs = p }
-            check(trashed == [other] && different == 0 && fm.fileExists(atPath: keep) && !fm.fileExists(atPath: other), "keep one: the other copy goes to the Trash, the kept one stays")
+            let first = DuplicatesView.trashCopies([(keep, [other])])
+            let pairs = first.pairs
+            check(first.trashed == [other] && first.different == 0 && fm.fileExists(atPath: keep) && !fm.fileExists(atPath: other), "keep one: the other copy goes to the Trash, the kept one stays")
             FileUndo.shared.record(.moves(pairs), title: "test")
             FileUndo.shared.manager.undo()
             check(fm.fileExists(atPath: other), "…and ⌘Z puts it back")
             // a copy that changed since the scan is not trashed
             try? Data(repeating: 1, count: 4000).write(to: URL(fileURLWithPath: other))
-            let (r2, t2, d2) = DuplicatesView.trashCopies([(keep, [other])])
-            _ = r2
-            check(t2.isEmpty && d2 == 1 && fm.fileExists(atPath: other), "a copy that changed since the scan stays")
+            let again = DuplicatesView.trashCopies([(keep, [other])])
+            check(again.trashed.isEmpty && again.different == 1 && fm.fileExists(atPath: other), "a copy that changed since the scan stays")
             for p in pairs { try? fm.removeItem(at: p.from) }
         }
 
@@ -223,6 +229,68 @@ enum IndexSelfTest {
         ]
         let top = FolderHistory.topVisited(entries, limit: 3, skipping: ["/fav"], home: "/home", exists: { _ in true }).map(\.path)
         check(top == ["/a", "/d", "/b"], "Frequent: by visits, then recency, without favorites, home or one-time visits: \(top)")
+
+        // 7b. what the review found: overlapping folders, the kept file, partial trash, damaged files, a dev copy's own folder
+        let dupDir = data.appendingPathComponent("dups")
+        let nested = indexNormalizeRoots(roots: [data.path, dupDir.path, data.path + "/"], excludes: [])
+        check(nested == [data.path], "folders inside another index folder are dropped, a repeated one too: \(nested)")
+        let kept = indexNormalizeRoots(roots: [data.path, dupDir.path], excludes: [data.path + "/dups"])
+        check(kept == [data.path, dupDir.path], "…unless the outer folder leaves it out")
+        let keepFile = dupDir.appendingPathComponent("a/copy1.bin").path, twinFile = dupDir.appendingPathComponent("b/copy2.bin").path
+        let linkFile = dupDir.appendingPathComponent("hardlink.bin").path
+        try? fm.linkItem(atPath: keepFile, toPath: linkFile)
+        let same = DuplicatesView.trashCopies([(keepFile, [keepFile, keepFile, linkFile])])
+        check(same.trashed.isEmpty && same.pairs.isEmpty && same.error == nil && fm.fileExists(atPath: keepFile) && fm.fileExists(atPath: linkFile), "the file that stays is never trashed, listed twice or as a hard link")
+        let missing = DuplicatesView.trashCopies([("/nonexistent/kept.bin", [twinFile])])
+        check(missing.trashed.isEmpty && fm.fileExists(atPath: twinFile), "nothing is trashed when the file that stays is gone")
+        // one copy cannot be moved (its folder is not writable): the others still go, and everything that went is one undo
+        let lockedDir = dupDir.appendingPathComponent("locked")
+        try? fm.createDirectory(at: lockedDir, withIntermediateDirectories: true)
+        let stuck = lockedDir.appendingPathComponent("stuck.bin").path
+        try? fm.copyItem(atPath: keepFile, toPath: stuck)
+        try? fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: lockedDir.path)
+        let partial = DuplicatesView.trashCopies([(keepFile, [stuck, twinFile, twinFile])])
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedDir.path)
+        check(partial.trashed == [twinFile] && partial.error != nil && fm.fileExists(atPath: stuck) && fm.fileExists(atPath: keepFile), "a copy that cannot be moved is reported, the others went: \(partial.trashed.count) moved")
+        FileUndo.shared.record(.moves(partial.pairs), title: "test")
+        FileUndo.shared.manager.undo()
+        check(fm.fileExists(atPath: twinFile), "…and one ⌘Z brings back what went")
+        for p in partial.pairs { try? fm.removeItem(at: p.from) }
+        try? fm.removeItem(atPath: linkFile)
+        try? fm.removeItem(atPath: stuck)
+        // the kept copy is a path, not a position: groups rebuilt around it keep it right
+        check(DuplicatesView.keptIndex(["/a", "/b", "/c"], chosen: ["/c"]) == 2 && DuplicatesView.keptIndex(["/a", "/c"], chosen: ["/c"]) == 1 && DuplicatesView.keptIndex(["/a", "/b"], chosen: ["/c"]) == nil
+              && DuplicatesView.keptIndex(["/a", "/b"], chosen: ["/a", "/b"]) == nil, "the copy that stays is found by its path after the group changed")
+        // a folder search the index cannot serve does not restart on every change
+        check(!BrowserTab.reloadsOnIndexChange(live: false, waits: BrowserTab.waitsForIndex(engineIsIndex: true, served: false, indexReady: true), indexReady: true), "a search the ready index does not hold is not asked again when the index changes")
+        check(BrowserTab.reloadsOnIndexChange(live: false, waits: BrowserTab.waitsForIndex(engineIsIndex: true, served: false, indexReady: false), indexReady: true), "…but one that waited for the index is, once it is ready")
+        check(!BrowserTab.reloadsOnIndexChange(live: false, waits: true, indexReady: false) && BrowserTab.reloadsOnIndexChange(live: true, waits: false, indexReady: true), "a search served by the index follows it, a waiting one does not while the index is not ready")
+        // events under an excluded folder are dropped, unless a more specific index folder holds them
+        let cfgNest = IndexConfig(roots: ["/h", "/h/Library/Cloud"], excludes: ["/h/Library"], skipNames: ["node_modules"], journal: "")
+        let skip = IndexService.skipFilter(cfgNest)
+        check(skip("/h/Library/Caches/x") && !skip("/h/Library/Cloud/doc.txt") && !skip("/h/Documents/a") && skip("/h/p/node_modules/q") && !skip("/h") && !skip("/"), "the event filter judges a path inside the most specific index folder")
+        // a damaged base means a fresh index, not a crash
+        let badDir = root.appendingPathComponent("index-bad")
+        try? fm.createDirectory(at: badDir, withIntermediateDirectories: true)
+        let seed = IndexHandle.open(dir: badDir.path)
+        _ = seed.configure(cfg: IndexConfig(roots: [data.path], excludes: [], skipNames: ["node_modules"], journal: "x"), eventId: 1)
+        waitReady(seed)
+        var bytes = (try? Data(contentsOf: badDir.appendingPathComponent("index.base"))) ?? Data()
+        check(bytes.count > 100, "a base was saved to damage: \(bytes.count) bytes")
+        seed.clear()
+        let seed3Dir = root.appendingPathComponent("index-bad2")
+        try? fm.createDirectory(at: seed3Dir, withIntermediateDirectories: true)
+        for i in stride(from: bytes.count / 3, to: bytes.count - 8, by: 3) { bytes[i] = 0xEE }
+        try? bytes.write(to: seed3Dir.appendingPathComponent("index.base"))
+        let damaged = IndexHandle.open(dir: seed3Dir.path)
+        check(damaged.stats().phase == "empty" && damaged.stats().persistent, "a damaged base is refused: the index starts empty and is built again")
+        damaged.clear()
+        // a development copy has an index folder of its own
+        let real = IndexService.defaultDir(bundleID: "com.rustyfiles.mac", development: false).path
+        check(real.hasSuffix("rustyfiles/index")
+              && IndexService.defaultDir(bundleID: "com.rustyfiles.mac", development: true).path != real
+              && IndexService.defaultDir(bundleID: "com.rustyfiles.dev.x", development: false).path != real
+              && !IndexService.defaultDir(bundleID: "com.rustyfiles.dev.x", development: true).path.contains("Application Support"), "a copy run for development, or with another bundle id, never uses the real index folder")
 
         // 8. the live feed, saved searches and the options in an address
         let service = IndexService.shared
@@ -257,6 +325,13 @@ enum IndexSelfTest {
         check(SavedSearches.all.allSatisfy { $0.id != saved.id }, "a saved search can be removed")
         service.stop(deleteFiles: true)
         check(!fm.fileExists(atPath: IndexService.storeDir.appendingPathComponent("index.base").path), "turning the index off deletes what it saved")
+        // turned off while it was still starting: it does not come back
+        AppSettings.indexFolders = [data.path]
+        service.start()
+        service.stop(deleteFiles: true)
+        spin(20) { !service.building }
+        spin(3) { false }
+        check(service.handle == nil && !service.ready && !fm.fileExists(atPath: IndexService.storeDir.appendingPathComponent("index.base").path), "an index turned off while it was starting is not brought back by that start")
         if let v = savedDefaults.0 { UserDefaults.standard.set(v, forKey: "indexFolders") } else { UserDefaults.standard.removeObject(forKey: "indexFolders") }
         if let v = savedDefaults.1 { UserDefaults.standard.set(v, forKey: "indexSkipDeps") } else { UserDefaults.standard.removeObject(forKey: "indexSkipDeps") }
         IndexService.storeDirOverride = nil
@@ -276,7 +351,7 @@ enum IndexSelfTest {
         let real = dir.resolvingSymlinksInPath()
         let store = root.appendingPathComponent("index-big-store")
         let rss0 = IndexService.residentBytes()
-        let h = IndexHandle.open(dir: store.path)
+        var h = IndexHandle.open(dir: store.path)
         let t1 = Date()
         _ = h.configure(cfg: IndexConfig(roots: [real.path], excludes: [], skipNames: [], journal: ""), eventId: 1)
         waitReady(h, 600)
@@ -302,6 +377,7 @@ enum IndexSelfTest {
         let b2 = h.stats()
         print("BIG: 1000 single-file changes → \(b2.writtenLog - b1.writtenLog) bytes appended to the log (\((b2.writtenLog - b1.writtenLog) / 1000) per change), \(b2.writtenBase - b1.writtenBase) bytes written to the base (\(s.baseBytes >> 10) KB), \(String(format: "%.1f", Date().timeIntervalSince(t2))) s")
         check(b2.writtenBase == b1.writtenBase && (b2.writtenLog - b1.writtenLog) < 1000 * 250, "bytes written for 1,000 changes follow the changes, not the index")
+        h = IndexHandle.open(dir: root.appendingPathComponent("index-big-unused").path)
         let t3 = Date()
         let again = IndexHandle.open(dir: store.path)
         print("BIG: reopened in \(String(format: "%.0f", Date().timeIntervalSince(t3) * 1000)) ms with \(again.stats().entries) rows")

@@ -37,6 +37,15 @@ final class BrowserTab {
     var searchTruncated = false
     /// What the tab shows comes from the file-name index: it is made again when the index changes.
     var liveIndex = false
+    /// The tab fell back to the folder walk because the index was not ready: it is made again once it is.
+    var waitsForIndex = false
+
+    /// Whether a change of the index makes a tab ask again: what it shows comes from the index, or it waits for the index.
+    /// A search of a folder the index cannot serve (an external disk, ~/Library) never waits: it would restart for good.
+    static func reloadsOnIndexChange(live: Bool, waits: Bool, indexReady: Bool) -> Bool { live || (waits && indexReady) }
+
+    /// Whether a search with the index engine, run by the walk instead, is waiting for the index to become ready.
+    static func waitsForIndex(engineIsIndex: Bool, served: Bool, indexReady: Bool) -> Bool { engineIsIndex && !served && !indexReady }
 
     init(url: URL) { self.url = url.standardizedFileURL }
 
@@ -1251,7 +1260,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
                 live.append(t)
                 if let r = t.right { live.append(r) }
             }
-            for t in live where t.liveIndex || ((t.isRecents || t.isLarge) && t.error != nil) {
+            let ready = IndexService.shared.ready
+            for t in live where BrowserTab.reloadsOnIndexChange(live: t.liveIndex, waits: t.waitsForIndex, indexReady: ready) || ((t.isRecents || t.isLarge) && t.error != nil) {
                 if t === self.tab || t === self.tab.right { self.load(t, keepScroll: true) } else { t.needsListing = true }
             }
             // the results under the field follow the change too
@@ -1364,6 +1374,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     private func startSearch(_ t: BrowserTab, _ spec: (root: URL, query: String, options: SearchOptions), id: Int, live: Bool = false) {
         t.search?.cancel()
         t.liveIndex = false
+        t.waitsForIndex = false
         t.searchHits = []
         t.searchDone = false
         t.searchWalkDone = false
@@ -1394,8 +1405,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             // the index is chosen but is still being built, or does not hold this folder: the folders are walked
             if plan.options.engine == .index {
                 IndexService.shared.start()
-                // asked again when the index is there
-                t.liveIndex = true
+                // asked again when the index is there (not when it is ready and just does not hold this folder)
+                t.waitsForIndex = BrowserTab.waitsForIndex(engineIsIndex: true, served: false, indexReady: IndexService.shared.ready)
             }
             job = SearchJob.start(root: spec.root.path, query: plan.terms.rustText, includeHidden: pl.showHidden, subfolders: plan.options.subfolders)
         }
