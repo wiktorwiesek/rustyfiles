@@ -66,7 +66,8 @@ const PAGES: [(Page, L, &str); 17] = [
 /// The pages that are experimental: marked with a small "Deneysel" pill in the page list and "(deneysel)" in their title. The mark is
 /// NOT part of the page name in [`PAGES`], so the search and the translations still know the pages as "Dock" and "Masaüstü".
 fn experimental(page: Page) -> bool {
-    matches!(page, Page::Dock | Page::Desktop | Page::Ferry)
+    // (the Dock and the desktop are no longer experimental since 1.0.7)
+    matches!(page, Page::Ferry)
 }
 
 /// The heading of a page: its name, and "(deneysel)" after it for an experimental page.
@@ -297,6 +298,20 @@ pub(crate) fn sw(id: &'static str, p: &Palette, on: bool, set: fn(&mut Settings,
 }
 
 /// A button showing the current value; clicking opens the choices in our menu.
+/// The five size steps of the list's rows or of the grid's tiles, by their height in pixels (names like "Medium" read as other
+/// things in some languages: "Orta" had become "Fair"); the default step is marked.
+fn size_steps(px: [f32; 5], default: u8) -> Vec<(u8, String)> {
+    (0..5u8)
+        .map(|i| {
+            let mut label = format!("{} px", px[i as usize] as u32);
+            if i == default {
+                label = format!("{label} ({})", t!("varsayılan"));
+            }
+            (i, label)
+        })
+        .collect()
+}
+
 pub(crate) fn dropdown<T: Copy + PartialEq + 'static>(id: &'static str, p: &Palette, current: T, options: Vec<(T, String)>, set: fn(&mut Settings, T)) -> AnyElement {
     let label = options.iter().find(|(v, _)| *v == current).map(|(_, l)| l.clone()).unwrap_or_default();
     select_box(id, p, label, move |_| {
@@ -438,8 +453,7 @@ fn icon_button(id: impl Into<ElementId>, p: &Palette, icon: L, tip: impl Into<Sh
 
 /// The narrowest a setting's words (its title and the line under it) are drawn, logical px.
 ///
-/// WHY (the user, with two pictures of the General page in a narrow window: "uygulamada çok yerde responsive problemi var", "şuraya
-/// bak. böyle olur mu hiç?"). A setting's row was: picture, words, control, side by side, and the words were what gave way: the
+/// WHY (the General page in a narrow window looked broken). A setting's row was: picture, words, control, side by side, and the words were what gave way: the
 /// control kept its width (a list is never narrower than 180 px), so in a narrow window the words were pressed into a column one
 /// letter wide and a title stood letter under letter. Now the words never go under this width. When the row has no room for the words
 /// and the control side by side, the CONTROL goes to a line of its own under them ([`beside`]), as a form does on a narrow page.
@@ -1136,6 +1150,13 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     v.push(card(p, L::Columns2, t!("Yeni sekmeleri çift bölmeyle aç"), None, sw("dual-new", p, s.dual_pane_new_tabs, |s, v| s.dual_pane_new_tabs = v)));
     v.push(card(
         p,
+        L::FolderOpen,
+        t!("Çift bölmede her bölmenin yolu"),
+        Some(t!("Her bölmenin üstünde kendi klasörünün yolu durur; adres çubuğu yalnızca etkin bölmeninkini gösterir")),
+        sw("dual-paths", p, s.dual_pane_paths, |s, v| s.dual_pane_paths = v),
+    ));
+    v.push(card(
+        p,
         L::SquareSplitHorizontal,
         t!("Çift bölme yönü"),
         None,
@@ -1222,6 +1243,13 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("Son kullanılanlarda rustyfiles menüsü"),
         Some(t!("Giriş sayfasındaki son kullanılan öğelere sağ tıklayınca Windows'un menüsü yerine rustyfiles'ın menüsü açılır")),
         sw("home-recent-menu", p, s.menu.home_recent_own_menu, |s, v| s.menu.home_recent_own_menu = v),
+    ));
+    v.push(card(
+        p,
+        L::Zap,
+        t!("Menüyü önceden hazırla"),
+        Some(t!("İşaretçi bir öğenin üzerinde durunca menüsü arka planda hazırlanır; sağ tık onu hemen açar. Windows'un kabuk uzantıları sağ tıklanmayan öğeler için de çalışır.")),
+        sw("prepare-menu", p, s.menu.prepare_on_hover, |s, v| s.menu.prepare_on_hover = v),
     ));
 
     v.push(section(p, t!("Kaydırma")));
@@ -1428,14 +1456,14 @@ fn backdrop_card(p: &Palette, s: &Settings) -> AnyElement {
             (BackdropPref::Acrylic, t!("Akrilik").into()),
             (BackdropPref::Solid, t!("Düz").into()),
             // a product name: only the "(experimental)" is translated
-            (BackdropPref::Glass, t!("HyperGlass (deneysel)").into()),
+            (BackdropPref::Glass, "HyperGlass".into()),
         ]
     } else {
         // Windows 10: Acrylic and HyperGlass for the main window only (issue 78); Mica left the window see-through there
         vec![
             (BackdropPref::Solid, t!("Düz").into()),
             (BackdropPref::Acrylic, t!("Akrilik").into()),
-            (BackdropPref::Glass, t!("HyperGlass (deneysel)").into()),
+            (BackdropPref::Glass, "HyperGlass".into()),
         ]
     };
     let control = dropdown("backdrop", p, s.backdrop_in_use(), choices, |s, v| s.backdrop = v);
@@ -1864,7 +1892,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     (settings::MenuMaterial::MicaAlt, "Mica Alt".into()),
                     (settings::MenuMaterial::Acrylic, t!("Akrilik").into()),
                     (settings::MenuMaterial::Solid, t!("Düz").into()),
-                    (settings::MenuMaterial::Glass, t!("HyperGlass (deneysel)").into()),
+                    (settings::MenuMaterial::Glass, "HyperGlass".into()),
                 ],
                 |s, v| s.menu_material = v,
             ),
@@ -1883,6 +1911,20 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             t!("Sekmede klasörün yolu"),
             Some(t!("Sekme, klasörün adı yerine tam yolunu küçük yazıyla gösterir; sığmayan kısım sondan kesilir.")),
             sw("tab-path", p, s.tab_shows_path, |s, v| s.tab_shows_path = v),
+        ),
+        card(
+            p,
+            L::Bookmark,
+            t!("Yer imleri çubuğu"),
+            Some(t!("Adres çubuğunun altında, tarayıcılardaki gibi; tarayıcıların yer imi dosyalarını (HTML) içe ve dışa aktarır")),
+            sw("bookmarks-bar", p, s.bookmarks_bar, |s, v| s.bookmarks_bar = v),
+        ),
+        card(
+            p,
+            L::Bookmark,
+            t!("Sürüklenen yer imine yer açılsın"),
+            Some(t!("Sürüklenen yer imi yeni yerini hemen alır, diğerleri kayar (tarayıcı sekmeleri gibi)")),
+            sw("bookmarks-live", p, s.bookmarks_live_drag, |s, v| s.bookmarks_live_drag = v),
         ),
         card(
             p,
@@ -1914,6 +1956,45 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             t!("Windows Dosya Gezgini görünümü"),
             None,
             sw("windows-file-explorer-theme", p, s.windows_file_explorer_theme, |s, v| s.windows_file_explorer_theme = v),
+        ),
+        card(
+            p,
+            L::Ruler,
+            t!("Dosya Gezgini'nin ölçüleri"),
+            Some(t!("Windows Dosya Gezgini görünümünde onun ölçüleri: listede ve kenar çubuğunda 12 piksel Segoe UI (açık temada siyah), Ayrıntılar satırları 28, kenar çubuğu satırları 32 piksel")),
+            sw("explorer-metrics", p, s.explorer_metrics, |s, v| s.explorer_metrics = v),
+        ),
+        card(
+            p,
+            L::Menu,
+            t!("Kompakt menüler"),
+            Some(t!("Windows Dosya Gezgini görünümünde menüler Windows'un kendi menüsü boyutunda olur: daha sık satırlar ve 12 piksel yazı")),
+            sw("compact-menus", p, s.compact_menus, |s, v| s.compact_menus = v),
+        ),
+        card(
+            p,
+            L::PanelTop,
+            t!("Komut çubuğu yalnızca listenin üstünde"),
+            Some(t!("Windows Dosya Gezgini görünümünde komut çubuğu kenar çubuğunun üstüne uzanmaz, bu görünüm kapalıyken olduğu gibi yalnızca listenin üstünde durur")),
+            sw("commandbar-over-list", p, s.commandbar_over_list, |s, v| s.commandbar_over_list = v),
+        ),
+        card(
+            p,
+            L::PanelTop,
+            t!("Komut çubuğunun yüksekliği"),
+            None,
+            dropdown(
+                "command-bar-height",
+                p,
+                s.command_bar_height,
+                vec![
+                    (0u8, t!("Görünümün kendi yüksekliği").to_string()),
+                    (48, "48 px".to_string()),
+                    (44, "44 px".to_string()),
+                    (36, "36 px".to_string()),
+                ],
+                |s, v| s.command_bar_height = v,
+            ),
         ),
         card(
             p,
@@ -2549,6 +2630,21 @@ fn layout(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 |s, v| s.default_view = v,
             ),
         ),
+        // (Discussion 730: Downloads small in one pane, a new archive opened big in the other)
+        card(
+            p,
+            L::Rows3,
+            t!("Varsayılan satır boyutu"),
+            Some(t!("Kendi düzeni olmayan klasörler Ayrıntılar ve Liste'de bu boyutta açılır")),
+            dropdown("default-row-size", p, s.default_row_size, size_steps(crate::folder_view::ROW_SIZES, 1), |s, v| s.default_row_size = v),
+        ),
+        card(
+            p,
+            L::LayoutGrid,
+            t!("Varsayılan simge boyutu"),
+            Some(t!("Kendi düzeni olmayan klasörler ızgarada bu boyutta açılır")),
+            dropdown("default-grid-size", p, s.default_grid_size, size_steps(crate::folder_view::GRID_SIZES.map(|g| g.0), 2), |s, v| s.default_grid_size = v),
+        ),
         section(p, t!("Sıralama ve gruplama")),
         card(
             p,
@@ -2956,6 +3052,13 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Boyut sütunu klasörler için dosya boyutlarının toplamı yerine kümelere yuvarlanmış boyutu gösterir; sıralama da buna göre yapılır")),
         sw("folder-on-disk", p, s.folder_size_on_disk, |s, v| s.folder_size_on_disk = v),
     ));
+    v.push(card(
+        p,
+        L::Search,
+        t!("Klasör boyutlarını Everything'den al"),
+        Some(t!("Everything açıksa ve klasör boyutlarını dizinliyorsa (Seçenekler › Dizinler › Klasör boyutunu dizinle), klasör boyutları diski taramadan onun dizininden gelir. Everything'in bilmediği klasörler yalnızca «Klasör boyutlarını hesapla» açıkken ya da elle istendiğinde ölçülür.")),
+        sw("sizes-everything", p, s.folder_sizes_everything, |s, v| s.folder_sizes_everything = v),
+    ));
 
     // Files' folder aliases: "@name" in the address box
     v.push(section(p, t!("Sürücüler")));
@@ -3289,6 +3392,13 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ),
         terminal_card(p, s),
         text_editor_card(p, s, &editors),
+        card(
+            p,
+            L::GitCompare,
+            t!("Git durumunu göster"),
+            Some(t!("Depoların içinde dosyaların Git durumu, adın yanındaki işaret ve commit sütunları; kapalıyken liste için Git hiç çalıştırılmaz")),
+            sw("git-integration", p, s.git_integration, |s, v| s.git_integration = v),
+        ),
         git_card(p, s, cx),
     ]
 }
@@ -4204,12 +4314,37 @@ const DISCORD_URL: &str = "https://discord.gg/K2banZ36zJ";
 const ISSUES_URL: &str = "https://github.com/gelenmedya/rustyfiles/issues/new";
 const RELEASES_URL: &str = "https://github.com/gelenmedya/rustyfiles/releases";
 
+/// The About page's top: the logo beside the name (the brand wordmark, as on rustyfiles.com and the speed test card), drawn once per
+/// theme at twice its size so it stays sharp up to 200 % scaling.
+fn about_wordmark(p: &Palette) -> AnyElement {
+    use std::sync::{Arc, Mutex};
+    static DRAWN: Mutex<[Option<Arc<gpui_kit::RenderImage>>; 2]> = Mutex::new([None, None]);
+    const HEIGHT: f32 = 44.0;
+    let ink = if p.dark { crate::brand::WORDMARK_INK } else { "#1b1a1f" };
+    let image = {
+        let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = &mut drawn[p.dark as usize];
+        if slot.is_none() {
+            *slot = crate::brand::wordmark_image((HEIGHT * 2.0) as u32, ink);
+        }
+        slot.clone()
+    };
+    let Some(image) = image else { return div().into_any_element() };
+    div()
+        .px_1()
+        .pt_2()
+        .pb_3()
+        .child(gpui_kit::img(image).h(px(HEIGHT)).w(px(HEIGHT * crate::brand::wordmark_aspect())))
+        .into_any_element()
+}
+
 fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     let ver = crate::installer::version_full();
     let version = format!("{} {ver}", t!("Sürüm:"));
     let pp = *p;
     let s = cx.global::<Settings>().clone();
     vec![
+        about_wordmark(p),
         card(
             p,
             L::FolderOpen,
@@ -4663,7 +4798,7 @@ mod desktop_page_tests {
     fn the_experimental_pages_are_marked_and_the_mark_is_not_part_of_their_names() {
         crate::dock_page::while_turkish(|| {
             let exp: Vec<Page> = PAGES.iter().map(|x| x.0).filter(|p| experimental(*p)).collect();
-            assert_eq!(exp, [Page::Dock, Page::Desktop, Page::Ferry], "exactly these");
+            assert_eq!(exp, [Page::Ferry], "exactly these (the Dock and the desktop are no longer experimental)");
             for (page, _, name) in PAGES {
                 let title = page_title(page, name);
                 if experimental(page) {

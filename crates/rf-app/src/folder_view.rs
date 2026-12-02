@@ -127,8 +127,8 @@ const PAGE_STEP: isize = 20;
 /// The card an item shows when the pointer rests on it: its name with a dot in its kind's colour, then its details as a table
 /// with the labels dimmed, so that the eye finds the value it is after, and its Git state spelled out.
 ///
-/// It was plain lines of "label: value" in one colour. The owner, 2026-11-26, with a picture of it: the letters beside the names
-/// (M, U, I) should say what they mean in it, and the card should be designed, "hafiften renk, boşluklandırma". A card of
+/// It was plain lines of "label: value" in one colour. The letters beside the names
+/// (M, U, I) should say what they mean in it, and the card should be designed (lighter colour, spacing). A card of
 /// title and supporting text at about 320 wide is what Material calls a rich tooltip; the rest is ordinary table typography.
 fn item_tip_card(
     entry: &Entry,
@@ -616,8 +616,7 @@ enum Msg {
     ShellName(String),
     /// The shell folders above the open one, outermost first (name, parsing name), for the address bar.
     ShellTrail(Vec<(String, String)>),
-    /// What a search is doing now, shown while it runs (the owner, issue 67: "bu adımları ui'da gösterelim de kullanıcıya. sonra
-    /// yavaş demesinler").
+    /// What a search is doing now, shown while it runs (issue 67: the steps are shown, so a slow search is understood).
     Stage(SearchStage),
     Done(Result<usize, String>),
 }
@@ -652,6 +651,9 @@ pub(crate) enum DirSize {
     /// Being measured: bytes counted so far.
     Partial(u64),
     Done(rf_win::foldersize::FolderSize),
+    /// Sizes from Everything, which does not know this one (and the disk is not walked for it unless asked: "Calculate size" is
+    /// offered again).
+    Unknown,
 }
 
 impl From<rf_win::foldersize::SizeState> for DirSize {
@@ -672,12 +674,18 @@ impl DirSize {
             DirSize::Partial(0) => "…".into(),
             DirSize::Partial(b) => format!("{}…", format::size(b)),
             DirSize::Done(s) => format::size(Self::bytes(s, on_disk)),
+            DirSize::Unknown => String::new(),
         }
+    }
+
+    /// [`Self::text`] for the Size column, `None` where nothing is known (the column then offers "Calculate size").
+    pub(crate) fn shown(self, on_disk: bool) -> Option<String> {
+        (self != DirSize::Unknown).then(|| self.text(on_disk))
     }
 
     fn measured_text(self, on_disk: bool) -> Option<String> {
         match self {
-            DirSize::Partial(_) => None,
+            DirSize::Partial(_) | DirSize::Unknown => None,
             DirSize::Done(size) => Some(format::size(Self::bytes(size, on_disk))),
         }
     }
@@ -832,8 +840,7 @@ pub struct FolderView {
     /// Re-select this name after the next load (e.g. after going up a level).
     reselect: Option<String>,
     /// A rename that is under way: the item's name on disk until now, and the name it is getting. Its row shows the NEW name from
-    /// the moment the rename box closes. WHY (the user: "isim değiştikten sonra çok kısa eski ismi gösterip sonra yeni isim oluyor
-    /// ya, o olmasın"): the rename itself is done off this thread and the list learns of it from the folder's watcher, so for a
+    /// the moment the rename box closes. WHY (the old name flashed for a moment after the rename box closed): the rename itself is done off this thread and the list learns of it from the folder's watcher, so for a
     /// moment the row had nothing but the entry's old name to show. Taken away when the listing no longer holds the old name
     /// (the rename landed) or the rename did not happen.
     renamed: Option<(Arc<str>, Arc<str>)>,
@@ -933,6 +940,8 @@ pub struct FolderView {
     size_queue: Vec<PathBuf>,
     size_batches: Vec<(Arc<rf_win::foldersize::SizeBatch>, Vec<PathBuf>)>,
     size_polling: bool,
+    /// Folders whose size was asked for by hand ("Calculate size"): walked on the disk even with Everything's sizes on.
+    pub(crate) size_walk_only: std::collections::HashSet<PathBuf>,
     col_scroll: ScrollHandle,
     /// The columns strip is to show its last column at the next frame its width is known (see `render_columns`).
     col_reveal: bool,
@@ -964,10 +973,13 @@ pub struct FolderView {
     /// Windows' own menu (Shift and a right click) is open over this list: the items' details cards are held back, as they are
     /// under our own menu (issue 310: the card of the item under the pointer stood behind that menu).
     pub(crate) native_menu: bool,
+    /// Settings › "Prepare the menu ahead": the menu built while the pointer rested on an item, and the count that tells a rest
+    /// that is still the latest (see `ctx_menu::menu_prefetch_hover`).
+    pub(crate) prepared_menu: Option<crate::ctx_menu::PreparedMenu>,
+    pub(crate) prefetch_serial: u64,
     /// The pointer has left the window and has not come back: the items' details cards are held back. WHY: the toolkit puts a
     /// tooltip away at the next mouse move it hears, and once the pointer is over another program's window it hears none, so the
-    /// card of the last item stayed on the screen, over that program, until the pointer came back (the user: "fare başka pencereye
-    /// gidince orada takılı kalabiliyor"). A card whose delay was still running when the pointer left came up afterwards, the same way.
+    /// card of the last item stayed on the screen, over that program, until the pointer came back. A card whose delay was still running when the pointer left came up afterwards, the same way.
     pointer_away: bool,
     /// Rubber-band selection in list-content coordinates.
     marquee: Option<Marquee>,
@@ -1067,7 +1079,9 @@ impl FolderView {
             auto_cols: Default::default(),
             auto_key: None,
             grid_style: GridStyle::Tiles,
-            content_width: px(900.),
+            // the width last measured: a new tab drawn first at a made-up width laid Home's tiles out in other columns for one frame,
+            // and they jumped to their size on the next (issue 607)
+            content_width: LAST_CONTENT_WIDTH.with(|w| w.get()),
             content_origin: Point::default(),
             entries: Vec::new(),
             sorted_cache: None,
@@ -1152,6 +1166,8 @@ impl FolderView {
             _rename_sub: None,
             drag_origin: None,
             native_menu: false,
+            prepared_menu: None,
+            prefetch_serial: 0,
             pointer_away: false,
             marquee: None,
             marquee_at: Point::default(),
@@ -1172,6 +1188,7 @@ impl FolderView {
             size_queue: Default::default(),
             size_batches: Default::default(),
             size_polling: false,
+            size_walk_only: Default::default(),
             col_scroll: ScrollHandle::new(),
             col_reveal: false,
             col_view_w: px(0.),
@@ -1387,6 +1404,7 @@ impl FolderView {
     }
 
     fn render_col_rows(&mut self, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let list_text = crate::settings::list_text_px(window);
         let hover_select = cx.global::<crate::settings::Settings>().select_on_hover;
         let show_ext = cx.global::<crate::settings::Settings>().show_extensions;
         let on_disk = cx.global::<crate::settings::Settings>().folder_size_on_disk;
@@ -1464,7 +1482,7 @@ impl FolderView {
                     .gap_2()
                     .items_center()
                     .rounded(theme::RADIUS_SM)
-                    .text_sm()
+                    .text_size(list_text)
                     .relative()
                     .when(selected, |d| d.bg(p.selection).child(theme::selection_pill(&p)))
                     // Settings → "Alternating row colors", as in Details
@@ -1618,6 +1636,35 @@ impl FolderView {
         }
     }
 
+    /// A drive that could not be read because BitLocker keeps it locked: Windows' own unlock window opens, as from Explorer, and
+    /// the folder is read again once the drive is open (Discussion 711).
+    fn offer_bitlocker_unlock(&mut self, cx: &mut Context<Self>) {
+        let Some(letter) = self.location().path().and_then(|p| p.to_str()).and_then(|p| p.chars().next()).filter(|c| c.is_ascii_alphabetic())
+        else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let locked = cx.background_spawn(async move { rf_win::volume::bitlocker_locked(letter) }).await;
+            if !locked {
+                return;
+            }
+            let _ = this.update(cx, |v, cx| {
+                v.error = Some(t!("Bu sürücü BitLocker ile kilitli. Kilidini açmak için Windows'un parola penceresi açıldı.").to_string());
+                cx.notify();
+            });
+            let open = cx
+                .background_spawn(async move {
+                    let _ = rf_win::volume::bitlocker_unlock_prompt(letter);
+                    !rf_win::volume::bitlocker_locked(letter)
+                })
+                .await;
+            if open {
+                let _ = this.update(cx, |v, cx| v.refresh(cx));
+            }
+        })
+        .detach();
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         // (a customised folder's icon may have changed without its time or attributes: ask for those again)
         crate::image_cache::refresh_folder_icons();
@@ -1625,6 +1672,7 @@ impl FolderView {
         // F5 measures folder sizes afresh (deep changes don't move a folder's own date)
         if let Some(p) = self.location().path() {
             rf_win::foldersize::shared_cache().invalidate(p);
+            rf_win::everything::forget(p);
         }
         if matches!(self.location(), Location::Home) {
             self.places.update(cx, |p, cx| p.refresh(cx));
@@ -1667,7 +1715,7 @@ impl FolderView {
 
     fn refresh_git(&mut self, cx: &mut Context<Self>) {
         self.git_last = Some(Instant::now());
-        let Some(dir) = self.location().path().map(|p| p.to_path_buf()).filter(|_| !self.is_search()) else {
+        let Some(dir) = self.location().path().map(|p| p.to_path_buf()).filter(|_| !self.is_search() && cx.global::<crate::settings::Settings>().git_integration) else {
             self.git = None;
             return;
         };
@@ -1874,6 +1922,44 @@ impl FolderView {
         .detach();
     }
 
+    /// An archive's contents changed: an operation of ours rewrote it (`workspace::reread_archive`), or its own file changed on the
+    /// disk (see [`Self::start_watch`]). A pane on the archive or on a folder in it reads the listing again; nothing can be patched by
+    /// name, and the change notice cannot come for the pane's own path (it is not a folder on the disk).
+    pub(crate) fn reread_archive(&mut self, archive: &Path, cx: &mut Context<Self>) {
+        let Some(dir) = self.location().path().map(Path::to_path_buf) else { return };
+        if !crate::archive_view::holds(archive, &dir) {
+            return;
+        }
+        let columns = self.column_cache.len();
+        self.column_cache.retain(|d, _| !crate::archive_view::holds(archive, d));
+        if self.column_cache.len() != columns {
+            cx.notify();
+        }
+        if !self.loading {
+            self.soft_reload(cx);
+            return;
+        }
+        // It is being listed right now: that listing may have read the archive before it was written, so it is read once more
+        // afterwards (as `reread_touched` does for a folder)
+        let serial = self.load_serial;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+                let over = this.update(cx, |v, cx| {
+                    let over = v.load_serial != serial || !v.loading;
+                    if v.load_serial == serial && !v.loading {
+                        v.soft_reload(cx);
+                    }
+                    over
+                });
+                if over.unwrap_or(true) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn start_watch(&mut self, cx: &mut Context<Self>) {
         self._watch = None;
         self._watch_task = None;
@@ -1891,6 +1977,20 @@ impl FolderView {
         let patchable = !crate::nav_touch::may_hold_archive(&path);
         // Opening the directory handle can block (offline network share): do it off the UI thread.
         let setup = cx.background_spawn(async move {
+            // A folder inside an archive has no directory handle to watch: its own folder watches the archive file instead, and a
+            // change to that file is a change of this listing (nothing can be patched by name there).
+            if let Some((dir, archive)) = crate::archive_view::watch_plan(&path) {
+                let watched = rf_win::watch::watch_dir_changes(&dir, std::time::Duration::from_millis(150), move |ch| {
+                    let changed = ch.rescan || ch.names.iter().any(|n| crate::archive_view::is_change_of(&archive, n));
+                    // (one of our own operations is writing it right now: the file can even be unreadable part way through, and
+                    // that operation reads the panes again itself when it is over)
+                    if changed && !crate::archive_view::is_writing(&archive) {
+                        crate::archive_view::forget(&archive);
+                        let _ = tx.unbounded_send(None);
+                    }
+                });
+                return watched.map_err(|e| watch_failed(&dir, &e)).ok();
+            }
             let dir = path.clone();
             rf_win::watch::watch_dir_changes(&path, std::time::Duration::from_millis(150), move |ch| {
                 // the changed names read from the disk here, on the watcher's own thread (in
@@ -2502,6 +2602,7 @@ impl FolderView {
                             cx.emit(FolderEvent::NeedPassword(archive, wrong));
                         } else if e != "İptal edildi" {
                             self.error = Some(e);
+                            self.offer_bitlocker_unlock(cx);
                         }
                     }
                 }
@@ -3087,8 +3188,8 @@ impl FolderView {
                         desc: if grid { s.default_sort_desc } else { true },
                         dirs_first: s.folders_first,
                         files_first: !s.folders_first && s.files_first,
-                        row_size: DEFAULT_ROW_SIZE,
-                        grid_size: DEFAULT_GRID_SIZE,
+                        row_size: s.default_row_size.min(ROW_SIZES.len() as u8 - 1),
+                        grid_size: s.default_grid_size.min(GRID_SIZES.len() as u8 - 1),
                         group: if grid { crate::settings_view::group_ix(&s.default_group) as u8 } else { 3 },
                     },
                     false,
@@ -3106,8 +3207,8 @@ impl FolderView {
                     desc: s.default_sort_desc,
                     dirs_first: s.folders_first,
                     files_first: !s.folders_first && s.files_first,
-                    row_size: DEFAULT_ROW_SIZE,
-                    grid_size: DEFAULT_GRID_SIZE,
+                    row_size: s.default_row_size.min(ROW_SIZES.len() as u8 - 1),
+                    grid_size: s.default_grid_size.min(GRID_SIZES.len() as u8 - 1),
                     group: crate::settings_view::group_ix(&s.default_group) as u8,
                 },
                 s.default_view == crate::settings::DefaultView::Adaptive,
@@ -3441,7 +3542,13 @@ impl FolderView {
     }
 
     pub fn row_h(&self) -> Pixels {
-        let sizes = if crate::settings::compact_items() { &COMPACT_ROW_SIZES } else { &ROW_SIZES };
+        let sizes = if crate::settings::compact_items() {
+            &COMPACT_ROW_SIZES
+        } else if crate::settings::explorer_metrics() {
+            &EXPLORER_ROW_SIZES
+        } else {
+            &ROW_SIZES
+        };
         px(sizes[(self.row_size as usize).min(sizes.len() - 1)])
     }
 
@@ -3636,7 +3743,7 @@ impl FolderView {
         if count > LIST_MEASURE_MOST {
             return vec![f32::from(self.grid_tile_w()); cols];
         }
-        let font_px = rems(0.875).to_pixels(window.rem_size());
+        let font_px = crate::settings::list_text_px(window);
         let key = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -3816,6 +3923,7 @@ impl FolderView {
     /// One tile of the grid, in any of its looks, for the visible index `vi` (`part`: the slice of its row in the grouped Grid).
     fn grid_cell(&mut self, vi: usize, part: Option<usize>, g: &GridCellCtx, window: &mut Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let GridCellCtx { hover_select, p, tile_w, row_h, thumb_px, style, visual_px, show_ext, hover, .. } = *g;
+        let list_text = crate::settings::list_text_px(window);
         let renamed = &g.renamed;
         let &ei = self.visible.get(vi)?;
         // a folder's size on its card, as the Size column has it (issue 568): measured with Settings › "Calculate folder sizes",
@@ -3826,9 +3934,9 @@ impl FolderView {
         .then(|| self.path_of(ei))
         .flatten()
         .and_then(|path| {
-            let calc = self.folder_sizes_here(cx);
+            let calc = self.folder_sizes_here(cx) || cx.global::<crate::settings::Settings>().folder_sizes_everything;
             let on_disk = cx.global::<crate::settings::Settings>().folder_size_on_disk;
-            if calc { Some(self.folder_size(path, cx).text(on_disk)) } else { self.folder_sizes.get(&path).map(|z| z.text(on_disk)) }
+            if calc { self.folder_size(path, cx).shown(on_disk) } else { self.folder_sizes.get(&path).and_then(|z| z.shown(on_disk)) }
         });
         let e = &self.entries[ei as usize];
         let selected = self.selected.contains(&ei);
@@ -3956,7 +4064,7 @@ impl FolderView {
                 .text_center()
                 .line_clamp(2 + extra_name_lines())
                 // a name longer than two lines ends in "…": without this the second line holds everything that is left and is
-                // cut at both ends by the tile ("ding Page HTML Tem"), which reads as a broken name (a user's report)
+                // cut at both ends by the tile ("ding Page HTML Tem"), which reads as a broken name
                 .text_ellipsis()
                 .when(dim, |d| d.opacity(0.6))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true))
@@ -4029,7 +4137,8 @@ impl FolderView {
                         .flex_1()
                         .min_w_0()
                         .gap(px(CARD_LINE_GAP))
-                        .child(div().text_sm().line_height(px(CARD_NAME_LINE)).font_weight(FontWeight::MEDIUM).whitespace_nowrap().overflow_hidden().text_ellipsis().when(dim, |d| d.opacity(0.6)).on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true)).child(name_text.clone()))
+                        // (with Explorer's measures the name is in the list's 12 px and not heavier, as Explorer's Content and Tiles views write it)
+                        .child(div().map(|d| if crate::settings::explorer_metrics() { d.text_size(px(12.)) } else { d.text_sm().font_weight(FontWeight::MEDIUM) }).line_height(px(CARD_NAME_LINE)).whitespace_nowrap().overflow_hidden().text_ellipsis().when(dim, |d| d.opacity(0.6)).on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true)).child(name_text.clone()))
                         .children(facts.unwrap_or_default().into_iter().map(|t| div().text_xs().line_height(px(CARD_FACT_LINE)).text_color(p.text_secondary).whitespace_nowrap().overflow_hidden().text_ellipsis().child(t))),
                 ),
             GridStyle::List => h_flex()
@@ -4046,7 +4155,7 @@ impl FolderView {
                     h_flex()
                         .flex_1()
                         .min_w_0()
-                        .text_sm()
+                        .text_size(list_text)
                         .whitespace_nowrap()
                         .when(dim, |d| d.opacity(0.6))
                         .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true))
@@ -4263,6 +4372,7 @@ impl FolderView {
 
     /// Loads supported file metadata after a brief hover; folder sizes are read only from completed measurements.
     fn item_hover(&mut self, vi: usize, on: bool, cx: &mut Context<Self>) {
+        self.menu_prefetch_hover(vi, on, cx);
         let Some(&ei) = self.visible.get(vi) else { return };
         let Some(path) = self.path_of(ei) else { return };
         if !on {
@@ -4905,7 +5015,7 @@ impl FolderView {
     /// Sorted by Size with folder sizes on: every folder of the listing is measured, not only those on the screen, so the biggest
     /// one comes to the top without scrolling down to it first (issue 283: "Largest folder is somewhere on the list, but not on top").
     fn measure_all_for_size_sort(&mut self, cx: &mut Context<Self>) {
-        if self.sort.key != SortKey::Size || !self.folder_sizes_here(cx) {
+        if self.sort.key != SortKey::Size || !(self.folder_sizes_here(cx) || cx.global::<crate::settings::Settings>().folder_sizes_everything) {
             return;
         }
         if self.location().path().is_some_and(crate::archive_view::is_browsable_path) {
@@ -4948,6 +5058,56 @@ impl FolderView {
         if dirs.is_empty() {
             return;
         }
+        // Settings › "Folder sizes from Everything": its index is asked first (one query per parent folder, a few milliseconds);
+        // what it does not know is walked only with "Calculate folder sizes" on, or when asked for by hand (walked as that setting
+        // says, network drives included or not)
+        let (everything, walk_unknown) = (cx.global::<crate::settings::Settings>().folder_sizes_everything, self.folder_sizes_here(cx));
+        if !everything {
+            self.walk_sizes(dirs, cx);
+            return;
+        }
+        let (walk, ask): (Vec<PathBuf>, Vec<PathBuf>) = dirs.into_iter().partition(|d| self.size_walk_only.contains(d));
+        if !walk.is_empty() {
+            self.walk_sizes(walk, cx);
+        }
+        if ask.is_empty() {
+            return;
+        }
+        let task = cx.background_executor().spawn(async move {
+            let sizes = rf_win::everything::folder_sizes(&ask);
+            (ask, sizes)
+        });
+        cx.spawn(async move |this, cx| {
+            let (ask, sizes) = task.await;
+            let _ = this.update(cx, |v, cx| {
+                let mut unknown = Vec::new();
+                for d in ask {
+                    // (a folder no longer waiting for its size, the listing having changed meanwhile, is left alone)
+                    if !matches!(v.folder_sizes.get(&d), Some(DirSize::Partial(0))) {
+                        continue;
+                    }
+                    match sizes.get(&d) {
+                        Some(&bytes) => {
+                            v.folder_sizes.insert(d, DirSize::Done(rf_win::foldersize::FolderSize { bytes, ..Default::default() }));
+                        }
+                        None if walk_unknown => unknown.push(d),
+                        None => {
+                            v.folder_sizes.insert(d, DirSize::Unknown);
+                        }
+                    }
+                }
+                if !unknown.is_empty() {
+                    v.walk_sizes(unknown, cx);
+                }
+                v.resort_for_sizes(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Measures `dirs` by walking them on the disk (the shared workers), the running totals shown as they grow.
+    fn walk_sizes(&mut self, dirs: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.size_batches.push((rf_win::foldersize::SizeBatch::start(dirs.clone()), dirs));
         if self.size_polling {
             return;
@@ -5864,6 +6024,7 @@ impl FolderView {
 
     fn render_rows(&mut self, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = Palette::for_window(window);
+        let list_text = crate::settings::list_text_px(window);
         let search_mode = self.is_search();
         let prefs = cx.global::<crate::settings::Settings>();
         let show_ext = prefs.show_extensions;
@@ -5873,7 +6034,7 @@ impl FolderView {
         let alternating = prefs.alternating_rows;
         // folders inside an archive have no size of their own to measure
         let measurable = !self.location().path().is_some_and(crate::archive_view::is_browsable_path);
-        let folder_sizes = self.folder_sizes_here(cx);
+        let folder_sizes = self.folder_sizes_here(cx) || prefs.folder_sizes_everything;
         let on_disk = prefs.folder_size_on_disk;
         let vis = self.visible_cols(cx);
         let show_date = vis.modified;
@@ -5940,9 +6101,9 @@ impl FolderView {
             let dir_path = (show_size && measurable && self.entries[ei as usize].is_dir()).then(|| self.path_of(ei)).flatten();
             let dir_size: Option<String> = dir_path.clone().and_then(|p| {
                 if folder_sizes {
-                    Some(self.folder_size(p, cx).text(on_disk))
+                    self.folder_size(p, cx).shown(on_disk)
                 } else {
-                    self.folder_sizes.get(&p).map(|s| s.text(on_disk))
+                    self.folder_sizes.get(&p).and_then(|s| s.shown(on_disk))
                 }
             });
             let calc_link = dir_path.filter(|_| dir_size.is_none());
@@ -6148,7 +6309,7 @@ impl FolderView {
                 .px(px(4.))
                 .rounded(theme::RADIUS_SM)
                 .items_center()
-                .text_sm()
+                .text_size(list_text)
                 .relative()
                 .when(selected, |d| d.bg(p.selection).child(theme::selection_pill_joined(&p, sel_above, sel_below)))
                 // Settings → "Alternating row colors": by the visible index, which counts the rows as they are drawn (folded groups'
@@ -6273,6 +6434,9 @@ impl FolderView {
                                     MouseButton::Left,
                                     cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                                         cx.stop_propagation();
+                                        // asked for by hand: the disk is walked, whatever Everything said
+                                        this.size_walk_only.insert(dir.clone());
+                                        this.folder_sizes.remove(&dir);
                                         this.folder_size(dir.clone(), cx);
                                         cx.notify();
                                     }),
@@ -6359,6 +6523,7 @@ impl FolderView {
                     let changed = v.content_width != bounds.size.width;
                     if changed {
                         v.content_width = bounds.size.width;
+                        LAST_CONTENT_WIDTH.with(|w| w.set(bounds.size.width));
                         cx.notify();
                     }
                     changed
@@ -6941,7 +7106,7 @@ impl FolderView {
                             .text_color(p.text_secondary)
                             .child(time),
                     )
-                    // dragged out like a row of the list (the owner: "son kullanılanlarda ... drag drop ta olmuyor")
+                    // dragged out like a row of the list
                     .on_mouse_down(MouseButton::Left, {
                         let target = target.clone();
                         cx.listener(move |this, ev: &MouseDownEvent, _, _| this.home_press = Some((target.clone(), ev.position)))
@@ -7003,8 +7168,7 @@ impl FolderView {
                         if is_dir {
                             this.navigate(Location::Path(target.clone()), cx);
                         } else if this.picking {
-                            // the Open dialog (the owner: "aç penceresinde ana sayfada son kullanılanlarda dosya seçilemiyor. direkt
-                            // açıyor"): a click shows the file selected in its folder, as a click in the list selects it; a double
+                            // the Open dialog (on Home, recent files could not be selected, they opened at once): a click shows the file selected in its folder, as a click in the list selects it; a double
                             // click picks it, as in the list
                             if ev.click_count() >= 2 {
                                 cx.emit(FolderEvent::Picked(vec![target.clone()]));
@@ -7027,6 +7191,7 @@ impl FolderView {
                     let changed = v.content_width != bounds.size.width;
                     if changed {
                         v.content_width = bounds.size.width;
+                        LAST_CONTENT_WIDTH.with(|w| w.set(bounds.size.width));
                         cx.notify();
                     }
                     changed
@@ -7108,6 +7273,11 @@ fn recent_time_width(widest: f32) -> f32 {
         return 130.;
     }
     (widest.ceil() + 4.).clamp(130., 260.)
+}
+
+thread_local! {
+    /// The width of the list or page last measured in any folder view: where a new one starts (`content_width`).
+    static LAST_CONTENT_WIDTH: std::cell::Cell<Pixels> = const { std::cell::Cell::new(px(900.)) };
 }
 
 /// Columns for a row of equal cards: as many as fit at `min` width, but enough that none is
@@ -7437,8 +7607,11 @@ fn static_column(
                             .gap_2()
                             .items_center()
                             .rounded(theme::RADIUS_SM)
-                            .text_sm()
-                            .when(on, |d| d.bg(hover).font_weight(FontWeight::MEDIUM))
+                            // (with Explorer's measures the other columns write as the current one does: 12 px, the folder on the path not
+                            // heavier)
+                            .map(|d| if crate::settings::explorer_metrics() { d.text_size(px(12.)) } else { d.text_sm() })
+                            .when(on, |d| d.bg(hover))
+                            .when(on && !crate::settings::explorer_metrics(), |d| d.font_weight(FontWeight::MEDIUM))
                             .when(!on && alternating && i % 2 == 1, |d| d.bg(pal.stripe()))
                             .when(!on, |d| d.hover(|s| s.bg(hover)).text_color(pal.text_secondary))
                             .child(match &shell_icon {
@@ -7517,7 +7690,7 @@ const LIST_CELL_CHROME: f32 = 8. + 20. + 8. + 8. + 12.;
 const LIST_MEASURE_MOST: usize = 4000;
 /// Grid sizes (Ctrl+= / Ctrl+-): tile width, row height, thumbnail pixels. A row is high enough for the picture and two whole lines
 /// of the name (see `tile_name_room`).
-const GRID_SIZES: [(f32, f32, u32); 5] = [(76., 102., 64), (92., 114., 80), (124., 150., 128), (172., 204., 192), (236., 276., 272)];
+pub(crate) const GRID_SIZES: [(f32, f32, u32); 5] = [(76., 102., 64), (92., 114., 80), (124., 150., 128), (172., 204., 192), (236., 276., 272)];
 /// The height of one line of a tile's name. It is set on the label instead of left to the toolkit's default (1.618 of the text size,
 /// 19.4 px): two such lines were higher than the room under the picture, and the second one was cut in half at the tile's edge
 /// with "Compact items" on (a Discord report).
@@ -7567,9 +7740,11 @@ fn tile_name_room(size: usize, compact: bool) -> f32 {
 }
 const DEFAULT_GRID_SIZE: u8 = 2;
 /// Details row heights for the "Size" slider (30 = the classic one; 22 = as tight as File Explorer's compact rows, asked for on Threads).
-const ROW_SIZES: [f32; 5] = [22., 30., 36., 44., 52.];
+pub(crate) const ROW_SIZES: [f32; 5] = [22., 30., 36., 44., 52.];
 /// The same with "Compact items" on (Explorer's compact view: its rows are 22 px at the default size).
 const COMPACT_ROW_SIZES: [f32; 5] = [20., 22., 28., 34., 42.];
+/// The same with File Explorer's measures (`explorer_metrics`): its Details rows are 28 px apart at 100 % (Windows 11, classic look).
+const EXPLORER_ROW_SIZES: [f32; 5] = [22., 28., 34., 42., 50.];
 /// What "Compact items" takes off a tile's height: the picture's 4 px frame, the 4 px gap under it and 4 of the cell's 8 px padding.
 const COMPACT_TILE_SAVE: f32 = 12.;
 /// A line of the List layout, and the same with compact spacing (8 px less, as a Details row of the middle size).
@@ -7603,7 +7778,7 @@ const RENAME_INSET: f32 = 5.;
 /// column takes what is free, so the strip is made on purpose. The rows, their hover and selection fill and the column headings all
 /// end before it; the scrollbar, when shown, lies over its outer part.
 ///
-/// HOW WIDE (the user, of a fixed 24 px: "bu 24px olayı büyük monitörlerde nasıl olacak peki?"): 3 % of the list's width, never
+/// HOW WIDE (a fixed 24 px does not suit big monitors): 3 % of the list's width, never
 /// under 24 px and never over 56. A fixed strip is the same few millimetres on every screen, since these are the pixels Windows'
 /// display scaling multiplies, but beside a list 1600 px wide it is a sliver, and that is where the name column has width to
 /// spare. So a narrow list (a small window, two panes, the preview pane open) keeps the 24 px it can afford and a wide one gets
