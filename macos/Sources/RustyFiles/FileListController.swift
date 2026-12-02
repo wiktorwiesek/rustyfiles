@@ -5,9 +5,9 @@ import Quartz
 /// Cards (wide, with type, size and date beside the picture) and List (a small icon and the
 /// name, many to a row).
 enum ViewMode: String, CaseIterable {
-    case details, tiles, cards, list, columns
+    case details, tiles, cards, list, columns, gallery
 
-    var isGrid: Bool { self == .tiles || self == .cards || self == .list }
+    var isGrid: Bool { self == .tiles || self == .cards || self == .list || self == .gallery }
 
     var title: String {
         switch self {
@@ -16,6 +16,7 @@ enum ViewMode: String, CaseIterable {
         case .cards: String(localized: "Cards")
         case .list: String(localized: "List")
         case .columns: String(localized: "Columns")
+        case .gallery: String(localized: "Gallery")
         }
     }
 
@@ -26,6 +27,7 @@ enum ViewMode: String, CaseIterable {
         case .cards: "layout-list"
         case .list: "rows-3"
         case .columns: "columns-3"
+        case .gallery: "gallery-thumbnails"
         }
     }
 
@@ -35,6 +37,8 @@ enum ViewMode: String, CaseIterable {
         switch self {
         case .cards: NSSize(width: 300, height: 84 - TileMetrics.gap)
         case .list: NSSize(width: 240, height: 32 - TileMetrics.gap)
+        // Gallery: the strip's thumbnails
+        case .gallery: NSSize(width: 92, height: 112 - TileMetrics.gap)
         default: NSSize(width: TileMetrics.width, height: TileMetrics.rowHeight - TileMetrics.gap)
         }
     }
@@ -57,6 +61,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     let tiles = TileCollectionView()
     private let tileLayout = NSCollectionViewFlowLayout()
     private let tileScroll = SwipeScrollView()
+    /// Gallery: the big picture of the selected item, above the strip (which is `tiles` in one row).
+    let galleryPreview = GalleryPreview()
     private(set) var viewMode: ViewMode = AppSettings.defaultView
     /// The Settings page, shown in the card in place of the folder.
     private var settingsView: SettingsView?
@@ -94,6 +100,12 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     /// Tags and Git states of the folder shown, by name (filled when their columns are on).
     private var tagsByName: [String: String] = [:]
     private var gitByName: [String: String] = [:]
+    /// Tag names by item (for the colour dots and the Tags sort), and the cloud state of the items that have one.
+    private var tagNamesByName: [String: [String]] = [:]
+    private(set) var cloudByName: [String: CloudStatus] = [:]
+    /// Spring-loaded folders: a drag that rests on a folder opens it (Settings › Files).
+    private lazy var spring = SpringLoader<URL>(
+        open: { [weak self] u in self?.onOpenFolder?(u) }, stillOver: { [weak self] u in self?.pointerIsOver(folder: u) ?? false })
     /// The Spotlight properties of the items, for the property columns that are on.
     private var propsByName: [String: [ListColumn: String]] = [:]
     var showHidden = AppSettings.showHidden { didSet { if showHidden != oldValue { rearrange() } } }
@@ -260,7 +272,9 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         message.isHidden = true
         if card.subviews.contains(privacyButton) { privacyButton.isHidden = true }
 
-        [commandBar, header, scroll, tileScroll, status, message, previewPane, previewHandle, shelfPane].forEach(card.addSubview)
+        [commandBar, header, scroll, tileScroll, galleryPreview, status, message, previewPane, previewHandle, shelfPane].forEach(card.addSubview)
+        galleryPreview.isHidden = true
+        galleryPreview.onOpen = { [weak self] in self?.openSelected() }
         for col in millerLeft + [millerNext] {
             col.isHidden = true
             col.icon = { [weak self] item, path in self?.display.icon(item, path: path) ?? NSImage() }
@@ -288,9 +302,12 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         card.onLayout = { [weak self] in self?.layoutCard() }
         NotificationCenter.default.addObserver(self, selector: #selector(statusCenterChanged), name: .rfStatusCenterChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(cutChanged), name: .rfCutChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(clipboardChanged), name: .rfClipboardChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(tagsEdited), name: .rfTagsEdited, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(updateChanged), name: .rfUpdateChanged, object: nil)
         status.onUpdate = { Updater.restart() }
+        status.onClipboard = { [weak self] view, rect in self?.clipboardMenu(from: view, at: rect) }
+        status.clipboard = ClipboardMonitor.shared.info
         applyScrollBars()
         card.applyBackground()
         NotificationCenter.default.addObserver(self, selector: #selector(columnsChanged), name: NSTableView.columnDidResizeNotification, object: table)
@@ -476,7 +493,24 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             millerNext.frame = NSRect(x: x, y: barH, width: max(w, b.width - x), height: h)
         }
         tileScroll.frame = NSRect(x: 0, y: barH, width: b.width, height: b.height - statusH - barH)
-        if listByColumns {
+        // Gallery: the strip of thumbnails along the bottom, the big picture above it
+        let galleryShown = viewMode == .gallery && !pageShown
+        galleryPreview.isHidden = !galleryShown
+        tileScroll.hasVerticalScroller = !galleryShown && AppSettings.showScrollBars
+        if galleryShown {
+            let area = b.height - statusH - barH
+            let strip = min(ViewMode.gallery.cellSize.height + 2 * TileMetrics.padY, area)
+            galleryPreview.frame = NSRect(x: 0, y: barH, width: b.width, height: max(area - strip, 0))
+            tileScroll.frame = NSRect(x: 0, y: barH + max(area - strip, 0), width: b.width, height: strip)
+        }
+        if viewMode == .gallery {
+            // one row of thumbnails, scrolling sideways
+            if tileLayout.scrollDirection != .horizontal || tileLayout.sectionInset.bottom != TileMetrics.padY || tileLayout.sectionInset.right != TileMetrics.padX {
+                tileLayout.scrollDirection = .horizontal
+                tileLayout.sectionInset = NSEdgeInsets(top: TileMetrics.padY, left: TileMetrics.padX, bottom: TileMetrics.padY, right: TileMetrics.padX)
+                tileLayout.invalidateLayout()
+            }
+        } else if listByColumns {
             // List: filled column by column, each column as wide as its longest name
             if tileLayout.scrollDirection != .horizontal || tileLayout.sectionInset.right != TileMetrics.padX + Self.tailRoom {
                 tileLayout.scrollDirection = .horizontal
@@ -609,11 +643,42 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         applyViewMode()
         reloadItems()
         selectRows(keep, scrollToFirst: true)
+        ensureGallerySelection()
         if wasFocused { focus() }
         selectionChanged()
     }
 
     func applyViewModeQuietly() { applyViewMode() }
+
+    // MARK: Gallery
+
+    /// The Gallery always has an item to show: with nothing selected, the first one is.
+    private func ensureGallerySelection() {
+        guard viewMode == .gallery, archive == nil, let folder, folder.count() > 0, selectedRows.isEmpty else { return }
+        // a file rather than a folder if there is one: a folder's icon is a poor picture
+        let firstFile = (0..<Int(folder.count())).first { folder.item(row: UInt32($0))?.isDir == false } ?? 0
+        selectRows([firstFile], scrollToFirst: true)
+    }
+
+    /// The big picture follows the focused item (the first selected one).
+    private func updateGallery() {
+        guard viewMode == .gallery, archive == nil, let folder,
+            let row = selectedRows.first, let item = folder.item(row: UInt32(row)), let path = folder.childPath(row: UInt32(row))
+        else { return galleryPreview.show(nil) }
+        var facts = [display.kind(item)]
+        if !item.isDir { facts.append(display.size(item)) }
+        facts.append(display.date(item.modifiedMs))
+        galleryPreview.show(URL(fileURLWithPath: path), name: display.name(item), facts: facts.joined(separator: " · "))
+    }
+
+    /// An arrow key (or Home / End) in the Gallery: selects the item it leads to. False: not a Gallery key.
+    func galleryMove(key: Int) -> Bool {
+        let count = Int(folder?.count() ?? 0)
+        guard let row = GalleryStep.target(from: selectedRows.first, key: key, count: count) else { return false }
+        selectRows([row], scrollToFirst: true)
+        selectionChanged()
+        return true
+    }
 
     private func applyViewMode() {
         let isTiles = viewMode.isGrid
@@ -639,7 +704,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     var selectedRows: IndexSet {
         switch viewMode {
         case .details, .columns: table.selectedRowIndexes
-        case .tiles, .cards, .list: IndexSet(tiles.selectionIndexPaths.map(gridRow))
+        case .tiles, .cards, .list, .gallery: IndexSet(tiles.selectionIndexPaths.map(gridRow))
         }
     }
 
@@ -649,7 +714,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             let rows = rows.subtracting(IndexSet(foldedRows))
             table.selectRowIndexes(rows, byExtendingSelection: false)
             if scrollToFirst, let first = rows.first { table.scrollRowToVisible(first) }
-        case .tiles, .cards, .list:
+        case .tiles, .cards, .list, .gallery:
             let rows = rows.subtracting(IndexSet(foldedRows))
             let paths = Set(rows.map(gridPath))
             tiles.selectionIndexPaths = paths
@@ -692,11 +757,15 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     /// Tags may have changed since they were read; a tag filter reads them again.
     func forgetTags() {
         tagLookup = TagLookup()
-        if NameTerms.splitTags(filter) != nil { rearrange() }
+        if NameTerms.splitTags(filter) != nil || sortKey == .tags { rearrange() }
     }
 
     /// Tags were edited here: what was read is out of date, and a tag filter reads them again.
-    @objc private func tagsEdited() { forgetTags() }
+    @objc private func tagsEdited() {
+        forgetTags()
+        // the colour dots follow
+        if let url { loadColumnData(url) }
+    }
 
     /// The folder was shown again (a refresh): with a tag filter on, the tags are read again in the background
     /// (the old ones serve meanwhile) and the list is arranged again if any changed.
@@ -759,7 +828,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         if change != .remove, let first = matched.first {
             switch viewMode {
             case .details, .columns: table.scrollRowToVisible(first)
-            case .tiles, .cards, .list: tiles.scrollToItems(at: [gridPath(first)], scrollPosition: .nearestHorizontalEdge)
+            case .tiles, .cards, .list, .gallery: tiles.scrollToItems(at: [gridPath(first)], scrollPosition: .nearestHorizontalEdge)
             }
         }
         selectionChanged()
@@ -770,7 +839,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         listWidths = nil
         switch viewMode {
         case .details, .columns: table.reloadData()
-        case .tiles, .cards, .list: tiles.reloadData()
+        case .tiles, .cards, .list, .gallery: tiles.reloadData()
         }
     }
 
@@ -780,7 +849,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         case .details, .columns:
             scroll.contentView.scroll(to: NSPoint(x: 0, y: -scroll.contentInsets.top))
             scroll.reflectScrolledClipView(scroll.contentView)
-        case .tiles, .cards, .list:
+        case .tiles, .cards, .list, .gallery:
             tiles.layoutSubtreeIfNeeded()
             tileScroll.contentView.scroll(to: .zero)
             tileScroll.reflectScrolledClipView(tileScroll.contentView)
@@ -896,6 +965,9 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             rearrange()
         case "showHidden":
             showHidden = AppSettings.showHidden
+        case "tagDots":
+            if let url { loadColumnData(url) }
+            if folder != nil { reloadItems() }
         case "hoverDetails", "alternatingRows":
             if folder != nil { reloadItems() }
         case "showSystemFiles":
@@ -945,7 +1017,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         // another folder: a rename left open here is over (its cell is reset when reused)
         if !same { renaming = nil }
         self.folder = folder
-        if !same { tagLookup = TagLookup() } else if NameTerms.splitTags(filter) != nil { reloadTags() }
+        if !same { tagLookup = TagLookup() } else if NameTerms.splitTags(filter) != nil || sortKey == .tags { reloadTags() }
         self.url = url
         self.archive = archive
         if isGathered != columnsGathered { rebuildColumns() }
@@ -968,6 +1040,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         if !same { refreshGit() }
         let rows = IndexSet(names.compactMap { folder.rowOf(name: $0).map(Int.init) })
         selectRows(rows, scrollToFirst: y == nil)
+        ensureGallerySelection()
         if let y {
             // the place it was at, kept within the list as it is now: a list that got shorter, or a
             // place taken mid-bounce, must not leave empty space above the first row
@@ -1090,6 +1163,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         updateCommands()
         refreshQuickLook()
         updatePreview()
+        updateGallery()
         onChange?()
     }
 
@@ -1301,7 +1375,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     }
 
     /// Pastes here, or into `target` (a folder that was right-clicked).
-    func pasteItems(into target: URL? = nil) {
+    func pasteItems(into target: URL? = nil, asMove: Bool = false) {
         guard let dest = target ?? url else { return }
         if archive != nil {
             // into the archive: a copy of the files on the clipboard (a cut stays where it is)
@@ -1309,7 +1383,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] { addToArchive(urls) }
             return
         }
-        guard let (urls, move) = Clipboard.take() else { return pasteAsFile(into: dest) }
+        guard let (urls, move) = Clipboard.take(asMove: asMove) else { return pasteAsFile(into: dest) }
         transfer(urls, into: dest, kind: move ? .move : .copy, selectHere: target == nil)
     }
 
@@ -1514,7 +1588,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         switch viewMode {
         case .details, .columns:
             return (table.view(atColumn: 0, row: row, makeIfNecessary: make) as? NameCellView)?.textField
-        case .tiles, .cards, .list:
+        case .tiles, .cards, .list, .gallery:
             let path = gridPath(row)
             if make { tiles.scrollToItems(at: [path], scrollPosition: .nearestHorizontalEdge) }
             return (tiles.item(at: path) as? TileItem)?.tile.label
@@ -1992,6 +2066,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             b.add(String(localized: "Download with HyperDownload"), "download") { HyperDownload.download(.torrentFile(urls[0]), into: here) }
         }
         b.sub(String(localized: "Tags"), "tag") { MenuActions.tagsMenu(urls, $0) }
+        cloudMenuEntries(b, urls)
         b.menu.addItem(FerryMenu.make(for: urls))
         devMenuEntries(b, urls: urls)
         if singleDir, let u = urls.first {
@@ -2222,6 +2297,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             cell.textField?.textColor = Palette.of(tableView).text
             if renaming?.row != row, let f = cell.textField { Self.plainLabel(f) }
             cell.imageView?.image = display.icon(item, path: folder.childPath(row: UInt32(row)) ?? "")
+            cell.tagDots = AppSettings.tagDots ? TagDots.colours(for: tagNamesByName[item.name] ?? []) : []
+            cell.cloud = cloudByName[item.name]
             cell.alphaValue = faded(item, row: row) ? 0.5 : 1
             return cell
         }
@@ -2444,6 +2521,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         case (String(Character(UnicodeScalar(NSLeftArrowFunctionKey)!)), _) where viewMode == .columns:
             onGoUp?()
         case ("\u{7f}", [.command]), (String(Character(UnicodeScalar(NSDeleteFunctionKey)!)), _): trashSelected()
+        // Gallery: the arrow keys step along the strip
+        case (_, []) where viewMode == .gallery && galleryMove(key: chars.unicodeScalars.first.map { Int($0.value) } ?? 0): break
         default: return false
         }
         return true
@@ -2560,6 +2639,9 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         item.hidden || (!Clipboard.cutPaths.isEmpty && folder?.childPath(row: UInt32(row)).map(Clipboard.isCut) == true)
     }
 
+    /// Files went on the clipboard or came off it: the status bar's indicator follows.
+    @objc func clipboardChanged() { status.clipboard = ClipboardMonitor.shared.info }
+
     /// A cut was made, pasted or replaced: the rows shown fade or come back.
     @objc func cutChanged() {
         if viewMode.isGrid {
@@ -2593,6 +2675,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         tile.label.textColor = Palette.of(collectionView).text
         tile.alphaValue = entry.hidden || Clipboard.isCut(path) ? 0.6 : 1
         tile.isSelected = item.isSelected
+        tile.tagDots = AppSettings.tagDots ? TagDots.colours(for: tagNamesByName[entry.name] ?? []) : []
+        tile.cloud = cloudByName[entry.name]
         tile.detailTip = AppSettings.hoverDetails ? { [weak self] in self?.hoverDetails(row: row) } : nil
         tile.onStripedLine = { [weak self, weak item] in item.map { self?.onStripedLine($0) ?? false } ?? false }
         if AppSettings.showThumbnails, let thumb = ThumbnailCache.shared.cached(path) {
@@ -2712,7 +2796,28 @@ extension FileListController {
         return Self.dropKind(info, urls, into: dest) == .copy ? .copy : .move
     }
 
+    /// A drag rests on `target` (a folder row or tile), or on nothing a folder can be dropped on.
+    fileprivate func springHover(_ target: URL?) { spring.hover(target) }
+
+    /// The drag left, ended or was cancelled.
+    func springCancel() { spring.cancel() }
+
+    /// Whether the pointer is on the row or tile of `folder` (a folder of the one shown), for the spring's last look.
+    fileprivate func pointerIsOver(folder target: URL) -> Bool {
+        guard let list = self.folder, let window = card.window, let row = list.rowOf(name: target.lastPathComponent) else { return false }
+        let box: NSRect
+        if viewMode == .details || viewMode == .columns {
+            box = table.convert(table.rect(ofRow: Int(row)), to: nil)
+        } else if let item = tiles.item(at: gridPath(Int(row))) {
+            box = tiles.convert(item.view.frame, to: nil)
+        } else {
+            return false
+        }
+        return window.convertToScreen(box).contains(NSEvent.mouseLocation)
+    }
+
     fileprivate func accept(_ info: NSDraggingInfo, into dest: URL?) -> Bool {
+        spring.cancel()
         if archive != nil {
             let urls = Self.droppedURLs(info).filter { !$0.path.hasPrefix(archive?.place.archive.path ?? "\u{0}") }
             guard archiveEditable, !urls.isEmpty, info.draggingSource as AnyObject? !== table, info.draggingSource as AnyObject? !== tiles else { return false }
@@ -2732,7 +2837,9 @@ extension FileListController {
     func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int, proposedDropOperation op: NSTableView.DropOperation) -> NSDragOperation {
         let onFolder = op == .on && dropTarget(row: row) != url
         if !onFolder { tableView.setDropRow(-1, dropOperation: .on) }
-        return validate(info, into: dropTarget(row: onFolder ? row : nil))
+        let result = validate(info, into: dropTarget(row: onFolder ? row : nil))
+        springHover(onFolder && result != [] ? dropTarget(row: row) : nil)
+        return result
     }
 
     func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int, dropOperation op: NSTableView.DropOperation) -> Bool {
@@ -2743,7 +2850,9 @@ extension FileListController {
         let row = gridRow(path.pointee as IndexPath)
         let onFolder = op.pointee == .on && dropTarget(row: row) != url
         if !onFolder { op.pointee = .before }
-        return validate(info, into: dropTarget(row: onFolder ? row : nil))
+        let result = validate(info, into: dropTarget(row: onFolder ? row : nil))
+        springHover(onFolder && result != [] ? dropTarget(row: row) : nil)
+        return result
     }
 
     func collectionView(_ collectionView: NSCollectionView, acceptDrop info: NSDraggingInfo, indexPath: IndexPath, dropOperation op: NSCollectionView.DropOperation) -> Bool {
@@ -2791,6 +2900,7 @@ extension FileListController {
         let tagged = NameTerms.splitTags(filter)
         folder.arrange(column: column, ascending: asc, foldersFirst: first, showHidden: showHidden, filter: tagged?.rest ?? filter)
         if let groups = tagged?.groups { dropUntagged(folder, groups) }
+        if sortKey == .tags, groupBy == .none { sortByTags(folder) }
         foldGroups(folder)
         // the header marks the column the list is really sorted by
         header.sortKey = groupBy.column ?? sortKey
@@ -2810,7 +2920,7 @@ extension FileListController {
             let size = NSSize(width: 0, height: gridTitles.isEmpty ? 0 : GroupMetrics.header)
             if tileLayout.headerReferenceSize != size { tileLayout.headerReferenceSize = size }
         }
-        guard groupBy != .none, viewMode == .details || grid, let folder else { return }
+        guard groupBy != .none, viewMode == .details || (grid && viewMode != .gallery), let folder else { return }
         var last: String?
         for r in 0..<folder.count() {
             guard let item = folder.item(row: r) else { continue }
@@ -2844,7 +2954,7 @@ extension FileListController {
     // MARK: folding groups
 
     /// Whether the folder is shown in groups (the "all groups" button and key apply).
-    var groupsApply: Bool { groupBy != .none && (viewMode == .details || viewMode.isGrid) }
+    var groupsApply: Bool { groupBy != .none && (viewMode == .details || (viewMode.isGrid && viewMode != .gallery)) }
 
     var allGroupsFolded: Bool { !groupCounts.isEmpty && groupCounts.keys.allSatisfy(collapsedGroups.contains) }
 
@@ -2909,34 +3019,130 @@ extension FileListController {
         }
     }
 
-    /// Tags and Git states for the folder, read off the main thread when their columns are on.
+    /// Tags, Git states, properties and cloud states for the folder, read off the main thread: tags when their column
+    /// or their colour dots are on, Git and the properties for their columns, cloud states in folders that hold cloud items.
     func loadColumnData(_ dir: URL) {
         tagsByName = [:]
         gitByName = [:]
         propsByName = [:]
-        guard archive == nil else { return }
-        let wantTags = AppSettings.showsColumn(.tags), wantGit = AppSettings.showsColumn(.git)
+        tagNamesByName = [:]
+        cloudByName = [:]
+        guard archive == nil, dir.isFileURL else { return }
+        let wantTags = AppSettings.showsColumn(.tags), wantDots = AppSettings.tagDots, wantGit = AppSettings.showsColumn(.git)
         let props = ListColumn.optional.filter { $0.isProperty && AppSettings.showsColumn($0) }
-        guard wantTags || wantGit || !props.isEmpty else { return }
         DispatchQueue.global(qos: .utility).async {
+            let cloudFolder = CloudStatus.isCloudFolder(dir)
+            guard wantTags || wantDots || wantGit || !props.isEmpty || cloudFolder else { return }
             var tags: [String: String] = [:]
-            if wantTags {
+            var lists: [String: [String]] = [:]
+            var cloud: [String: CloudStatus] = [:]
+            if wantTags || wantDots || cloudFolder {
                 let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
-                for n in names {
-                    if let t = try? dir.appendingPathComponent(n).resourceValues(forKeys: [.tagNamesKey]).tagNames, !t.isEmpty {
-                        tags[n] = t.joined(separator: ", ")
+                if wantTags || wantDots {
+                    // a folder of many thousands: only the first 20000 are read, so it never holds up
+                    for n in names.prefix(20_000) {
+                        if let t = try? dir.appendingPathComponent(n).resourceValues(forKeys: [.tagNamesKey]).tagNames, !t.isEmpty {
+                            tags[n] = t.joined(separator: ", ")
+                            lists[n] = t
+                        }
                     }
                 }
+                if cloudFolder { cloud = CloudStatus.read(folder: dir, names: names) }
             }
             let git = wantGit ? (GitStatus.read(dir) ?? [:]) : [:]
             let found = props.isEmpty ? [:] : SpotlightProps.read(dir, props)
+            let columnsOn = wantTags || wantGit || !props.isEmpty
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { [weak self] in
                     guard let self, self.url?.standardizedFileURL == dir.standardizedFileURL else { return }
                     self.tagsByName = tags
+                    self.tagNamesByName = lists
+                    self.cloudByName = cloud
                     self.gitByName = git
                     self.propsByName = found
-                    if self.viewMode == .details { self.table.reloadData() }
+                    if self.viewMode == .details, columnsOn || !lists.isEmpty || !cloud.isEmpty {
+                        self.table.reloadData()
+                    } else if self.viewMode.isGrid, !lists.isEmpty || !cloud.isEmpty {
+                        self.tiles.reloadItems(at: self.tiles.indexPathsForVisibleItems())
+                    }
+                    // an item on its way (downloading, uploading) is looked at again until it has arrived
+                    if cloud.values.contains(where: \.isActive) { self.refreshCloud(polls: 1) }
+                }
+            }
+        }
+    }
+
+    /// Orders the rows by their tags once those are read (until then the listing is by name, and it is arranged again).
+    private func sortByTags(_ folder: Folder) {
+        let paths = (0..<folder.count()).map { folder.childPath(row: $0) ?? "" }
+        if !tagLookup.missing(paths).isEmpty {
+            if tagsLoadingFor !== tagLookup {
+                tagsLoadingFor = tagLookup
+                loadTags { [weak self] in
+                    self?.tagsLoadingFor = nil
+                    self?.rearrange()
+                }
+            }
+            return
+        }
+        let rows = (0..<folder.count()).map { r -> TagSort.Row in
+            let item = folder.item(row: r)
+            return TagSort.Row(name: item?.name ?? "", isDir: item?.isDir ?? false, tags: tagLookup.cached(paths[Int(r)]) ?? [])
+        }
+        folder.reorder(rows: TagSort.order(rows, ascending: ascending, foldersFirst: foldersFirst).map(UInt32.init))
+    }
+
+    // MARK: cloud (iCloud Drive and File Provider folders)
+
+    /// "Download Now" / "Remove Download" for the selected items that a cloud folder has in that state.
+    func cloudMenuEntries(_ b: MenuBuilder, _ urls: [URL]) {
+        guard archive == nil, !cloudByName.isEmpty else { return }
+        let status: (URL) -> CloudStatus? = { [weak self] in self?.cloudByName[$0.lastPathComponent] }
+        let down = CloudActions.downloadable(urls, status: status), remove = CloudActions.removable(urls, status: status)
+        guard !down.isEmpty || !remove.isEmpty else { return }
+        b.separator()
+        if !down.isEmpty {
+            b.add(String(localized: "Download Now"), "cloud-download") { [weak self] in
+                self?.run { CloudActions.download(down).map { "\($0.0.lastPathComponent): \($0.1.localizedDescription)" } } done: { failures in
+                    if let first = failures.first { self?.onError?(first) }
+                    self?.refreshCloud()
+                }
+            }
+        }
+        if !remove.isEmpty {
+            b.add(String(localized: "Remove Download"), "cloud-off") { [weak self] in
+                self?.run { CloudActions.removeDownload(remove).map { "\($0.0.lastPathComponent): \($0.1.localizedDescription)" } } done: { failures in
+                    if let first = failures.first { self?.onError?(first) }
+                    self?.refreshCloud()
+                }
+            }
+        }
+    }
+
+    /// Development aid (RF_DEMO_CLOUD): these items show the badges of those states; nothing is read from any cloud.
+    func demoCloud(_ states: [String: CloudStatus]) {
+        cloudByName = states
+        if viewMode == .details { table.reloadData() } else if viewMode.isGrid { tiles.reloadItems(at: tiles.indexPathsForVisibleItems()) }
+    }
+
+    /// Reads the cloud states of the folder again and redraws the badges; goes on every two seconds while something
+    /// is on its way (at most 40 times).
+    func refreshCloud(polls: Int = 0) {
+        guard let dir = url, archive == nil, let folder else { return }
+        let names = (0..<folder.count()).compactMap { folder.item(row: $0)?.name }
+        DispatchQueue.global(qos: .utility).async {
+            let read = CloudStatus.read(folder: dir, names: names)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { [weak self] in
+                    guard let self, self.url?.standardizedFileURL == dir.standardizedFileURL else { return }
+                    self.cloudByName = read
+                    if self.viewMode == .details {
+                        self.table.reloadData()
+                    } else if self.viewMode.isGrid {
+                        self.tiles.reloadItems(at: self.tiles.indexPathsForVisibleItems())
+                    }
+                    guard polls < 40, read.values.contains(where: \.isActive) else { return }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { MainActor.assumeIsolated { [weak self] in self?.refreshCloud(polls: polls + 1) } }
                 }
             }
         }

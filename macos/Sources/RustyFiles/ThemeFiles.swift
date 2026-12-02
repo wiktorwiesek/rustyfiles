@@ -105,6 +105,11 @@ enum ThemeKey: String, CaseIterable {
 struct ThemeFile: Equatable {
     var dark: [ThemeKey: RGBA] = [:]
     var light: [ThemeKey: RGBA] = [:]
+    /// One of the colour presets (ColorPresets): Settings › Themes › Tint the window decides how much of it applies.
+    /// Not part of what makes two themes equal, and not written to a theme.toml.
+    var tintable = false
+
+    static func == (a: ThemeFile, b: ThemeFile) -> Bool { a.dark == b.dark && a.light == b.light }
 
     subscript(dark isDark: Bool) -> [ThemeKey: RGBA] {
         get { isDark ? dark : light }
@@ -271,7 +276,10 @@ enum ThemeStore {
         let builtin: Bool
         let file: ThemeFile
 
-        var title: String { builtin && name == "High contrast" ? String(localized: "High contrast") : name }
+        var title: String {
+            guard builtin else { return name }
+            return name == "High contrast" ? String(localized: "High contrast") : ColorPresets.title(name)
+        }
     }
 
     /// ~/Library/Application Support/rustyfiles/themes (RF_THEMES_DIR, for development, is another).
@@ -283,6 +291,7 @@ enum ThemeStore {
 
     static func builtins() -> [Entry] {
         BuiltinThemes.all.map { Entry(id: "builtin:" + $0.name, name: $0.name, builtin: true, file: .parse($0.toml)) }
+            + ColorPresets.all.map { Entry(id: "builtin:" + $0.name, name: $0.name, builtin: true, file: ColorPresets.file($0)) }
     }
 
     /// The folders of the themes folder that hold a theme.toml with at least one colour.
@@ -301,7 +310,10 @@ enum ThemeStore {
     static func entry(_ id: String) -> Entry? {
         if id.isEmpty { return nil }
         if id.hasPrefix("builtin:") {
-            return BuiltinThemes.all.first { "builtin:" + $0.name == id }.map { Entry(id: id, name: $0.name, builtin: true, file: .parse($0.toml)) }
+            if let toml = BuiltinThemes.all.first(where: { "builtin:" + $0.name == id }) {
+                return Entry(id: id, name: toml.name, builtin: true, file: .parse(toml.toml))
+            }
+            return ColorPresets.all.first { "builtin:" + $0.name == id }.map { Entry(id: id, name: $0.name, builtin: true, file: ColorPresets.file($0)) }
         }
         let dir = folder.appendingPathComponent(id, isDirectory: true)
         guard let text = try? String(contentsOf: dir.appendingPathComponent("theme.toml"), encoding: .utf8) else { return nil }
@@ -323,6 +335,14 @@ enum ThemeStore {
 
     /// The theme in force: the editor's preview, else the one Settings chose; nil is the app's own look.
     static var active: ThemeFile? { preview ?? entry(AppSettings.themeFolder)?.file }
+
+    /// What of the theme in force applies in one look: all of it, or for a colour preset with Tint the window off,
+    /// only the accent and the selection.
+    static func applied(_ theme: [ThemeKey: RGBA], of file: ThemeFile) -> [ThemeKey: RGBA] {
+        guard file.tintable, !AppSettings.themeTint else { return theme }
+        let kept: Set<ThemeKey> = [.accent, .accentText, .selection, .selectionBorder]
+        return theme.filter { kept.contains($0.key) }
+    }
 
     /// A theme with only a dark (or only a light) table asks for that look, so it is never drawn
     /// half in the app's own colours; with both, the system's (or the Theme setting's) look stays.

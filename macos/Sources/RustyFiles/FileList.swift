@@ -218,7 +218,7 @@ enum ListColumn: String, CaseIterable {
     }
 
     /// Tags, Git status and the properties are shown, not sorted by.
-    var sortable: Bool { self != .tags && self != .git && self != .folder && !isProperty }
+    var sortable: Bool { self != .git && self != .folder && !isProperty }
 
     var sort: SortColumn {
         switch self {
@@ -231,7 +231,7 @@ enum ListColumn: String, CaseIterable {
     }
 
     /// A new sort key starts newest / biggest first, as on Windows (rf-core `SortSpec::toggled`).
-    var startsAscending: Bool { self == .name || self == .type }
+    var startsAscending: Bool { self == .name || self == .type || self == .tags }
 }
 
 /// Where a column's content box lies inside its table column. The header and the rows share
@@ -434,6 +434,11 @@ final class NameCellView: NSTableCellView {
     private(set) var boxRect = NSRect.zero
     /// Room above for a group header.
     var topInset: CGFloat = 0 { didSet { needsLayout = true } }
+    /// Settings › Files › Show tag colours: the colours of the item's tags, after the name.
+    var tagDots: [NSColor] = [] { didSet { if tagDots != oldValue { needsLayout = true; needsDisplay = true } } }
+    /// iCloud (or another cloud): the badge on the icon of an item that is not here.
+    var cloud: CloudStatus? { didSet { if cloud != oldValue { updateBadge() } } }
+    private let badge = NSImageView()
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -448,12 +453,19 @@ final class NameCellView: NSTableCellView {
         addSubview(text)
         imageView = icon
         textField = text
+        badge.imageScaling = .scaleProportionallyDown
+        badge.isHidden = true
+        addSubview(badge)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
     override func draw(_ dirtyRect: NSRect) {
+        if !tagDots.isEmpty, let tf = textField {
+            let w = min(Draw.textWidth(tf.stringValue, font: tf.font ?? Metrics.textSm) + 4, tf.frame.width)
+            TagDots.draw(tagDots, from: NSPoint(x: tf.frame.minX + w + 6, y: tf.frame.midY))
+        }
         guard showsBox else { return }
         let p = Palette.of(self)
         let r = boxRect.insetBy(dx: 2, dy: 2)
@@ -484,7 +496,19 @@ final class NameCellView: NSTableCellView {
         imageView?.frame = NSRect(x: lead + boxW, y: base + (rowH - 16) / 2, width: 16, height: 16)
         let x = lead + boxW + 16 + 8
         let h: CGFloat = 20
-        textField?.frame = NSRect(x: x - 2, y: base + (rowH - h) / 2, width: max(bounds.width - x - 8, 0), height: h)
+        let dotsW = tagDots.isEmpty ? 0 : TagDots.width(tagDots.count) + 6
+        textField?.frame = NSRect(x: x - 2, y: base + (rowH - h) / 2, width: max(bounds.width - x - 8 - dotsW, 0), height: h)
+        if let icon = imageView {
+            badge.frame = NSRect(x: icon.frame.maxX - 8, y: isFlipped ? icon.frame.maxY - 10 : icon.frame.minY - 2, width: 12, height: 12)
+        }
+    }
+
+    private func updateBadge() {
+        let shown = cloud.flatMap { $0.showsBadge ? $0 : nil }
+        badge.isHidden = shown == nil
+        badge.image = shown.flatMap { NSImage(systemSymbolName: $0.symbol, accessibilityDescription: $0.label) }
+        badge.contentTintColor = .secondaryLabelColor
+        badge.toolTip = shown?.label
     }
 }
 
@@ -555,6 +579,17 @@ final class FileTableView: NSTableView, NSServicesMenuRequestor {
     override func keyDown(with event: NSEvent) {
         if list?.handleKey(event) == true { return }
         super.keyDown(with: event)
+    }
+
+    // Spring-loaded folders: a drag that leaves, ends or is cancelled (Escape) stops the countdown
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        super.draggingExited(sender)
+        list?.springCancel()
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        super.draggingEnded(sender)
+        list?.springCancel()
     }
 
     /// The keyboard came to the list with Tab (issue 38): the selected item is brought into
@@ -674,10 +709,15 @@ final class StatusBarView: FlippedView {
     var git: GitRepo.Info? { didSet { if git != oldValue { needsDisplay = true } } }
     var onGit: ((GitRepo.Info, NSView, NSRect) -> Void)?
     private var gitRect: NSRect = .zero
+    /// Files copied or cut (in rustyfiles or any app): a button at the right with what to do with them.
+    var clipboard: ClipboardInfo? { didSet { if clipboard != oldValue { needsDisplay = true } } }
+    var onClipboard: ((NSView, NSRect) -> Void)?
+    private var clipRect: NSRect = .zero
 
     override func mouseUp(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         if let git, gitRect.contains(pt) { onGit?(git, self, gitRect) }
+        if clipboard != nil, clipRect.contains(pt) { onClipboard?(self, clipRect) }
         if update != nil, updateRect.contains(pt) { onUpdate?() }
     }
 
@@ -714,6 +754,17 @@ final class StatusBarView: FlippedView {
             Draw.icon("git-branch", in: NSRect(x: gitRect.minX + 6, y: gitRect.minY, width: 14, height: gitRect.height), size: 13, color: p.textSecondary)
             Draw.text(text, in: NSRect(x: gitRect.minX + 6 + 16, y: gitRect.minY, width: tw, height: gitRect.height), font: Metrics.textXs, color: p.text)
             r.size.width = max(gitRect.minX - 12 - r.minX, 0)
+        }
+        clipRect = .zero
+        if let clipboard {
+            let text = clipboard.title
+            let tw = min(Draw.textWidth(text, font: Metrics.textXs), 200)
+            let w = 16 + 6 + tw + 12
+            clipRect = NSRect(x: r.maxX - w, y: r.midY - 11, width: w, height: 22)
+            Draw.roundedRect(clipRect, radius: Metrics.radiusSmall, fill: p.accent.withAlphaComponent(0.16))
+            Draw.icon(clipboard.isCut ? "scissors" : "clipboard-copy", in: NSRect(x: clipRect.minX + 6, y: clipRect.minY, width: 14, height: clipRect.height), size: 13, color: p.accent)
+            Draw.text(text, in: NSRect(x: clipRect.minX + 6 + 16, y: clipRect.minY, width: tw, height: clipRect.height), font: Metrics.textXs, color: p.text)
+            r.size.width = max(clipRect.minX - 12 - r.minX, 0)
         }
         let right = [progress, performance].filter { !$0.isEmpty }.joined(separator: "   ")
         if !right.isEmpty {

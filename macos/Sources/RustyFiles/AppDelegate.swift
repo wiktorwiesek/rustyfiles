@@ -119,6 +119,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 LayoutFlyout.show(from: list.commandBar.view, list: list)
             }
         }
+        // RF_DEMO_SHORTCUTS=<text> (development): the Keyboard Shortcuts window, with that typed into its search field ("-": nothing)
+        if let text = ProcessInfo.processInfo.environment["RF_DEMO_SHORTCUTS"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { ShortcutsWindow.demo(text == "-" ? "" : text) }
+        }
+        // RF_DEMO_CLIPBOARD=<count>[,cut] (development): the status bars say that many files are on the clipboard
+        // (the real clipboard is left alone)
+        if let spec = ProcessInfo.processInfo.environment["RF_DEMO_CLIPBOARD"] {
+            let parts = spec.split(separator: ",").map(String.init)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                ClipboardMonitor.shared.demo(ClipboardInfo(count: Int(parts[0]) ?? 3, isCut: parts.contains("cut")))
+            }
+        }
+        // RF_DEMO_CLOUD=<name>:<cloud|down|up>[,…] (development): those items of the first window's folder carry a cloud
+        // badge (nothing is read from or written to any cloud)
+        if let spec = ProcessInfo.processInfo.environment["RF_DEMO_CLOUD"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                var states: [String: CloudStatus] = [:]
+                for pair in spec.split(separator: ",") {
+                    let kv = pair.split(separator: ":", maxSplits: 1).map(String.init)
+                    guard kv.count == 2 else { continue }
+                    states[kv[0]] = ["down": .downloading, "up": .uploading, "ok": .downloaded][kv[1]] ?? .cloudOnly
+                }
+                self?.controllers.first?.list.demoCloud(states)
+            }
+        }
         // RF_DEMO_HD=<link> (development): installs the first add-on of RF_ADDONS_MANIFEST, downloads
         // the link into RF_DEMO_HD_DIR with HyperDownload, prints how it ended and quits
         if let link = ProcessInfo.processInfo.environment["RF_DEMO_HD"], let dir = ProcessInfo.processInfo.environment["RF_DEMO_HD_DIR"] {
@@ -376,8 +401,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !restoring, ProcessInfo.processInfo.environment["RF_NOFERRY"] == nil else { return }
         Sessions.save(controllers.map {
             let rights = $0.tabRights
+            let histories = $0.tabHistories, rightHistories = $0.tabRightHistories
             return Sessions.Window(tabs: $0.tabAddresses, active: $0.activeTab, rights: rights.contains { !$0.isEmpty } ? rights : nil,
-                                   rightActive: $0.rightPaneActive ? true : nil)
+                                   rightActive: $0.rightPaneActive ? true : nil,
+                                   histories: histories.contains { !$0.isEmpty } ? histories : nil,
+                                   rightHistories: rightHistories.contains { !$0.isEmpty } ? rightHistories : nil)
         })
     }
 
@@ -389,7 +417,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard !windows.isEmpty else { openWindow(at: home); return }
             restoring = true
             for w in windows {
-                openWindow(at: home).restore(w.tabs, active: w.active, rights: w.rights, rightActive: w.rightActive ?? false)
+                openWindow(at: home).restore(
+                    w.tabs, active: w.active, rights: w.rights, rightActive: w.rightActive ?? false,
+                    histories: w.histories, rightHistories: w.rightHistories)
             }
             restoring = false
             saveSession()

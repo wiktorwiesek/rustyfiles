@@ -274,6 +274,36 @@ extension AppSettings {
     }
 }
 
+/// One pane's Back and Forward stacks as a session keeps them: the folders (or pages) as addresses, nearest first
+/// at the end, at most 100 each. Idea from Strata Files' session history (MIT).
+struct PaneHistory: Codable, Equatable {
+    var back: [String] = []
+    var forward: [String] = []
+    static let limit = 100
+
+    var isEmpty: Bool { back.isEmpty && forward.isEmpty }
+
+    @MainActor
+    init(of tab: BrowserTab) {
+        back = tab.back.suffix(Self.limit).map(Sessions.string)
+        forward = tab.forward.suffix(Self.limit).map(Sessions.string)
+    }
+
+    init() {}
+
+    init(back: [String], forward: [String]) {
+        self.back = back
+        self.forward = forward
+    }
+
+    /// Puts the stacks back on `tab`: the newest 100 of each, the places that are gone passed over.
+    @MainActor
+    func apply(to tab: BrowserTab) {
+        tab.back = back.suffix(Self.limit).compactMap(Sessions.url)
+        tab.forward = forward.suffix(Self.limit).compactMap(Sessions.url)
+    }
+}
+
 /// The windows and their tabs, saved as they change and read at the next start.
 @MainActor
 enum Sessions {
@@ -283,6 +313,10 @@ enum Sessions {
         /// The right panes of a dual pane, one per tab ("" for none), and which pane had the keyboard.
         var rights: [String]? = nil
         var rightActive: Bool? = nil
+        /// Each tab's Back and Forward stacks, and each right pane's, so the arrows still lead somewhere after a start.
+        /// Only the automatic session keeps them: a named session opens with fresh histories.
+        var histories: [PaneHistory]? = nil
+        var rightHistories: [PaneHistory]? = nil
     }
 
     private static let key = "lastSession"

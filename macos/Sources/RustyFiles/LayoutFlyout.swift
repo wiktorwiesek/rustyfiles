@@ -41,7 +41,7 @@ final class LayoutFlyout: NSViewController {
 
         stack.addArrangedSubview(heading(String(localized: "Layout")))
         let row = NSStackView()
-        row.spacing = 4
+        row.spacing = 2
         for mode in ViewMode.allCases {
             let t = LayoutTile(mode: mode)
             t.onPick = { [weak self] in self?.pick(mode) }
@@ -134,7 +134,8 @@ final class LayoutTile: HoverView {
     init(mode: ViewMode) {
         self.mode = mode
         super.init(frame: .zero)
-        widthAnchor.constraint(equalToConstant: 54).isActive = true
+        // six layouts across the 288 of the flyout
+        widthAnchor.constraint(equalToConstant: 46).isActive = true
         heightAnchor.constraint(equalToConstant: 54).isActive = true
         toolTip = mode.title
     }

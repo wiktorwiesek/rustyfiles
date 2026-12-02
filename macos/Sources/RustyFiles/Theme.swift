@@ -55,8 +55,8 @@ struct Palette {
     @MainActor
     private static func make(dark: Bool) -> Palette {
         let base = standard(dark: dark)
-        guard let theme = ThemeStore.active?[dark: dark], !theme.isEmpty else { return base }
-        return base.themed(theme)
+        guard let file = ThemeStore.active, !file[dark: dark].isEmpty else { return base }
+        return base.themed(ThemeStore.applied(file[dark: dark], of: file))
     }
 
     /// The app's own palette for a look, whatever theme is chosen.

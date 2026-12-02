@@ -163,7 +163,7 @@ enum SelectSearchTest {
         list.loadTags { ready = true }
         spin("the tags") { ready }
         check(list.tagsLoaded, "tags are read off the main thread and then known")
-        for mode in [ViewMode.details, .tiles, .cards, .list, .columns] {
+        for mode in [ViewMode.details, .tiles, .cards, .list, .columns, .gallery] {
             list.setViewMode(mode)
             list.quickSelect(NameTerms.parse("*.jpg"), .replace)
             var ok = list.selectedNames == ["a.jpg", "b.jpg"]

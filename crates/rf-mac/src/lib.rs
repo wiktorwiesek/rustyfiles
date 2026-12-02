@@ -197,6 +197,25 @@ impl Folder {
         *order = kept;
     }
 
+    /// Puts the rows in another order: `rows[i]` is the row (in the order now) that becomes row `i`. Used for
+    /// orders the listing can't make itself (the Tags column is read by the app). Anything that is not a
+    /// permutation of the rows shown is ignored.
+    pub fn reorder(&self, rows: Vec<u32>) {
+        let mut order = self.order.write().unwrap();
+        if rows.len() != order.len() {
+            return;
+        }
+        let mut seen = vec![false; order.len()];
+        for &r in &rows {
+            match seen.get_mut(r as usize) {
+                Some(s) if !*s => *s = true,
+                _ => return,
+            }
+        }
+        let next: Vec<u32> = rows.iter().map(|&r| order[r as usize]).collect();
+        *order = next;
+    }
+
     /// The row an item with this name has now (to keep the selection across a re-sort).
     pub fn row_of(&self, name: String) -> Option<u32> {
         self.order.read().unwrap().iter().position(|&i| *self.entries[i as usize].name == *name).map(|r| r as u32)

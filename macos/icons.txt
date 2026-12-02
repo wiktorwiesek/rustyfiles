@@ -151,3 +151,6 @@ inbox
 move-horizontal
 arrow-down
 ellipsis
+gallery-thumbnails
+cloud-download
+cloud-off

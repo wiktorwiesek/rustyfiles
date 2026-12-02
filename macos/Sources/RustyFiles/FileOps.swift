@@ -109,6 +109,7 @@ enum Clipboard {
         pb.writeObjects(urls as [NSURL])
         cutChangeCount = cut ? pb.changeCount : nil
         setCut(cut ? Set(urls.map(\.path)) : [])
+        ClipboardMonitor.shared.look(force: true)
         guard cut else { return }
         // the pasteboard says nothing when another app writes to it; look once a second (one
         // timer: a second Cut must not leave the first one running)
@@ -134,17 +135,30 @@ enum Clipboard {
         NSPasteboard.general.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
     }
 
-    /// The files to paste and whether they move. A cut is used up by its paste.
-    static func take() -> ([URL], Bool)? {
+    /// What the clipboard holds for the status bar's indicator: files, copied or cut; nil for anything else.
+    static var info: ClipboardInfo? { ClipboardInfo.read(from: .general, cutChangeCount: cutChangeCount) }
+
+    /// Takes the files off the clipboard (the indicator's Clear).
+    static func clear() {
+        NSPasteboard.general.clearContents()
+        cutChangeCount = nil
+        setCut([])
+        ClipboardMonitor.shared.look(force: true)
+    }
+
+    /// The files to paste and whether they move. A cut is used up by its paste; `asMove` moves files that were only
+    /// copied (the indicator's "Move here"), and they leave the clipboard the same way.
+    static func take(asMove: Bool = false) -> ([URL], Bool)? {
         let pb = NSPasteboard.general
         guard let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty else {
             return nil
         }
-        let move = cutChangeCount == pb.changeCount
+        let move = asMove || cutChangeCount == pb.changeCount
         if move {
             cutChangeCount = nil
             pb.clearContents()
             setCut([])
+            ClipboardMonitor.shared.look(force: true)
         }
         return (urls, move)
     }
