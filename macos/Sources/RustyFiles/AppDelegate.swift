@@ -27,6 +27,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if ProcessInfo.processInfo.environment["RF_NOFERRY"] == nil { FerryService.shared.startIfEnabled() }
         // RF_SELFTEST (development): copies, moves, undoes and redoes in a scratch folder, prints, quits
         if ProcessInfo.processInfo.environment["RF_SELFTEST"] != nil { return SelfTest.run() }
+        // RF_PREVIEW_BENCH=csv=<file>;sqlite=<file> (development): times and memory of the big-file previews, prints, quits
+        if let spec = ProcessInfo.processInfo.environment["RF_PREVIEW_BENCH"] { return PreviewBench.run(spec) }
         // RF_DEMO_FAVORITES=<folder> (development): the favorites become a demo set made in that folder
         // (groups, colours, one folder this Mac doesn't have); RF_DEMO_COLOUR colours the sidebar's icons
         if let dir = ProcessInfo.processInfo.environment["RF_DEMO_FAVORITES"] { FavoritesStore.shared.demo(in: URL(fileURLWithPath: dir)) }
@@ -55,6 +57,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // RF_DEMO_PREVIEW=row (development): the preview pane open on that row, not remembered
         if let row = ProcessInfo.processInfo.environment["RF_DEMO_PREVIEW"].flatMap(Int.init) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.controllers.first?.demoPreview(row: row) }
+        }
+        // RF_DEMO_RICH=sort=2;find=x;choose=1;select=0:1-1:2;source;glyphs;chapter=1;page=2 (development): presses things in the
+        // rich preview of the pane (after RF_DEMO_PREVIEW) or of Space's panel (after RF_DEMO_QUICKLOOK), 4 seconds in
+        if let spec = ProcessInfo.processInfo.environment["RF_DEMO_RICH"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.controllers.first?.demoRich(spec) }
+        }
+        // RF_DEMO_QUICKLOOK=1 or 1,3 (development): those rows selected and Space's panel open on them
+        if let rows = ProcessInfo.processInfo.environment["RF_DEMO_QUICKLOOK"] {
+            let list = rows.split(separator: ",").compactMap { Int($0) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.controllers.first?.demoQuickLook(rows: list) }
+        }
+        // RF_DEMO_THEN=row (development): 5 seconds in, that row is selected (the pane is already open by then)
+        if let row = ProcessInfo.processInfo.environment["RF_DEMO_THEN"].flatMap(Int.init) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.controllers.first?.demoSelect(rows: [row]) }
         }
         // RF_DEMO_EDIT=row (development): the preview pane open on that row, and its text file in the editor;
         // RF_DEMO_COMMENT=text also writes that Finder comment on the row's item first
@@ -388,6 +404,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         NSApp.activate()
         DemoShot.schedule()
+        DemoShot.scheduleInProcess()
         if let path = ProcessInfo.processInfo.environment["RF_SNAPSHOT"] {
             snapshotAndQuit(to: path)
         }

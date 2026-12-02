@@ -223,6 +223,11 @@ enum SelfTest {
         // what the self-test logs goes to its own file, and a transfer that has to ask answers Stop (as it always did)
         Log.url = root.appendingPathComponent("rustyfiles.log")
         Transfer.prompts = ScriptedPrompts()
+        // RF_PREVIEWS_ONLY (development): just the rich previews' checks
+        if ProcessInfo.processInfo.environment["RF_PREVIEWS_ONLY"]?.isEmpty == false {
+            PreviewsSelfTest.run(in: root, check: check)
+            return finish(root)
+        }
 
         RenameSelfTest.run(root: root, check: check)
         HistorySelfTest.run(root: root, check: check)
@@ -239,6 +244,7 @@ enum SelfTest {
         appDeleterChecks(root)
         // 0-. Finder comments, quick text edit, folder item counts
         PreviewMetaSelfTest.run(in: root, check: check)
+        PreviewsSelfTest.run(in: root, check: check)
         favorites(root)
 
         // 0. the Git look-up ends at the disk's root and finds a repository from inside it (issue 429)

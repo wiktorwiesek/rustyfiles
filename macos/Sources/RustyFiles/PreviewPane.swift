@@ -17,6 +17,9 @@ final class PreviewPane: FlippedView {
 
     private let visualBox = FlippedView()
     private var quickLook: QLPreviewView?
+    /// The rich preview (table, code, rendered page, font, book) for the kinds Quick Look shows poorly; nil until one is needed.
+    private var rich: RichPreviewView?
+    private var richActive: Bool { rich?.isHidden == false }
     private let iconView = NSImageView()
     private let nameLabel = NSTextField(wrappingLabelWithString: "")
     private let rows = FlippedView()
@@ -69,12 +72,16 @@ final class PreviewPane: FlippedView {
         actionBar.onSave = { [weak self] in self?.saveEdits() }
         actionBar.onRevert = { [weak self] in self?.revertEdits() }
         actionBar.onDone = { [weak self] in self?.finishEditing() }
+        actionBar.onSummarise = { [weak self] in self?.summarise() }
         Self.all.add(self)
         scroll.documentView = content
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         [scroll, empty, emptyIcon].forEach(addSubview)
+        // the rich preview sits over the picture's place but outside the scrolling content (see placeRich)
+        scroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification, object: scroll.contentView)
         show(nil)
     }
 
@@ -101,6 +108,26 @@ final class PreviewPane: FlippedView {
         empty.frame = NSRect(x: 12, y: bounds.height / 2, width: bounds.width - 24, height: 20)
         empty.textColor = p.textSecondary
         layoutContent()
+        placeRich()
+    }
+
+    @objc private func scrolled() { placeRich() }
+
+    /// The card the pane sits in clips its content to rounded corners, and a clipped layer drops the page a web view
+    /// draws (it is another process's layer). While a web page is shown the card does not clip; its corners are
+    /// only a few points and the pane's own bars cover most of them.
+    private func clipCard(_ clip: Bool) {
+        var up = superview
+        while let v = up, !(v is CardView) { up = v.superview }
+        (up as? CardView)?.layer?.masksToBounds = clip
+    }
+
+    /// A web view (Markdown, HTML, EPUB) draws nothing when it lives inside a scroll view's document, so the rich
+    /// preview is a sibling of the scroll view: it is put where the picture's box is, and follows it as the pane scrolls.
+    private func placeRich() {
+        guard let r = rich, !r.isHidden else { return }
+        let frame = convert(visualBox.bounds, from: visualBox)
+        if r.frame != frame { r.frame = frame }
     }
 
     /// `p_3 gap_3`: the picture 232 high (taller while editing), the strip of edit buttons, the
@@ -127,7 +154,7 @@ final class PreviewPane: FlippedView {
         let w = scroll.contentSize.width
         let inner = w - 24
         var y: CGFloat = 12
-        let visualH: CGFloat = editor == nil ? 232 : max(232, scroll.contentSize.height - 24 - 90)
+        let visualH: CGFloat = editor == nil && !richActive ? 232 : max(232, scroll.contentSize.height - 24 - 90)
         visualBox.frame = NSRect(x: 12, y: y, width: inner, height: visualH)
         fitVisual()
         y += visualH + 12
@@ -220,12 +247,16 @@ final class PreviewPane: FlippedView {
         shown = url
         generation += 1
         let none = url == nil
+        clipCard(true)
         scroll.isHidden = none
         empty.isHidden = !none
         emptyIcon.isHidden = !none
         actionBar.set(.hidden)
+        actionBar.setSummary(.none)
         guard let url else {
             quickLook?.previewItem = nil
+            rich?.clear()
+            rich?.isHidden = true
             return
         }
         let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
@@ -234,9 +265,15 @@ final class PreviewPane: FlippedView {
 
         if folder {
             quickLook?.isHidden = true
+            rich?.clear()
+            rich?.isHidden = true
             iconView.isHidden = false
             iconView.image = NSWorkspace.shared.icon(forFile: url.path)
+        } else if let kind = RichPreview.kind(of: url) {
+            showRich(url, kind)
         } else {
+            rich?.clear()
+            rich?.isHidden = true
             if quickLook == nil, let q = QLPreviewView(frame: visualBox.bounds, style: .compact) {
                 q.autostarts = false
                 q.shouldCloseWithWindow = false
@@ -258,7 +295,47 @@ final class PreviewPane: FlippedView {
         }
         commentField?.isEnabled = FileManager.default.isWritableFile(atPath: url.path)
         loadProperties(url, folder: folder)
-        if !folder { offerEditing(url) }
+        if !folder {
+            offerEditing(url)
+            if Summarizer.canSummarise(url) { actionBar.setSummary(.available) }
+        }
+        needsLayout = true
+    }
+
+    /// The rich preview of `url` in the picture's place; Quick Look takes over if the file isn't what its name says.
+    private func showRich(_ url: URL, _ kind: RichKind) {
+        if rich == nil {
+            let r = RichPreviewView(frame: convert(visualBox.bounds, from: visualBox))
+            addSubview(r, positioned: .above, relativeTo: scroll)
+            rich = r
+            clipsToBounds = true
+        }
+        quickLook?.previewItem = nil
+        quickLook?.isHidden = true
+        iconView.isHidden = true
+        rich?.isHidden = false
+        switch kind {
+        case .markdown, .html, .epub: clipCard(false)
+        default: clipCard(true)
+        }
+        placeRich()
+        rich?.onUnsupported = { [weak self] in self?.fallBackToQuickLook(url) }
+        rich?.show(url, kind: kind)
+    }
+
+    private func fallBackToQuickLook(_ url: URL) {
+        guard shown == url, editor == nil else { return }
+        clipCard(true)
+        rich?.clear()
+        rich?.isHidden = true
+        if quickLook == nil, let q = QLPreviewView(frame: visualBox.bounds, style: .compact) {
+            q.autostarts = false
+            q.shouldCloseWithWindow = false
+            visualBox.addSubview(q)
+            quickLook = q
+        }
+        quickLook?.isHidden = false
+        quickLook?.previewItem = url as NSURL
         needsLayout = true
     }
 
@@ -398,6 +475,27 @@ final class PreviewPane: FlippedView {
         }
     }
 
+    /// Summarise: the document's text is read and summarised off the main thread; the answer shows under the picture.
+    func summarise() {
+        guard let url = shown else { return }
+        let gen = generation
+        actionBar.setSummary(.working)
+        needsLayout = true
+        Task { @MainActor [weak self] in
+            let result = await Summarizer.summarise(url)
+            guard let self, gen == self.generation else { return }
+            if let result { self.actionBar.setSummary(.result(result.text, byModel: result.byModel)) } else {
+                self.actionBar.setSummary(.result(String(localized: "There is not enough text in this file to summarise."), byModel: false))
+            }
+            self.needsLayout = true
+        }
+    }
+
+    /// Development aid (RF_DEMO_RICH): presses things in the rich preview.
+    func demoRich(_ spec: String) {
+        if spec == "summarise" { summarise() } else { rich?.demo(spec) }
+    }
+
     /// Development aid (RF_DEMO_EDIT_APPEND): types `text` at the end of what is being edited.
     func demoAppend(_ text: String) { editor?.demoAppend(text) }
 
@@ -411,6 +509,7 @@ final class PreviewPane: FlippedView {
         editFile = file
         editRef = FileIdentity(path: url.path)
         quickLook?.isHidden = true
+        rich?.isHidden = true
         iconView.isHidden = true
         editChanged()
         needsLayout = true
@@ -536,9 +635,13 @@ final class PreviewPane: FlippedView {
         editor = nil
         editFile = nil
         editRef = nil
-        if shown != nil {
-            quickLook?.isHidden = false
-            quickLook?.refreshPreviewItem()
+        if let url = shown {
+            if let kind = RichPreview.kind(of: url) {
+                showRich(url, kind)
+            } else {
+                quickLook?.isHidden = false
+                quickLook?.refreshPreviewItem()
+            }
             actionBar.set(.canEdit)
             window?.makeFirstResponder(nil)
         }
