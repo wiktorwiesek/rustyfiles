@@ -81,6 +81,10 @@ extension FileListController {
                 m.add(String(localized: "Commit…"), "git-commit-horizontal") { [weak self] in self?.showCommitSheet() }
             }
         }
+        if !urls.isEmpty {
+            if canAsk { b.add(String(localized: "Ask…"), "sparkles", key: "a", mods: [.command, .option]) { [weak self] in self?.askSelected() } }
+            if selectionIsApps { b.add(String(localized: "Check for updates…"), "refresh-cw") { [weak self] in self?.checkSelectedForUpdates() } }
+        }
         let tools = ToolStore.tools
         if !tools.isEmpty {
             let ctx = toolContext()

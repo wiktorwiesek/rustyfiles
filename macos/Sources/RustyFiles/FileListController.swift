@@ -434,6 +434,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
 
     /// The pane shows the focused item: the last one clicked, else the first selected.
     func updatePreview() {
+        // what the project card is for when nothing is selected
+        previewPane.contextFolder = archive == nil && folder != nil ? url : nil
         guard previewShown, archive == nil, folder != nil else { return previewPane.show(nil) }
         let row = viewMode == .details && selectedRows.contains(table.selectedRow) ? table.selectedRow : selectedRows.first
         guard let row, let p = folder?.childPath(row: UInt32(row)) else { return previewPane.show(nil) }

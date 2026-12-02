@@ -12,6 +12,8 @@ enum FileOp: Sendable {
     /// Like `moves`, but an item whose destination is taken stays where it is and is reported,
     /// instead of stopping the rest (a batch of many items, such as an app and its files).
     case movesSkippingTaken([(from: URL, to: URL)])
+    /// Finder tags: each item gets exactly these (its inverse puts back what it had).
+    case tags([(url: URL, tags: [String])])
     indirect case group([FileOp])
 
     /// Does it, and returns what undoes it with the items left alone because their place was taken.
@@ -56,6 +58,15 @@ enum FileOp: Sendable {
             }
             TrashBin.remember(back)
             return .moves(back)
+        case .tags(let list):
+            var back: [(url: URL, tags: [String])] = []
+            for t in list where fm.fileExists(atPath: t.url.path) {
+                let before = (try? t.url.resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? []
+                try (t.url as NSURL).setResourceValue(t.tags, forKey: .tagNamesKey)
+                back.append((url: t.url, tags: before))
+            }
+            if !back.isEmpty { TagStore.edited() }
+            return .tags(back)
         case .group(let ops):
             var inverses: [FileOp] = []
             for op in ops { inverses.append(try op.perform()) }
