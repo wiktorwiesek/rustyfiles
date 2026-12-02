@@ -238,6 +238,9 @@ enum IndexSelfTest {
         check(kept == [data.path, dupDir.path], "…unless the outer folder leaves it out")
         let keepFile = dupDir.appendingPathComponent("a/copy1.bin").path, twinFile = dupDir.appendingPathComponent("b/copy2.bin").path
         let linkFile = dupDir.appendingPathComponent("hardlink.bin").path
+        // (the copy was rewritten by the check above: make it a true copy again)
+        try? fm.removeItem(atPath: twinFile)
+        try? fm.copyItem(atPath: keepFile, toPath: twinFile)
         try? fm.linkItem(atPath: keepFile, toPath: linkFile)
         let same = DuplicatesView.trashCopies([(keepFile, [keepFile, keepFile, linkFile])])
         check(same.trashed.isEmpty && same.pairs.isEmpty && same.error == nil && fm.fileExists(atPath: keepFile) && fm.fileExists(atPath: linkFile), "the file that stays is never trashed, listed twice or as a hard link")
@@ -324,6 +327,8 @@ enum IndexSelfTest {
         SavedSearches.remove(saved.id)
         check(SavedSearches.all.allSatisfy { $0.id != saved.id }, "a saved search can be removed")
         service.stop(deleteFiles: true)
+        // (the files are deleted in the background, so the window does not wait on a long refresh)
+        spin(15) { !fm.fileExists(atPath: IndexService.storeDir.appendingPathComponent("index.base").path) }
         check(!fm.fileExists(atPath: IndexService.storeDir.appendingPathComponent("index.base").path), "turning the index off deletes what it saved")
         // turned off while it was still starting: it does not come back
         AppSettings.indexFolders = [data.path]
