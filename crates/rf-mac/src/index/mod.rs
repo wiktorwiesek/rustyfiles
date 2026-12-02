@@ -850,6 +850,27 @@ mod tests {
         let _ = std::fs::metadata("/").map(|m| m.dev());
     }
 
+    /// A scan of real folders: `RF_INDEX_BENCH_ROOTS=/a:/b cargo test --release real_roots -- --nocapture`.
+    #[test]
+    fn real_roots() {
+        let Some(roots) = std::env::var("RF_INDEX_BENCH_ROOTS").ok() else { return };
+        let store_dir = scratch("real-store");
+        let rss = || -> u64 {
+            let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().unwrap_or(0) * 1024
+        };
+        let rss0 = rss();
+        let h = IndexHandle::open(store_dir.display().to_string());
+        let cfg = IndexConfig { roots: roots.split(':').map(String::from).collect(), excludes: vec![], skip_names: vec![], journal: String::new() };
+        let t = Instant::now();
+        h.configure(cfg, 1);
+        wait_ready(&h);
+        let st = h.stats();
+        println!("real roots {roots}: {} entries in {:?}, mem {} MB ({:.1} MB/100k), rss delta {} MB, base {} MB", st.entries, t.elapsed(), st.mem_bytes >> 20, st.mem_bytes as f64 / 1e6 / (st.entries as f64 / 1e5), rss().saturating_sub(rss0) >> 20, st.base_bytes >> 20);
+        h.clear();
+        let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
     /// The numbers behind the claims: `RF_INDEX_BENCH=<files> cargo test --release bench -- --nocapture`.
     #[test]
     fn bench() {

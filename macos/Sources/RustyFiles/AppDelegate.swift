@@ -341,6 +341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let kv = item.split(separator: "=", maxSplits: 1).map(String.init)
                     switch kv[0] {
                     case "spotlight": options.engine = .spotlight
+                    case "index": options.engine = .index
                     case "content": options.scope = .content
                     case "both": options.scope = .both
                     case "flat": options.subfolders = false

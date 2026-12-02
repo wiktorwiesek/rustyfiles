@@ -106,7 +106,7 @@ final class IndexService {
             stop(deleteFiles: true)
         } else if handle != nil || starting {
             // the folders or the skipped names changed: what the index covers is read again
-            start()
+            start(force: true)
         }
         NotificationCenter.default.post(name: .rfIndexChanged, object: nil)
     }
@@ -127,8 +127,8 @@ final class IndexService {
 
     /// Opens the index, makes it cover the settings' folders (a scan in the background when it does not yet) and
     /// follows the folders' changes. First use starts it; later calls do nothing unless the settings changed.
-    func start() {
-        guard enabled, !starting else { return }
+    func start(force: Bool = false) {
+        guard enabled, !starting, force || handle == nil || watcher == nil && !config().roots.isEmpty else { return }
         starting = true
         let dir = Self.storeDir
         let existing = handle

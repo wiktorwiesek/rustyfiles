@@ -1139,6 +1139,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         }
         let pl = listFor(t) ?? list
         if listFor(t) != nil, ArchivePlace.locate(url) == nil { pl.prepareLayout(for: url) }
+        // Recents come newest first and Large files biggest first, unless the list has a layout of its own for them
+        if (t.isRecents || t.isLarge), listFor(t) != nil, !AppSettings.syncLayout, FolderLayouts.get(url) == nil {
+            pl.sortKey = t.isLarge ? .size : .modified
+            pl.ascending = false
+        }
         var column = pl.sortKey.sort
         var ascending = pl.ascending
         let first = pl.foldersFirst, hidden = pl.showHidden
@@ -1387,7 +1392,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             t.liveIndex = true
         } else {
             // the index is chosen but is still being built, or does not hold this folder: the folders are walked
-            if plan.options.engine == .index { IndexService.shared.start() }
+            if plan.options.engine == .index {
+                IndexService.shared.start()
+                // asked again when the index is there
+                t.liveIndex = true
+            }
             job = SearchJob.start(root: spec.root.path, query: plan.terms.rustText, includeHidden: pl.showHidden, subfolders: plan.options.subfolders)
         }
         t.search = job
@@ -1491,8 +1500,10 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     private static func finishedText(_ job: SearchRunning, count: Int, walkedForIndex: Bool) -> String {
         if let ij = job as? IndexSearchJob, let r = ij.result {
             if r.error == "regex" { return String(localized: "The regular expression is not valid") }
-            let base = String(localized: "Index search finished · \(count.formatted()) found")
-            return QueryChips.isStructured(r.query) ? base + " · " + QueryChips.line(r.query) : base
+            // how the text was read goes right after the count, where a narrow window still shows it
+            return QueryChips.isStructured(r.query)
+                ? String(localized: "\(count.formatted()) found") + " · " + QueryChips.line(r.query)
+                : String(localized: "Index search finished · \(count.formatted()) found")
         }
         if walkedForIndex { return String(localized: "The index is not ready for this folder, so the folders were searched · \(count.formatted()) found") }
         return String(localized: "Search finished · \(count.formatted()) found")

@@ -212,7 +212,7 @@ final class DuplicatesView: FlippedView, NSTableViewDataSource, NSTableViewDeleg
         let x = table.convert(ev.locationInWindow, from: nil).x
         switch rows[r] {
         case .group(let gi):
-            if x > table.bounds.width - 190 { trash([gi]) }
+            if x > table.bounds.width - 248 { trash([gi]) }
         case .file(let gi, let fi):
             if x > table.bounds.width - 44 {
                 onShowInFolder?(URL(fileURLWithPath: groups[gi].paths[fi]))
@@ -295,8 +295,8 @@ final class DupRow: NSTableCellView {
         let para = NSMutableParagraphStyle()
         para.lineBreakMode = .byTruncatingMiddle
         if isGroup {
-            (title as NSString).draw(in: NSRect(x: 12, y: h - 28, width: bounds.width - 220, height: 18), withAttributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: p.text, .paragraphStyle: para])
-            let w: CGFloat = 178
+            (title as NSString).draw(in: NSRect(x: 12, y: h - 28, width: bounds.width - 280, height: 18), withAttributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: p.text, .paragraphStyle: para])
+            let w: CGFloat = 236
             let r = NSRect(x: bounds.width - w - 8, y: (h - 26) / 2 + 2, width: w, height: 26)
             p.accent.withAlphaComponent(p.dark ? 0.28 : 0.14).setFill()
             NSBezierPath(roundedRect: r, xRadius: 13, yRadius: 13).fill()

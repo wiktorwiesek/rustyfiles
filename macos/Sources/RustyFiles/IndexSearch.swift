@@ -384,6 +384,7 @@ final class HitRow: NSTableCellView {
 /// The dropdown's glass card.
 final class DropdownBackground: NSView {
     private let glass = NSGlassEffectView()
+    override var isFlipped: Bool { true }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
