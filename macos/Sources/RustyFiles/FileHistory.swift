@@ -254,6 +254,7 @@ extension FileOp {
         case .moves(let p): return ["k": "moves", "p": pairs(p)]
         case .movesSkippingTaken(let p): return ["k": "skipping", "p": pairs(p)]
         case .trash(let urls): return ["k": "trash", "u": urls.map(\.path)]
+        case .tags(let list): return ["k": "tags", "t": list.map { ["u": $0.url.path, "t": $0.tags] as [String: Any] }]
         case .group(let ops): return ["k": "group", "o": ops.map { $0.json() }]
         }
     }
@@ -281,6 +282,14 @@ extension FileOp {
             guard let list = d["u"] as? [Any] else { return nil }
             let urls = list.compactMap(path)
             return urls.count == list.count ? .trash(urls) : nil
+        case "tags":
+            guard let list = d["t"] as? [[String: Any]] else { return nil }
+            var out: [(url: URL, tags: [String])] = []
+            for t in list {
+                guard let u = path(t["u"]), let names = t["t"] as? [String] else { return nil }
+                out.append((url: u, tags: names))
+            }
+            return .tags(out)
         case "group":
             guard let list = d["o"] as? [Any] else { return nil }
             let ops = list.compactMap { decode($0, depth: depth + 1) }
@@ -294,6 +303,7 @@ extension FileOp {
         switch self {
         case .moves(let p), .movesSkippingTaken(let p): return p.map(\.from.path)
         case .trash(let urls): return urls.map(\.path)
+        case .tags(let list): return list.map(\.url.path)
         case .group(let ops): return ops.flatMap(\.sourcePaths)
         }
     }
@@ -336,6 +346,10 @@ extension FileOp {
                 disk.over[u.path] = false
             }
             return nil
+        case .tags(let list):
+            // the items must still be there (and the same ones)
+            for t in list { if let why = disk.problem(source: t.url) { return why } }
+            return nil
         case .group(let ops):
             for op in ops { if let why = op.refusal(&disk) { return why } }
             return nil
@@ -347,6 +361,7 @@ extension FileOp {
         switch self {
         case .moves(let p), .movesSkippingTaken(let p): return p
         case .trash(let urls): return urls.map { (from: $0, to: $0) }
+        case .tags(let list): return list.map { (from: $0.url, to: $0.url) }
         case .group(let ops): return ops.flatMap(\.pairsForDetail)
         }
     }
@@ -371,6 +386,8 @@ extension FileOp {
                 }
             case .trash(let urls):
                 for u in urls { parts.append(String(localized: "New: \(u.lastPathComponent)")) }
+            case .tags(let list):
+                for t in list { parts.append(String(localized: "Tags of \(t.url.lastPathComponent)")) }
             case .group(let ops): ops.forEach(collect)
             }
         }

@@ -429,13 +429,12 @@ enum ViewsSelfTest {
         try? cover.write(to: book.appendingPathComponent("OEBPS/images/the cover.jpg"))
         zip("book.epub", ["mimetype", "META-INF", "OEBPS"], in: book)
         check(BookCover.imageData(for: dir.appendingPathComponent("book.epub")) == cover, "covers: an EPUB gives the image its package file names")
-        if let z = ZipArchive(url: dir.appendingPathComponent("comic.cbz")), let e = z.entry(named: "page2.png") {
-            check(z.contents(of: e, limit: ZipArchive.imageLimit) == first && z.contents(of: e, limit: 100) == nil, "covers: an entry bigger than the limit is not unpacked")
-            z.close()
+        if let z = try? ZipArchive(url: dir.appendingPathComponent("comic.cbz")), let e = z.entry(named: "page2.png") {
+            check((try? z.read(e, limit: BookCover.imageLimit).data) == first && (try? z.read(e, limit: 100)) == nil, "covers: an entry bigger than the limit is not unpacked")
         } else {
             check(false, "covers: the scratch comic opens as a zip")
         }
         check(!BookCover.isDataless(dir.appendingPathComponent("comic.cbz")) && BookCover.isDataless(dir.appendingPathComponent("no-such-book.cbz")), "covers: a file with its content here is read, one without is left to Quick Look")
-        check(BookCover.imageData(for: dir.appendingPathComponent("cbz/page2.png")) == nil && ZipArchive(url: dir.appendingPathComponent("cbz/page2.png")) == nil, "covers: a file that is not a zip has none")
+        check(BookCover.imageData(for: dir.appendingPathComponent("cbz/page2.png")) == nil && (try? ZipArchive(url: dir.appendingPathComponent("cbz/page2.png"))) == nil, "covers: a file that is not a zip has none")
     }
 }

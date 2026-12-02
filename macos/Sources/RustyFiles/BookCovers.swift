@@ -6,12 +6,14 @@ import Compression
 /// Which entry is the cover follows Strata Files' book covers (MIT).
 enum BookCover {
     static let extensions: Set<String> = ["epub", "cbz"]
+    /// The most an entry may unpack to: a package file or container.xml, and the cover or page image. A bigger claim is no book's.
+    static let xmlLimit = 1 << 20
+    static let imageLimit = 32 << 20
 
     /// The cover's image data, nil when the book has none (or is not a zip we can read). Books that are only in the
     /// cloud (no content here) are not opened: opening one would download it.
     static func imageData(for url: URL) -> Data? {
-        guard !isDataless(url), let zip = ZipArchive(url: url) else { return nil }
-        defer { zip.close() }
+        guard !isDataless(url), let zip = try? ZipArchive(url: url) else { return nil }
         let ext = url.pathExtension.lowercased()
         if ext == "cbz" { return comicPage(in: zip) }
         guard ext == "epub" else { return nil }
@@ -36,17 +38,17 @@ enum BookCover {
 
     private static func comicPage(in zip: ZipArchive) -> Data? {
         guard let name = firstPage(zip.entries.map(\.name)), let entry = zip.entry(named: name) else { return nil }
-        return zip.contents(of: entry, limit: ZipArchive.imageLimit)
+        return (try? zip.read(entry, limit: imageLimit))?.data
     }
 
     private static func epubCover(in zip: ZipArchive) -> Data? {
         func xml(_ name: String) -> String? {
-            zip.entry(named: name).flatMap { zip.contents(of: $0, limit: ZipArchive.xmlLimit) }.map { String(decoding: $0, as: UTF8.self) }
+            zip.entry(named: name).flatMap { try? zip.read($0, limit: xmlLimit).data }.map { String(decoding: $0, as: UTF8.self) }
         }
         guard let container = xml("META-INF/container.xml"), let opfPath = opfPath(inContainer: container), let opf = xml(opfPath),
             let cover = coverPath(inPackage: opf, at: opfPath), let entry = zip.entry(named: cover)
         else { return nil }
-        return zip.contents(of: entry, limit: ZipArchive.imageLimit)
+        return (try? zip.read(entry, limit: imageLimit))?.data
     }
 
     // MARK: pure parts (the self-test checks them)
@@ -112,106 +114,5 @@ enum BookCover {
             out[key] = value
         }
         return out
-    }
-}
-
-/// Just enough of the zip format to read one file out of an archive: the central directory's entries, stored or
-/// deflated. The file is never mapped (a share that drops or a disk pulled out would fault the pages): the end
-/// record, the directory and each entry wanted are read with seek and read. Zip64 and encrypted archives are not
-/// read (nil), so a book that uses them keeps its icon.
-struct ZipArchive {
-    struct Entry {
-        let name: String
-        let method: UInt16
-        let compressedSize: Int
-        let size: Int
-        let headerOffset: Int
-    }
-
-    /// The most an entry of each kind may unpack to; a bigger claim is a malformed (or hostile) archive.
-    static let xmlLimit = 1 << 20
-    static let imageLimit = 32 << 20
-
-    private let handle: FileHandle
-    private let fileSize: Int
-    let entries: [Entry]
-
-    init?(url: URL) {
-        guard let h = try? FileHandle(forReadingFrom: url), let end = try? h.seekToEnd(), end > 22, end < 1 << 40 else { return nil }
-        handle = h
-        fileSize = Int(end)
-        // the end-of-central-directory record is within the last 64 KB + 22 bytes
-        let tailStart = max(0, fileSize - 22 - 65_535)
-        guard let tail = Self.read(h, at: tailStart, count: fileSize - tailStart), tail.count > 21 else {
-            try? h.close()
-            return nil
-        }
-        func u16(_ d: Data, _ o: Int) -> Int { Int(d[d.startIndex + o]) | Int(d[d.startIndex + o + 1]) << 8 }
-        func u32(_ d: Data, _ o: Int) -> Int { u16(d, o) | u16(d, o + 2) << 16 }
-        var eocd = -1
-        var o = tail.count - 22
-        while o >= 0 {
-            if u32(tail, o) == 0x0605_4B50 { eocd = o; break }
-            o -= 1
-        }
-        guard eocd >= 0 else { try? h.close(); return nil }
-        let count = u16(tail, eocd + 10), size = u32(tail, eocd + 12), directory = u32(tail, eocd + 16)
-        // a directory that claims more than a few MB is not a book's
-        guard count != 0xFFFF, directory != 0xFFFF_FFFF, directory < fileSize, size <= 16 << 20,
-            let dir = Self.read(h, at: directory, count: min(size, fileSize - directory))
-        else { try? h.close(); return nil }
-        var list: [Entry] = []
-        var p = 0
-        for _ in 0..<count {
-            guard p + 46 <= dir.count, u32(dir, p) == 0x0201_4B50 else { try? h.close(); return nil }
-            let flags = u16(dir, p + 8), method = u16(dir, p + 10)
-            let compressed = u32(dir, p + 20), usize = u32(dir, p + 24)
-            let nameLength = u16(dir, p + 28), extra = u16(dir, p + 30), comment = u16(dir, p + 32)
-            let header = u32(dir, p + 42)
-            guard p + 46 + nameLength <= dir.count else { try? h.close(); return nil }
-            let nameBytes = dir[(dir.startIndex + p + 46)..<(dir.startIndex + p + 46 + nameLength)]
-            // encrypted entries (bit 0) are skipped
-            if flags & 1 == 0 { list.append(Entry(name: String(decoding: nameBytes, as: UTF8.self), method: UInt16(method), compressedSize: compressed, size: usize, headerOffset: header)) }
-            p += 46 + nameLength + extra + comment
-        }
-        entries = list
-    }
-
-    func close() { try? handle.close() }
-
-    private static func read(_ h: FileHandle, at offset: Int, count: Int) -> Data? {
-        guard count >= 0, (try? h.seek(toOffset: UInt64(offset))) != nil else { return nil }
-        guard let d = try? h.read(upToCount: count), d.count == count else { return nil }
-        return d
-    }
-
-    func entry(named name: String) -> Entry? { entries.first { $0.name == name } }
-
-    /// The file's bytes: nil for a method other than stored / deflate, a bad offset, or more than `limit` once unpacked.
-    func contents(of e: Entry, limit: Int) -> Data? {
-        guard e.size <= limit, e.compressedSize <= limit, e.headerOffset + 30 <= fileSize,
-            let local = Self.read(handle, at: e.headerOffset, count: 30)
-        else { return nil }
-        let nameLength = Int(local[local.startIndex + 26]) | Int(local[local.startIndex + 27]) << 8
-        let extra = Int(local[local.startIndex + 28]) | Int(local[local.startIndex + 29]) << 8
-        let start = e.headerOffset + 30 + nameLength + extra
-        guard start + e.compressedSize <= fileSize, let body = Self.read(handle, at: start, count: e.compressedSize) else { return nil }
-        switch e.method {
-        case 0:
-            // stored: the two sizes are the same, or the entry is malformed
-            return e.compressedSize == e.size ? body : nil
-        case 8:
-            guard e.size > 0 else { return Data() }
-            var out = Data(count: e.size)
-            let n = body.withUnsafeBytes { src in
-                out.withUnsafeMutableBytes { dst in
-                    // Apple's COMPRESSION_ZLIB is the raw deflate stream a zip holds
-                    compression_decode_buffer(
-                        dst.bindMemory(to: UInt8.self).baseAddress!, e.size, src.bindMemory(to: UInt8.self).baseAddress!, e.compressedSize, nil, COMPRESSION_ZLIB)
-                }
-            }
-            return n == e.size ? out : nil
-        default: return nil
-        }
     }
 }
