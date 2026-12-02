@@ -56,6 +56,20 @@ enum ViewsSelfTest {
         check(list.galleryMove(key: right) && list.selectedNames == ["e.txt"], "Gallery: → at the end stays")
         check(list.galleryMove(key: left) && list.galleryMove(key: up) && list.selectedNames == ["c.txt"], "Gallery: ← and ↑ step back")
         check(!list.galleryMove(key: Int(("q" as UnicodeScalar).value)), "Gallery: a letter is not a Gallery key")
+        // keys as the keyboard sends them: arrows carry .numericPad and .function, Home / End .function
+        func press(_ key: Int, _ flags: NSEvent.ModifierFlags) -> Bool {
+            let chars = String(Character(UnicodeScalar(key)!))
+            guard let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
+                                           characters: chars, charactersIgnoringModifiers: chars, isARepeat: false, keyCode: 0)
+            else { return false }
+            return list.handleKey(e)
+        }
+        let arrow: NSEvent.ModifierFlags = [.numericPad, .function]
+        _ = list.galleryMove(key: NSHomeFunctionKey)
+        check(press(down, arrow) && list.selectedNames == ["b.txt"], "Gallery: a real ↓ key event (with .numericPad and .function) steps (\(list.selectedNames))")
+        check(press(NSEndFunctionKey, [.function]) && list.selectedNames == ["e.txt"], "Gallery: a real End key event goes to the last item")
+        check(press(up, arrow.union(.capsLock)) && list.selectedNames == ["d.txt"], "Gallery: caps lock does not stop the arrows")
+        check(!press(right, arrow.union(.command)) && list.selectedNames == ["d.txt"], "Gallery: ⌘→ is not a step")
         // the strip along the bottom, the big picture above it
         list.card.frame = NSRect(x: 0, y: 0, width: 900, height: 640)
         list.card.layoutSubtreeIfNeeded()
@@ -64,7 +78,7 @@ enum ViewsSelfTest {
               "Gallery: the picture lies above a strip of thumbnails (strip \(Int(strip.height)) high, picture \(Int(list.galleryPreview.frame.height)))")
         list.setViewMode(.tiles)
         list.card.layoutSubtreeIfNeeded()
-        check(list.galleryPreview.isHidden && list.selectedNames == ["c.txt"], "Gallery: leaving it hides the picture and keeps the selection")
+        check(list.galleryPreview.isHidden && list.selectedNames == ["d.txt"], "Gallery: leaving it hides the picture and keeps the selection")
     }
 
     // MARK: spring-loaded folders
@@ -154,11 +168,12 @@ enum ViewsSelfTest {
 
     private static func tagSort(_ work: URL, _ check: Check) {
         let rows = [
-            TagSort.Row(name: "a.txt", isDir: false, tags: []), TagSort.Row(name: "b.txt", isDir: false, tags: ["Zeta"]),
-            TagSort.Row(name: "c.txt", isDir: false, tags: ["Alpha"]), TagSort.Row(name: "d.txt", isDir: false, tags: ["Beta", "Alpha"]),
-            TagSort.Row(name: "e.txt", isDir: false, tags: []), TagSort.Row(name: "dir", isDir: true, tags: ["Zeta"]),
+            TagSort.Row(isDir: false, tags: []), TagSort.Row(isDir: false, tags: ["Zeta"]),
+            TagSort.Row(isDir: false, tags: ["Alpha"]), TagSort.Row(isDir: false, tags: ["Beta", "Alpha"]),
+            TagSort.Row(isDir: false, tags: []), TagSort.Row(isDir: true, tags: ["Zeta"]),
         ]
-        func names(_ order: [Int]) -> [String] { order.map { rows[$0].name } }
+        let rowNames = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "dir"]
+        func names(_ order: [Int]) -> [String] { order.map { rowNames[$0] } }
         check(names(TagSort.order(rows, ascending: true, foldersFirst: true)) == ["dir", "a.txt", "e.txt", "c.txt", "d.txt", "b.txt"],
               "Tags sort: untagged first, then tag lists alphabetically, ties by name, folders first (\(names(TagSort.order(rows, ascending: true, foldersFirst: true))))")
         check(names(TagSort.order(rows, ascending: false, foldersFirst: true)) == ["dir", "b.txt", "d.txt", "c.txt", "a.txt", "e.txt"], "Tags sort: descending reverses the tags, not the name tie-break")
@@ -312,15 +327,15 @@ enum ViewsSelfTest {
         let h0 = PaneHistory(back: [dirs[1].path, gone, dirs[2].path], forward: [dirs[3].path])
         let hr = PaneHistory(back: [dirs[4].path], forward: [])
         wc.restore([dirs[0].path, dirs[1].path], active: 0, rights: [dirs[2].path, ""], histories: [h0, PaneHistory()], rightHistories: [hr, PaneHistory()])
-        check(wc.tabHistories[0] == PaneHistory(back: [dirs[1].path, dirs[2].path], forward: [dirs[3].path]) && wc.tabHistories[1].isEmpty,
-              "session history: a tab's Back and Forward stacks come back, a folder that is gone passed over (\(wc.tabHistories[0].back.count) back)")
+        check(wc.tabHistories[0] == h0 && wc.tabHistories[1].isEmpty,
+              "session history: a tab's Back and Forward stacks come back as saved, with no look at the disk for each step (\(wc.tabHistories[0].back.count) back)")
         check(wc.tabRightHistories[0] == hr && wc.tabRightHistories[1].isEmpty, "session history: so does the right pane's, and a tab with one pane has none")
         // the stacks keep working: a move goes on from them
         wc.navigate(to: dirs[4])
-        check(wc.tabHistories[0].back == [dirs[1].path, dirs[2].path, dirs[0].path] && wc.tabHistories[0].forward.isEmpty, "session history: a restored stack takes the next move, the forward stack ends")
+        check(wc.tabHistories[0].back == h0.back + [dirs[0].path] && wc.tabHistories[0].forward.isEmpty, "session history: a restored stack takes the next move, the forward stack ends")
         wc.goBack(nil)
         spin(0.3)
-        check(wc.tabHistories[0].forward == [dirs[4].path] && wc.tabHistories[0].back == [dirs[1].path, dirs[2].path], "session history: Back leads on through restored folders")
+        check(wc.tabHistories[0].forward == [dirs[4].path] && wc.tabHistories[0].back == h0.back, "session history: Back leads on through restored folders")
         wc.close()
 
         // what is saved is bounded, and reads back
@@ -414,6 +429,13 @@ enum ViewsSelfTest {
         try? cover.write(to: book.appendingPathComponent("OEBPS/images/the cover.jpg"))
         zip("book.epub", ["mimetype", "META-INF", "OEBPS"], in: book)
         check(BookCover.imageData(for: dir.appendingPathComponent("book.epub")) == cover, "covers: an EPUB gives the image its package file names")
+        if let z = ZipArchive(url: dir.appendingPathComponent("comic.cbz")), let e = z.entry(named: "page2.png") {
+            check(z.contents(of: e, limit: ZipArchive.imageLimit) == first && z.contents(of: e, limit: 100) == nil, "covers: an entry bigger than the limit is not unpacked")
+            z.close()
+        } else {
+            check(false, "covers: the scratch comic opens as a zip")
+        }
+        check(!BookCover.isDataless(dir.appendingPathComponent("comic.cbz")) && BookCover.isDataless(dir.appendingPathComponent("no-such-book.cbz")), "covers: a file with its content here is read, one without is left to Quick Look")
         check(BookCover.imageData(for: dir.appendingPathComponent("cbz/page2.png")) == nil && ZipArchive(url: dir.appendingPathComponent("cbz/page2.png")) == nil, "covers: a file that is not a zip has none")
     }
 }

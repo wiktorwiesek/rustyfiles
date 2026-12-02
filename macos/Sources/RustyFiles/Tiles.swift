@@ -52,10 +52,13 @@ final class ThumbnailCache {
         // a book: its cover, read out of the zip (Quick Look has none for a comic); without one, Quick Look is asked
         if BookCover.extensions.contains((path as NSString).pathExtension.lowercased()) {
             let side = TileMetrics.visual
-            Task.detached(priority: .utility) {
+            BookCover.queue.addOperation {
                 let cover = BookCover.imageData(for: URL(fileURLWithPath: path)).flatMap { Self.scaled($0, side: side, scale: scale) }
-                await MainActor.run {
-                    if let cover { ThumbnailCache.shared.finish(path, cover, scale: scale) } else { ThumbnailCache.shared.quickLook(path, scale: scale) }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        // no cover (or a book only in the cloud): Quick Look is asked
+                        if let cover { ThumbnailCache.shared.finish(path, cover, scale: scale) } else { ThumbnailCache.shared.quickLook(path, scale: scale) }
+                    }
                 }
             }
             return

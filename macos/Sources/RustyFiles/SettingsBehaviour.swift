@@ -296,11 +296,12 @@ struct PaneHistory: Codable, Equatable {
         self.forward = forward
     }
 
-    /// Puts the stacks back on `tab`: the newest 100 of each, the places that are gone passed over.
+    /// Puts the stacks back on `tab`: the newest 100 of each. The places are not looked for on the disk (200 checks, any
+    /// of them on a mount that has gone away, would hold the start up); Back to one that is gone says so, as it always did.
     @MainActor
     func apply(to tab: BrowserTab) {
-        tab.back = back.suffix(Self.limit).compactMap(Sessions.url)
-        tab.forward = forward.suffix(Self.limit).compactMap(Sessions.url)
+        tab.back = back.suffix(Self.limit).map(Sessions.unchecked)
+        tab.forward = forward.suffix(Self.limit).map(Sessions.unchecked)
     }
 }
 
@@ -339,6 +340,9 @@ enum Sessions {
     }
 
     static func string(_ u: URL) -> String { u.isFileURL ? u.path : u.absoluteString }
+
+    /// A stored address as a URL, without asking the disk whether it is still there.
+    static func unchecked(_ s: String) -> URL { s.hasPrefix("rustyfiles:") ? (URL(string: s) ?? URL(fileURLWithPath: s)) : URL(fileURLWithPath: s) }
 }
 
 // MARK: - the address bar runs programs (Files › Run commands from the address bar)

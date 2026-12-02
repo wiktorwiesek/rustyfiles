@@ -587,8 +587,8 @@ final class FileTableView: NSTableView, NSServicesMenuRequestor {
         list?.springCancel()
     }
 
+    // (NSTableView has no draggingEnded: of its own, so there is nothing to call up to)
     override func draggingEnded(_ sender: NSDraggingInfo) {
-        super.draggingEnded(sender)
         list?.springCancel()
     }
 

@@ -16,6 +16,8 @@ final class GalleryPreview: FlippedView {
     private(set) var url: URL?
     /// Counts the pictures asked for: a thumbnail that arrives for an item left since is dropped.
     private var ticket = 0
+    /// The picture being made; asked to stop when another item is shown (a key held down must not queue renders).
+    private var pending: QLThumbnailGenerator.Request?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -51,6 +53,8 @@ final class GalleryPreview: FlippedView {
         }
         self.url = url
         ticket += 1
+        if let pending { QLThumbnailGenerator.shared.cancel(pending) }
+        pending = nil
         title.stringValue = name
         facts.stringValue = text
         empty.isHidden = url != nil
@@ -66,6 +70,7 @@ final class GalleryPreview: FlippedView {
         let scale = window?.backingScaleFactor ?? 2
         let mine = ticket
         let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: side, height: side), scale: scale, representationTypes: .all)
+        pending = request
         QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { [weak self] rep, _ in
             guard let cg = rep?.cgImage else { return }
             let image = NSImage(cgImage: cg, size: NSSize(width: CGFloat(cg.width) / scale, height: CGFloat(cg.height) / scale))

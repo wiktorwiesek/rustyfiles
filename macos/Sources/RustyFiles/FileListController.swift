@@ -103,6 +103,10 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     /// Tag names by item (for the colour dots and the Tags sort), and the cloud state of the items that have one.
     private var tagNamesByName: [String: [String]] = [:]
     private(set) var cloudByName: [String: CloudStatus] = [:]
+    /// The folder the tag / cloud / property maps were read for, the reading that counts, and the cloud poll that counts.
+    private var columnDataDir: URL?
+    private let columnGeneration = ColumnGeneration()
+    private var cloudPoll = 0
     /// Spring-loaded folders: a drag that rests on a folder opens it (Settings › Files).
     private lazy var spring = SpringLoader<URL>(
         open: { [weak self] u in self?.onOpenFolder?(u) }, stillOver: { [weak self] u in self?.pointerIsOver(folder: u) ?? false })
@@ -2522,7 +2526,9 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             onGoUp?()
         case ("\u{7f}", [.command]), (String(Character(UnicodeScalar(NSDeleteFunctionKey)!)), _): trashSelected()
         // Gallery: the arrow keys step along the strip
-        case (_, []) where viewMode == .gallery && galleryMove(key: chars.unicodeScalars.first.map { Int($0.value) } ?? 0): break
+        // (arrow keys carry .numericPad and .function, Home / End .function; caps lock is no modifier here)
+        case (_, _) where viewMode == .gallery && mods.subtracting([.numericPad, .function, .capsLock]).isEmpty
+            && galleryMove(key: chars.unicodeScalars.first.map { Int($0.value) } ?? 0): break
         default: return false
         }
         return true
@@ -2895,7 +2901,9 @@ extension FileListController {
     func arrange(_ folder: Folder) {
         let column = groupBy.column?.sort ?? sortKey.sort
         let first = [.date, .name].contains(groupBy) ? false : foldersFirst
-        let asc = groupBy == .date ? false : (groupBy == .none ? ascending : (groupBy.column == sortKey ? ascending : groupBy.column?.startsAscending ?? true))
+        // (the Tags order is made by `sortByTags` from the name order, so Rust lists by name, ascending)
+        let byTags = sortKey == .tags && groupBy == .none
+        let asc = byTags ? true : groupBy == .date ? false : (groupBy == .none ? ascending : (groupBy.column == sortKey ? ascending : groupBy.column?.startsAscending ?? true))
         // `tag:Red` in the filter is checked on the files' tags; the rest is for the name filter
         let tagged = NameTerms.splitTags(filter)
         folder.arrange(column: column, ascending: asc, foldersFirst: first, showHidden: showHidden, filter: tagged?.rest ?? filter)
@@ -2904,7 +2912,7 @@ extension FileListController {
         foldGroups(folder)
         // the header marks the column the list is really sorted by
         header.sortKey = groupBy.column ?? sortKey
-        header.ascending = asc
+        header.ascending = byTags ? ascending : asc
     }
 
     func computeGroups() {
@@ -3022,15 +3030,26 @@ extension FileListController {
     /// Tags, Git states, properties and cloud states for the folder, read off the main thread: tags when their column
     /// or their colour dots are on, Git and the properties for their columns, cloud states in folders that hold cloud items.
     func loadColumnData(_ dir: URL) {
-        tagsByName = [:]
-        gitByName = [:]
-        propsByName = [:]
-        tagNamesByName = [:]
-        cloudByName = [:]
+        // the same folder shown again keeps what it had until the new reading arrives (no flicker, nothing to redraw
+        // if nothing changed); another folder starts empty
+        let sameFolder = columnDataDir?.standardizedFileURL == dir.standardizedFileURL
+        if !sameFolder {
+            tagsByName = [:]
+            gitByName = [:]
+            propsByName = [:]
+            tagNamesByName = [:]
+            cloudByName = [:]
+        }
+        columnDataDir = dir
+        // a reading under way is out of date now: it stops, and what is queued behind it never starts
+        let gen = columnGeneration.bump()
+        cloudPoll += 1
         guard archive == nil, dir.isFileURL else { return }
         let wantTags = AppSettings.showsColumn(.tags), wantDots = AppSettings.tagDots, wantGit = AppSettings.showsColumn(.git)
         let props = ListColumn.optional.filter { $0.isProperty && AppSettings.showsColumn($0) }
-        DispatchQueue.global(qos: .utility).async {
+        let generation = columnGeneration
+        Self.columnQueue.async {
+            guard generation.current == gen else { return }
             let cloudFolder = CloudStatus.isCloudFolder(dir)
             guard wantTags || wantDots || wantGit || !props.isEmpty || cloudFolder else { return }
             var tags: [String: String] = [:]
@@ -3041,6 +3060,7 @@ extension FileListController {
                 if wantTags || wantDots {
                     // a folder of many thousands: only the first 20000 are read, so it never holds up
                     for n in names.prefix(20_000) {
+                        guard generation.current == gen else { return }
                         if let t = try? dir.appendingPathComponent(n).resourceValues(forKeys: [.tagNamesKey]).tagNames, !t.isEmpty {
                             tags[n] = t.joined(separator: ", ")
                             lists[n] = t
@@ -3049,20 +3069,23 @@ extension FileListController {
                 }
                 if cloudFolder { cloud = CloudStatus.read(folder: dir, names: names) }
             }
+            guard generation.current == gen else { return }
             let git = wantGit ? (GitStatus.read(dir) ?? [:]) : [:]
             let found = props.isEmpty ? [:] : SpotlightProps.read(dir, props)
             let columnsOn = wantTags || wantGit || !props.isEmpty
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { [weak self] in
-                    guard let self, self.url?.standardizedFileURL == dir.standardizedFileURL else { return }
+                    guard let self, generation.current == gen, self.url?.standardizedFileURL == dir.standardizedFileURL else { return }
+                    // the dots and badges are redrawn when they changed, which includes the last one going away
+                    let decorChanged = self.tagNamesByName != lists || self.cloudByName != cloud
                     self.tagsByName = tags
                     self.tagNamesByName = lists
                     self.cloudByName = cloud
                     self.gitByName = git
                     self.propsByName = found
-                    if self.viewMode == .details, columnsOn || !lists.isEmpty || !cloud.isEmpty {
+                    if self.viewMode == .details, columnsOn || decorChanged {
                         self.table.reloadData()
-                    } else if self.viewMode.isGrid, !lists.isEmpty || !cloud.isEmpty {
+                    } else if self.viewMode.isGrid, decorChanged {
                         self.tiles.reloadItems(at: self.tiles.indexPathsForVisibleItems())
                     }
                     // an item on its way (downloading, uploading) is looked at again until it has arrived
@@ -3072,22 +3095,23 @@ extension FileListController {
         }
     }
 
-    /// Orders the rows by their tags once those are read (until then the listing is by name, and it is arranged again).
+    /// Readings of tags, cloud states and the rest run one at a time on a queue of their own.
+    private static let columnQueue = DispatchQueue(label: "rf-column-data", qos: .utility)
+
+    /// Orders the rows by their tags. Tags not read yet count as none; the list is arranged again when they arrive, so a
+    /// refresh never drops it back to the name order meanwhile. (The rows come from Rust in name order, ascending, so equal
+    /// tag lists keep it.)
     private func sortByTags(_ folder: Folder) {
         let paths = (0..<folder.count()).map { folder.childPath(row: $0) ?? "" }
-        if !tagLookup.missing(paths).isEmpty {
-            if tagsLoadingFor !== tagLookup {
-                tagsLoadingFor = tagLookup
-                loadTags { [weak self] in
-                    self?.tagsLoadingFor = nil
-                    self?.rearrange()
-                }
+        if !tagLookup.missing(paths).isEmpty, tagsLoadingFor !== tagLookup {
+            tagsLoadingFor = tagLookup
+            loadTags { [weak self] in
+                self?.tagsLoadingFor = nil
+                self?.rearrange()
             }
-            return
         }
         let rows = (0..<folder.count()).map { r -> TagSort.Row in
-            let item = folder.item(row: r)
-            return TagSort.Row(name: item?.name ?? "", isDir: item?.isDir ?? false, tags: tagLookup.cached(paths[Int(r)]) ?? [])
+            TagSort.Row(isDir: folder.item(row: r)?.isDir ?? false, tags: tagLookup.cached(paths[Int(r)]) ?? [])
         }
         folder.reorder(rows: TagSort.order(rows, ascending: ascending, foldersFirst: foldersFirst).map(UInt32.init))
     }
@@ -3126,15 +3150,19 @@ extension FileListController {
     }
 
     /// Reads the cloud states of the folder again and redraws the badges; goes on every two seconds while something
-    /// is on its way (at most 40 times).
-    func refreshCloud(polls: Int = 0) {
+    /// is on its way (at most 40 times). There is one chain at a time: a new call (or a new listing of the folder) ends
+    /// the one before it, however many refreshes come while files are being copied in.
+    func refreshCloud(polls: Int = 0, token: Int? = nil) {
         guard let dir = url, archive == nil, let folder else { return }
+        let mine: Int
+        if let token { mine = token } else { cloudPoll += 1; mine = cloudPoll }
+        guard mine == cloudPoll else { return }
         let names = (0..<folder.count()).compactMap { folder.item(row: $0)?.name }
-        DispatchQueue.global(qos: .utility).async {
+        Self.columnQueue.async {
             let read = CloudStatus.read(folder: dir, names: names)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { [weak self] in
-                    guard let self, self.url?.standardizedFileURL == dir.standardizedFileURL else { return }
+                    guard let self, self.cloudPoll == mine, self.url?.standardizedFileURL == dir.standardizedFileURL else { return }
                     self.cloudByName = read
                     if self.viewMode == .details {
                         self.table.reloadData()
@@ -3142,7 +3170,7 @@ extension FileListController {
                         self.tiles.reloadItems(at: self.tiles.indexPathsForVisibleItems())
                     }
                     guard polls < 40, read.values.contains(where: \.isActive) else { return }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { MainActor.assumeIsolated { [weak self] in self?.refreshCloud(polls: polls + 1) } }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { MainActor.assumeIsolated { [weak self] in self?.refreshCloud(polls: polls + 1, token: mine) } }
                 }
             }
         }
@@ -3326,5 +3354,24 @@ enum SpotlightProps {
             if !row.isEmpty { out[n] = row }
         }
         return out
+    }
+}
+
+/// A counter a background reading checks to see whether a newer one has been asked for since.
+final class ColumnGeneration: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    var current: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func bump() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        value += 1
+        return value
     }
 }

@@ -1,11 +1,10 @@
 import AppKit
 
 /// Sorting by the Tags column. Tag names are compared alphabetically, whatever order they were put on in; the
-/// lists compare name by name, so untagged items come first when ascending. Equal lists fall back to the name,
+/// lists compare name by name, so untagged items come first when ascending. Equal lists keep the order the rows came in (by name),
 /// and folders stay first when Folders first is on. Order rules as in Strata Files' tag sort (MIT).
 enum TagSort {
     struct Row {
-        let name: String
         let isDir: Bool
         let tags: [String]
     }
@@ -24,9 +23,8 @@ enum TagSort {
             if foldersFirst, rows[i].isDir != rows[j].isDir { return rows[i].isDir }
             var r = compare(sorted[i], sorted[j])
             if !ascending, r != .orderedSame { r = r == .orderedAscending ? .orderedDescending : .orderedAscending }
-            if r != .orderedSame { return r == .orderedAscending }
-            let byName = rows[i].name.localizedStandardCompare(rows[j].name)
-            return byName == .orderedSame ? i < j : byName == .orderedAscending
+            // equal lists keep the order the rows came in (the name order)
+            return r == .orderedSame ? i < j : r == .orderedAscending
         }
     }
 }
