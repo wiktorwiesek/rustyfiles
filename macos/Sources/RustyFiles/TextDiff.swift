@@ -81,7 +81,12 @@ nonisolated enum TextDiff {
 
     /// Lines of text a file holds, or nil when it isn't text (not UTF-8, or bytes that no text has) or is too big to show.
     static func lines(of url: URL, maxBytes: Int = 1 << 20) -> [String]? {
-        guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
+        // only a regular file, never through a link, and without waiting on a pipe or a device
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { close(fd); return nil }
+        let h = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? h.close() }
         guard let data = try? h.read(upToCount: maxBytes + 1), data.count <= maxBytes, !data.contains(0),
               let text = String(data: data, encoding: .utf8) else { return nil }
@@ -116,7 +121,8 @@ enum ConflictPreview {
 
     /// nil for folders and anything else.
     static func make(existing: ItemInfo, incoming: ItemInfo) -> ConflictPreview? {
-        guard !existing.isFolder, !incoming.isFolder else { return nil }
+        // a link, a pipe or a device is never opened for a preview
+        guard !existing.isFolder, !incoming.isFolder, isRegularFile(existing.url), isRegularFile(incoming.url) else { return nil }
         if let a = thumbnail(existing.url), let b = thumbnail(incoming.url) { return .images(a, b) }
         guard let a = TextDiff.lines(of: existing.url), let b = TextDiff.lines(of: incoming.url) else {
             return nil
@@ -124,9 +130,14 @@ enum ConflictPreview {
         return TextDiff.rows(old: a, new: b).map { .text($0) } ?? .textTooBig
     }
 
+    nonisolated static func isRegularFile(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
+    }
+
     /// A thumbnail of an image file, nil for anything else.
     static func thumbnail(_ url: URL, size: CGFloat = 280) -> NSImage? {
-        guard let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .image),
+        guard isRegularFile(url), let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .image),
               let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
                                         kCGImageSourceThumbnailMaxPixelSize: size]

@@ -7,6 +7,36 @@ extension Notification.Name {
 
 // MARK: - what is stored
 
+/// Which item a path was when an operation was recorded: its disk, inode and the time it was made. A name that is
+/// reused (the Trash gives a new item an old one's name once that is gone) is told apart from the item it once was.
+struct ItemID: Hashable, Sendable {
+    let dev: Int32
+    let ino: UInt64
+    let sec: Int
+    let nsec: Int
+
+    /// Nothing was at the path when it was recorded.
+    static let absent = ItemID(dev: 0, ino: 0, sec: 0, nsec: 0)
+
+    /// The item itself at `path` (a link is not followed); nil when there is none.
+    nonisolated static func of(_ path: String) -> ItemID? {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return nil }
+        return ItemID(dev: st.st_dev, ino: UInt64(st.st_ino), sec: Int(st.st_birthtimespec.tv_sec), nsec: Int(st.st_birthtimespec.tv_nsec))
+    }
+
+    var json: [Int] { [Int(dev), Int(bitPattern: UInt(ino)), sec, nsec] }
+
+    init(dev: Int32, ino: UInt64, sec: Int, nsec: Int) {
+        self.dev = dev; self.ino = ino; self.sec = sec; self.nsec = nsec
+    }
+
+    init?(json: Any?) {
+        guard let a = json as? [Int], a.count == 4, let dev = Int32(exactly: a[0]) else { return nil }
+        self.init(dev: dev, ino: UInt64(UInt(bitPattern: a[1])), sec: a[2], nsec: a[3])
+    }
+}
+
 /// One operation the app recorded for undo: renames, moves, copies, merges, App Deleter trashing, bulk
 /// renames, partial moves, anything that goes through `FileUndo.record`. Kept in a file so it can be undone
 /// days later and after a restart, as long as the items are still where the operation left them.
@@ -23,6 +53,9 @@ struct HistoryEntry: Identifiable, Sendable {
     /// Bumps each time the entry is done or undone, so the undo manager's older registration of the same
     /// operation (⌘Z) knows History already did it and doesn't do it twice. Not stored: nothing is registered after a restart.
     var generation = 0
+    /// The items the next run would move or trash, as they were when it was recorded (or last run): path → item.
+    /// History refuses an item that has become another one under the same name.
+    var ids: [String: ItemID] = [:]
 }
 
 /// How a History undo ended.
@@ -49,13 +82,17 @@ final class HistoryStore {
     /// Larger files are never read: they are not ours, or damaged.
     static let maxFileBytes = 16 << 20
 
-    nonisolated static var defaultURL: URL {
-        if let path = ProcessInfo.processInfo.environment["RF_HISTORY"] { return URL(fileURLWithPath: path) }
+    /// nil: kept in memory only. A development copy (RF_NOFERRY) that wasn't given its own file (RF_HISTORY) must neither
+    /// read nor write the owner's.
+    nonisolated static var defaultURL: URL? {
+        let env = ProcessInfo.processInfo.environment
+        if let path = env["RF_HISTORY"] { return URL(fileURLWithPath: path) }
+        if env["RF_NOFERRY"] != nil { return nil }
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("rustyfiles", isDirectory: true).appendingPathComponent("history.json")
     }
 
-    let url: URL
+    let url: URL?
     /// Newest first.
     private(set) var entries: [HistoryEntry] = []
     /// How many stored entries the last load had to leave out because they were damaged.
@@ -63,7 +100,7 @@ final class HistoryStore {
     /// One queue for every store, so `flush` waits for all of them.
     private static let writer = DispatchQueue(label: "rustyfiles.history")
 
-    init(url: URL) {
+    init(url: URL?) {
         self.url = url
         load()
     }
@@ -75,7 +112,7 @@ final class HistoryStore {
     /// Remembers an operation that `undo` takes back.
     @discardableResult
     func add(_ undo: FileOp, title: String, date: Date = Date()) -> UUID {
-        let e = HistoryEntry(id: UUID(), date: date, title: title, detail: undo.historyDetail(), op: undo, undone: false)
+        let e = HistoryEntry(id: UUID(), date: date, title: title, detail: undo.historyDetail(), op: undo, undone: false, ids: undo.captureIDs())
         entries.insert(e, at: 0)
         save()
         return e.id
@@ -87,6 +124,7 @@ final class HistoryStore {
         entries[i].op = next
         entries[i].undone = undone
         entries[i].generation += 1
+        entries[i].ids = next.captureIDs()
         save()
     }
 
@@ -100,7 +138,7 @@ final class HistoryStore {
     /// Undoes (or, once undone, redoes) the entry, if its items are still where they were left.
     func perform(_ id: UUID) -> HistoryOutcome {
         guard let e = entry(id) else { return .failed(String(localized: "This entry is no longer in the History.")) }
-        if let why = e.op.historyRefusal() { return .refused(why) }
+        if let why = e.op.historyRefusal(ids: e.ids) { return .refused(why) }
         do {
             let (inverse, skipped) = try e.op.performReporting()
             didRun(id, next: inverse, undone: !e.undone)
@@ -113,15 +151,25 @@ final class HistoryStore {
 
     // MARK: file
 
-    /// The file's bytes for `entries`, newest first: over the size bound the oldest entries go, never the newest.
+    /// The file's bytes for `entries`, newest first: over the size bound the oldest entries go, never the newest, and an
+    /// entry that alone is over it isn't written at all (it stays in memory, so the file is never one `load` would refuse).
     nonisolated static func encodeBounded(_ entries: [HistoryEntry]) -> (data: Data, kept: Int) {
-        var kept = entries
-        var data = encode(kept)
-        while data.count > maxBytes, kept.count > 1 {
-            kept.removeLast(max(1, kept.count / 10))
-            data = encode(kept)
+        let frame = 40
+        var pieces: [Data] = []
+        var total = frame
+        for e in entries {
+            guard let piece = encode(e), piece.count + frame <= maxBytes else { continue }
+            if total + piece.count + 1 > maxBytes { break }
+            pieces.append(piece)
+            total += piece.count + 1
         }
-        return (data, kept.count)
+        var data = Data(#"{"entries":["#.utf8)
+        for (i, piece) in pieces.enumerated() {
+            if i > 0 { data.append(UInt8(ascii: ",")) }
+            data.append(piece)
+        }
+        data.append(Data(#"],"version":1}"#.utf8))
+        return (data, pieces.count)
     }
 
     /// Counts the saves asked for, so a write that a newer one has overtaken is skipped.
@@ -136,7 +184,11 @@ final class HistoryStore {
     /// Writes the file on a queue of its own (the entries are encoded there, not on the main thread).
     private func save() {
         if entries.count > Self.maxEntries { entries.removeLast(entries.count - Self.maxEntries) }
-        let snapshot = entries, url = url, latest = latest
+        let snapshot = entries, latest = latest
+        guard let url else {
+            DispatchQueue.main.async { NotificationCenter.default.post(name: .rfHistoryChanged, object: nil) }
+            return
+        }
         let generation = latest.bump()
         Self.writer.async {
             guard latest.current == generation else { return }
@@ -156,7 +208,7 @@ final class HistoryStore {
 
     private func load() {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else { return }
+        guard let url, fm.fileExists(atPath: url.path) else { return }
         let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
         guard size <= Self.maxFileBytes, let data = try? Data(contentsOf: url), let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               root["version"] as? Int == 1, let list = root["entries"] as? [Any] else {
@@ -174,19 +226,22 @@ final class HistoryStore {
         entries = Array(out.prefix(Self.maxEntries))
     }
 
-    nonisolated private static func encode(_ entries: [HistoryEntry]) -> Data {
-        let list: [[String: Any]] = entries.map {
-            ["id": $0.id.uuidString, "date": $0.date.timeIntervalSince1970, "title": $0.title, "detail": $0.detail, "undone": $0.undone, "op": $0.op.json()]
-        }
-        let root: [String: Any] = ["version": 1, "entries": list]
-        return (try? JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])) ?? Data()
+    nonisolated private static func encode(_ e: HistoryEntry) -> Data? {
+        var ids: [String: [Int]] = [:]
+        for (path, id) in e.ids { ids[path] = id.json }
+        let d: [String: Any] = ["id": e.id.uuidString, "date": e.date.timeIntervalSince1970, "title": e.title, "detail": e.detail,
+                                "undone": e.undone, "op": e.op.json(), "ids": ids]
+        return try? JSONSerialization.data(withJSONObject: d, options: [.sortedKeys])
     }
 
     private static func decode(_ item: Any) -> HistoryEntry? {
         guard let d = item as? [String: Any], let id = (d["id"] as? String).flatMap(UUID.init(uuidString:)), let t = d["date"] as? Double,
               let title = d["title"] as? String, let detail = d["detail"] as? String, let undone = d["undone"] as? Bool,
               let op = FileOp.decode(d["op"], depth: 0) else { return nil }
-        return HistoryEntry(id: id, date: Date(timeIntervalSince1970: t), title: title, detail: detail, op: op, undone: undone)
+        // an entry with no identities (or damaged ones) is kept, but History can't tell its items and refuses them
+        var ids: [String: ItemID] = [:]
+        for (path, value) in (d["ids"] as? [String: Any]) ?? [:] { if let id = ItemID(json: value) { ids[path] = id } }
+        return HistoryEntry(id: id, date: Date(timeIntervalSince1970: t), title: title, detail: detail, op: op, undone: undone, ids: ids)
     }
 }
 
@@ -234,10 +289,28 @@ extension FileOp {
         }
     }
 
+    /// The paths of the items this operation takes: where moves start from, what is trashed.
+    var sourcePaths: [String] {
+        switch self {
+        case .moves(let p), .movesSkippingTaken(let p): return p.map(\.from.path)
+        case .trash(let urls): return urls.map(\.path)
+        case .group(let ops): return ops.flatMap(\.sourcePaths)
+        }
+    }
+
+    /// Who is at each of those paths now.
+    func captureIDs() -> [String: ItemID] {
+        var out: [String: ItemID] = [:]
+        for p in sourcePaths where out[p] == nil { out[p] = ItemID.of(p) ?? .absent }
+        return out
+    }
+
     /// Why this can't be done now, or nil when every item is where the operation left it and nothing is in the way.
-    /// A group is walked in order on a picture of the disk that its own earlier steps have changed.
-    func historyRefusal() -> String? {
-        var disk = DiskPicture()
+    /// With `ids` (who was at each path when it was recorded) an item that has become another one under the same name
+    /// is refused too. A group is walked in order on a picture of the disk that its own earlier steps have changed.
+    /// Only the first `limit` items are looked at (the window checks cheaply; the undo itself checks them all).
+    func historyRefusal(ids: [String: ItemID]? = nil, limit: Int = .max) -> String? {
+        var disk = DiskPicture(ids: ids, budget: limit)
         return refusal(&disk)
     }
 
@@ -259,7 +332,7 @@ extension FileOp {
             return movable == 0 ? first : nil
         case .trash(let urls):
             for u in urls {
-                guard disk.exists(u) else { return DiskPicture.gone(u) }
+                if let why = disk.problem(source: u) { return why }
                 disk.over[u.path] = false
             }
             return nil
@@ -313,6 +386,10 @@ extension FileOp {
 /// The disk as an operation would find it, with what earlier steps of the same operation have moved applied.
 private struct DiskPicture {
     var over: [String: Bool] = [:]
+    /// Who was at each path when it was recorded; nil: not checked.
+    let ids: [String: ItemID]?
+    /// How many more items are looked at.
+    var budget: Int
 
     func exists(_ u: URL) -> Bool { over[u.path] ?? FileManager.default.fileExists(atPath: u.path) }
 
@@ -326,8 +403,20 @@ private struct DiskPicture {
         return stat(a.path, &x) == 0 && stat(b.path, &y) == 0 && x.st_dev == y.st_dev && x.st_ino == y.st_ino
     }
 
-    func problem(_ p: (from: URL, to: URL)) -> String? {
-        guard exists(p.from) else { return Self.gone(p.from) }
+    /// The item to take is there, and is the one that was recorded (what an earlier step of the group put there is its own).
+    mutating func problem(source u: URL) -> String? {
+        guard budget > 0 else { return nil }
+        budget -= 1
+        guard exists(u) else { return Self.gone(u) }
+        guard over[u.path] == nil, let ids else { return nil }
+        // the same name is not the same item: the Trash hands an old name to something new once that is gone
+        if let recorded = ids[u.path], recorded != .absent, ItemID.of(u.path) == recorded { return nil }
+        return String(localized: "“\(u.lastPathComponent)” in “\(Self.folder(u))” is not the item that was moved: something else has that name now.")
+    }
+
+    mutating func problem(_ p: (from: URL, to: URL)) -> String? {
+        guard budget > 0 else { return nil }
+        if let why = problem(source: p.from) { return why }
         if exists(p.to), !sameItem(p.from, p.to) {
             return String(localized: "“\(p.to.lastPathComponent)” can’t go back: “\(Self.folder(p.to))” already has an item with that name.")
         }
@@ -365,8 +454,12 @@ final class HistoryWindow: NSWindowController, NSTableViewDataSource, NSTableVie
     private let empty = NSTextField(wrappingLabelWithString: String(localized: "Nothing to undo yet. Renames, moves, copies and deletions are recorded here, and can be undone later, even after a restart, as long as the items are still where they were left."))
     private let clear = NSButton(title: String(localized: "Clear History…"), target: nil, action: nil)
     private let note = NSTextField(labelWithString: "")
-    /// Why an entry can't be undone now, found when its row was made.
+    /// Why an entry can't be undone now, found off the main thread after the list was shown.
     private var refusals: [UUID: String] = [:]
+    /// Which check is the latest; an older one that finishes late is dropped.
+    private var checkToken = 0
+    /// How many of an entry's items the window looks at; the undo itself looks at all of them.
+    private static let itemsChecked = 40
     private var reloadScheduled = false
 
     init(store: HistoryStore) {
@@ -454,14 +547,37 @@ final class HistoryWindow: NSWindowController, NSTableViewDataSource, NSTableVie
     }
 
     func reload() {
-        refusals = [:]
-        for e in store.entries.prefix(200) { if let why = e.op.historyRefusal() { refusals[e.id] = why } }
+        let live = Set(store.entries.map(\.id))
+        refusals = refusals.filter { live.contains($0.key) }
         table.reloadData()
         let n = store.entries.count
         empty.isHidden = n > 0
         scroll.isHidden = n == 0
         clear.isEnabled = n > 0
         if note.stringValue.isEmpty || n == 0 { note.stringValue = n == 0 ? "" : String(localized: "\(n) operations") }
+        checkRefusals()
+    }
+
+    private struct Seen: Equatable { let id: UUID; let generation: Int }
+
+    /// Looks at the disk for the first 200 entries on a snapshot, away from the main thread (a slow disk must not freeze
+    /// the window), and shows the result only if the list is still the one that was looked at.
+    private func checkRefusals() {
+        checkToken += 1
+        let token = checkToken
+        let snapshot = Array(store.entries.prefix(200))
+        let seen = snapshot.map { Seen(id: $0.id, generation: $0.generation) }
+        let limit = Self.itemsChecked
+        Task.detached(priority: .utility) {
+            var found: [UUID: String] = [:]
+            for e in snapshot { if let why = e.op.historyRefusal(ids: e.ids, limit: limit) { found[e.id] = why } }
+            let result = found
+            await MainActor.run { [weak self] in
+                guard let self, token == self.checkToken, self.store.entries.prefix(200).map({ Seen(id: $0.id, generation: $0.generation) }) == seen else { return }
+                self.refusals = result
+                self.table.reloadData()
+            }
+        }
     }
 
     // MARK: table
@@ -504,7 +620,7 @@ final class HistoryWindow: NSWindowController, NSTableViewDataSource, NSTableVie
             let b = NSButton(title: e.undone ? String(localized: "Redo") : String(localized: "Undo"), target: self, action: #selector(undoClicked(_:)))
             b.bezelStyle = .rounded
             b.controlSize = .small
-            b.tag = row
+            b.identifier = NSUserInterfaceItemIdentifier(e.id.uuidString)
             return centered(b, leading: false)
         }
     }
@@ -526,8 +642,8 @@ final class HistoryWindow: NSWindowController, NSTableViewDataSource, NSTableVie
     // MARK: actions
 
     @objc private func undoClicked(_ sender: NSButton) {
-        guard store.entries.indices.contains(sender.tag) else { return }
-        let e = store.entries[sender.tag]
+        // the row may have moved since the button was made: the entry is found by its id
+        guard let id = sender.identifier.flatMap({ UUID(uuidString: $0.rawValue) }), let e = store.entry(id) else { return }
         let outcome = store.perform(e.id)
         switch outcome {
         case .done(let skipped):

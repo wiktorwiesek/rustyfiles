@@ -113,7 +113,7 @@ extension GitRepo {
 
     /// The short hash and the whole message of the last commit; nil in a repository with none.
     static func lastCommit(_ root: URL) -> (short: String, message: String)? {
-        let (st, out, _) = run(["log", "-1", "--format=%h%x00%B"], in: root)
+        let (st, out, _) = run(["log", "-1", "--no-show-signature", "--format=%h%x00%B"], in: root)
         guard st == 0 else { return nil }
         let parts = out.split(separator: "\0", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
         guard parts.count == 2 else { return nil }

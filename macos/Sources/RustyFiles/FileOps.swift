@@ -62,6 +62,7 @@ enum FileOps {
         var out: [(from: URL, to: URL)] = []
         for u in urls {
             var result: NSURL?
+            TrashBin.willTrash(u)
             try FileManager.default.trashItem(at: u, resultingItemURL: &result)
             if let r = result as URL? { out.append((from: r, to: u)) }
         }

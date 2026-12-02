@@ -15,6 +15,9 @@ enum SelfTest {
     private static func finish(_ root: URL) {
         // (the History file's last write must land before its folder goes)
         FileUndo.shared.history.flush()
+        // whatever the test sent to the real Trash goes again, by exact path, and nothing else
+        let leftBehind = TrashBin.removeRecorded()
+        if leftBehind > 0 { print("INFO \(leftBehind) items sent to the Trash were no longer there (undone or put back), nothing else was touched") }
         try? FileManager.default.removeItem(at: root)
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
         exit(failures == 0 ? 0 : 1)
@@ -213,6 +216,7 @@ enum SelfTest {
         try? fm.createDirectory(at: b, withIntermediateDirectories: true)
         try? Data(repeating: 7, count: 3_000_000).write(to: a.appendingPathComponent("big.bin"))
         try? "hello".write(to: a.appendingPathComponent("folder/inner/note.txt"), atomically: true, encoding: .utf8)
+        TrashBin.recording = true
         // the History file goes in the scratch folder too, before anything records into it
         setenv("RF_HISTORY", root.appendingPathComponent("history.json").path, 1)
         let um = FileUndo.shared.manager

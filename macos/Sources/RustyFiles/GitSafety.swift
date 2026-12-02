@@ -20,6 +20,8 @@ enum GitSafety {
     static let readArguments = [
         "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never",
         "-c", "core.pager=cat", "-c", "diff.external=",
+        // `git log` (the commit sheet) would verify a signed commit by running the repository's gpg.program / gpg.ssh.program
+        "-c", "log.showSignature=false",
     ]
 
     /// For changes the user asked for.

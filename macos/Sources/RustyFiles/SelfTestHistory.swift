@@ -25,7 +25,7 @@ enum HistorySelfTest {
     private static func history(_ base: URL, _ check: (Bool, String) -> Void) {
         let fm = FileManager.default
         let dir = base.appendingPathComponent("files"), file = base.appendingPathComponent("hist/history.json")
-        check(FileUndo.shared.history.url.path.hasPrefix(base.deletingLastPathComponent().path), "history: the self-test's History file is in the scratch folder")
+        check(FileUndo.shared.history.url?.path.hasPrefix(base.deletingLastPathComponent().path) == true, "history: the self-test's History file is in the scratch folder")
 
         // a rename, an App Deleter style batch, a copy, a group, and a merge's replaced item: all of them are kept
         let a = dir.appendingPathComponent("a.txt"), b = dir.appendingPathComponent("b.txt")
@@ -147,6 +147,53 @@ enum HistorySelfTest {
         undo2.manager.redo()
         check(has(n2) && !has(n1) && undo2.history.entry(liveID)?.undone == false, "history: ⇧⌘Z marks it done again")
 
+        // the Trash reuses a name: A/Report.pdf is trashed, the Trash is emptied, B/Report.pdf is trashed under the same name
+        let areaA = dir.appendingPathComponent("A"), areaB = dir.appendingPathComponent("B"), bin = dir.appendingPathComponent(".Trash2")
+        let report = areaA.appendingPathComponent("Report.pdf"), inBin = bin.appendingPathComponent("Report.pdf")
+        put(report, "from A")
+        try? fm.createDirectory(at: bin, withIntermediateDirectories: true)
+        try? fm.moveItem(at: report, to: inBin)
+        let reuse = HistoryStore(url: base.appendingPathComponent("hist/reuse.json"))
+        let reuseID = reuse.add(.moves([(from: inBin, to: report)]), title: "Move to Trash")
+        check(reuse.entry(reuseID)?.op.historyRefusal(ids: reuse.entry(reuseID)?.ids) == nil, "history: the item just trashed can be put back")
+        reuse.flush()
+        let reloaded = HistoryStore(url: base.appendingPathComponent("hist/reuse.json"))
+        check(reloaded.entry(reuseID)?.ids[inBin.path] == reuse.entry(reuseID)?.ids[inBin.path] && reloaded.entry(reuseID)?.ids[inBin.path] != nil, "history: the identity of each item is kept in the file")
+        try? fm.removeItem(at: inBin)
+        put(areaB.appendingPathComponent("Report.pdf"), "from B")
+        try? fm.moveItem(at: areaB.appendingPathComponent("Report.pdf"), to: inBin)
+        if case .refused(let why) = reloaded.perform(reuseID) {
+            check(why.contains("Report.pdf") && has(inBin) && !has(report) && (try? String(contentsOf: inBin, encoding: .utf8)) == "from B", "history: after a restart a reused Trash name is not taken for the old item (\(why))")
+        } else { check(false, "history: reused Trash name") }
+        // the same for a trashed copy: History must not send away a file that replaced it
+        let copied = dir.appendingPathComponent("copied.txt")
+        put(copied, "mine")
+        let copyEntry = reloaded.add(.trash([copied]), title: "Copy")
+        try? fm.removeItem(at: copied)
+        put(copied, "someone else's, made after")
+        if case .refused = reloaded.perform(copyEntry) { check(has(copied), "history: a file that took a copy's place is not trashed by its undo") } else { check(false, "history: replaced copy") }
+        // an entry with no identities (an older or damaged file) can't be verified, so its items are refused
+        let legacy = base.appendingPathComponent("hist/legacy.json")
+        let legacyItem = dir.appendingPathComponent("legacy.txt")
+        put(legacyItem)
+        try? JSONSerialization.data(withJSONObject: ["version": 1, "entries": [["id": UUID().uuidString, "date": 1_700_000_000.0, "title": "Old", "detail": "d", "undone": false,
+                                                                                  "op": ["k": "trash", "u": [legacyItem.path]]]]]).write(to: legacy)
+        let fromLegacy = HistoryStore(url: legacy)
+        if let e = fromLegacy.entries.first, case .refused = fromLegacy.perform(e.id) { check(has(legacyItem), "history: an entry without identities is refused, and nothing moves") } else { check(false, "history: legacy entry") }
+        // the window looks at a bounded number of items; the undo looks at all
+        for i in 0..<40 { put(dir.appendingPathComponent("lim/\(i)")) }
+        let many = (0..<120).map { (from: dir.appendingPathComponent("lim/\($0)"), to: dir.appendingPathComponent("lim/back/\($0)")) }
+        check(FileOp.moves(many).historyRefusal(limit: 40) == nil && FileOp.moves(many).historyRefusal() != nil, "history: the window's check stops after a set number of items")
+        // a development copy with no file of its own keeps its History in memory
+        setenv("RF_NOFERRY", "1", 1)
+        let envKept = ProcessInfo.processInfo.environment["RF_HISTORY"]
+        unsetenv("RF_HISTORY")
+        check(HistoryStore.defaultURL == nil, "history: RF_NOFERRY without RF_HISTORY gives no file (memory only)")
+        if let envKept { setenv("RF_HISTORY", envKept, 1) }
+        let memory = HistoryStore(url: nil)
+        memory.add(.trash([copied]), title: "Memory")
+        check(memory.entries.count == 1, "history: a store with no file still keeps entries")
+
         // bounded by count and by size
         let big = HistoryStore(url: base.appendingPathComponent("hist/big.json"))
         for i in 0..<(HistoryStore.maxEntries + 50) { big.add(.trash([URL(fileURLWithPath: "/tmp/rf-none/\(i)")]), title: "T\(i)") }
@@ -157,6 +204,15 @@ enum HistorySelfTest {
             huge.add(.moves((0..<1500).map { (from: URL(fileURLWithPath: "/tmp/rf-none/\(long)/\(i)/\($0)"), to: URL(fileURLWithPath: "/tmp/rf-none/\(long)/b/\(i)/\($0)")) }), title: "Big \(i)")
         }
         let encoded = HistoryStore.encodeBounded(huge.entries)
+        // one entry bigger than the whole file's bound is never written; the entries around it are
+        let giant = HistoryStore(url: base.appendingPathComponent("hist/giant.json"))
+        giant.add(.trash([URL(fileURLWithPath: "/tmp/rf-none/small-before")]), title: "Small 1")
+        giant.add(.moves((0..<14_000).map { (from: URL(fileURLWithPath: "/tmp/rf-none/\(long)/g/\($0)"), to: URL(fileURLWithPath: "/tmp/rf-none/\(long)/h/\($0)")) }), title: "Giant")
+        giant.add(.trash([URL(fileURLWithPath: "/tmp/rf-none/small-after")]), title: "Small 2")
+        giant.flush()
+        let giantBytes = (try? fm.attributesOfItem(atPath: base.appendingPathComponent("hist/giant.json").path)[.size] as? Int) ?? -1
+        check(giant.entries.count == 3 && giantBytes > 0 && giantBytes <= HistoryStore.maxBytes && HistoryStore(url: base.appendingPathComponent("hist/giant.json")).entries.map(\.title) == ["Small 2", "Small 1"],
+              "history: an entry too big for the file stays in memory only, the file stays loadable (\(giantBytes >> 10) KB)")
         huge.flush()
         let onDisk = (try? fm.attributesOfItem(atPath: base.appendingPathComponent("hist/huge.json").path)[.size] as? Int) ?? -1
         check(encoded.data.count <= HistoryStore.maxBytes && encoded.kept > 1 && encoded.kept < 20 && onDisk > 0 && onDisk <= HistoryStore.maxBytes && HistoryStore(url: base.appendingPathComponent("hist/huge.json")).entries.first?.title == "Big 19",
@@ -208,7 +264,9 @@ enum HistorySelfTest {
             chmod(script.path, 0o755)
         }
         for n in ["fsmonitor", "filter", "textconv", "external"] { program(n, passthrough: n != "fsmonitor") }
-        let names = ["fsmonitor", "filter", "textconv", "external", "hook", "precommit"]
+        program("gpg", passthrough: false)
+        program("sshsig", passthrough: false)
+        let names = ["fsmonitor", "filter", "textconv", "external", "hook", "precommit", "gpg", "sshsig"]
         func ran() -> [String] { names.filter { has(marker($0)) } }
         func reset() { for n in names { try? fm.removeItem(at: marker(n)) } }
 
@@ -229,6 +287,27 @@ enum HistorySelfTest {
         let setup = [["init", "-q"], ["config", "user.name", "Self Test"], ["config", "user.email", "selftest@example.invalid"], ["config", "commit.gpgsign", "false"],
                      ["add", "."], ["commit", "-q", "-m", "first"]].map(plain)
         check(setup.allSatisfy { $0 == 0 }, "git safety: the scratch repository is made")
+        // HEAD becomes a commit that carries a signature (made up: no key), as a downloaded repository's might
+        func output(_ args: [String], input: Data? = nil) -> String {
+            let p = Process()
+            p.executableURL = git
+            p.arguments = ["-C", repo.path, "-c", "core.hooksPath=/dev/null"] + args
+            p.environment = ["PATH": "/usr/bin:/bin", "HOME": dir.path, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"]
+            let out = Pipe(), inp = Pipe()
+            p.standardOutput = out
+            p.standardError = FileHandle.nullDevice
+            p.standardInput = input == nil ? FileHandle.nullDevice : inp
+            guard (try? p.run()) != nil else { return "" }
+            if let input { inp.fileHandleForWriting.write(input); try? inp.fileHandleForWriting.close() }
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let tree = output(["rev-parse", "HEAD^{tree}"])
+        let signed = "tree \(tree)\nauthor t <t@example.invalid> 1700000000 +0000\ncommitter t <t@example.invalid> 1700000000 +0000\n"
+            + "gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEzBAABCAAdFiEE0000000000000000000000000000000000000000\n =abcd\n -----END PGP SIGNATURE-----\n\nsigned\n"
+        let signedHash = output(["hash-object", "-t", "commit", "-w", "--stdin"], input: Data(signed.utf8))
+        check(signedHash.count >= 40 && plain(["update-ref", "HEAD", signedHash]) == 0, "git safety: HEAD is a commit with a signature")
         // a repository that arrived from elsewhere: its own configuration names a program for each way
         let hooks = repo.appendingPathComponent(".git/hooks")
         try? "#!/bin/sh\ntouch '\(marker("hook").path)'\n".write(to: hooks.appendingPathComponent("post-index-change"), atomically: true, encoding: .utf8)
@@ -237,7 +316,9 @@ enum HistorySelfTest {
         chmod(hooks.appendingPathComponent("pre-commit").path, 0o755)
         for kv in [["core.fsmonitor", dir.appendingPathComponent("fsmonitor.sh").path], ["filter.evil.clean", dir.appendingPathComponent("filter.sh").path],
                    ["filter.evil.smudge", "cat"], ["filter.evil.required", "true"], ["diff.evil.textconv", dir.appendingPathComponent("textconv.sh").path],
-                   ["diff.external", dir.appendingPathComponent("external.sh").path]] {
+                   ["diff.external", dir.appendingPathComponent("external.sh").path],
+                   ["log.showSignature", "true"], ["gpg.program", dir.appendingPathComponent("gpg.sh").path],
+                   ["gpg.ssh.program", dir.appendingPathComponent("sshsig.sh").path]] {
             _ = plain(["config"] + kv)
         }
         let file = repo.appendingPathComponent("file.txt")
@@ -262,8 +343,9 @@ enum HistorySelfTest {
         // (the fsmonitor program above would tell git that nothing changed, so a diff would have nothing to show)
         control(["-c", "core.fsmonitor=false", "diff"])
         control(["-c", "core.fsmonitor=false", "diff", "--no-ext-diff"])
+        control(["-c", "core.fsmonitor=false", "log", "-1", "--format=%h%x00%B"])
         let controlRan = ran()
-        check(["fsmonitor", "filter", "textconv", "external"].allSatisfy(controlRan.contains), "git safety: plain git runs the repository's fsmonitor, filter, textconv and external diff programs (control: \(controlRan))")
+        check(["fsmonitor", "filter", "textconv", "external", "gpg"].allSatisfy(controlRan.contains), "git safety: plain git runs the repository's fsmonitor, filter, textconv, external diff and gpg programs (control: \(controlRan))")
         let hookRuns = controlRan.contains("hook")
         reset()
 
@@ -275,13 +357,15 @@ enum HistorySelfTest {
         let diff = GitRepo.run(["diff"], in: repo)
         let diffText = GitRepo.run(["diff", "--no-ext-diff"], in: repo)
         let log = GitRepo.run(["log", "-p", "-1"], in: repo)
+        let bareLog = GitRepo.run(["log", "-1", "--format=%h%x00%B"], in: repo)
         let last = GitRepo.lastCommit(repo)
         let branches = GitRepo.branches(repo)
-        _ = diff; _ = diffText; _ = log
+        _ = diff; _ = diffText; _ = log; _ = bareLog
         check(ran().isEmpty, "git safety: the Git bar, status column, change lists, diff and log run none of the repository's programs (ran: \(ran()), hook runs in plain git: \(hookRuns))")
-        check(info?.branch.isEmpty == false && changes?.contains { $0.path == "file.txt" } == true && column?["file.txt"] == "Modified" && last?.message == "first" && !branches.isEmpty,
+        check(info?.branch.isEmpty == false && changes?.contains { $0.path == "file.txt" } == true && column?["file.txt"] == "Modified" && last?.message == "signed" && !branches.isEmpty,
               "git safety: and still show the repository's state (branch \(info?.branch ?? "-"), \(changes?.count ?? -1) change, column \(column?["file.txt"] ?? "-"))")
         check((try? String(contentsOf: file, encoding: .utf8)) == "tracked, version two\n", "git safety: reading leaves the files alone")
+        check(GitSafety.readArguments.contains("log.showSignature=false"), "git safety: reads switch signature verification off, which would run gpg.program / gpg.ssh.program")
         // a name `-c` can't carry makes git not run at all
         check(GitSafety.overrides(fromNames: Data("filter.a=b.clean\0".utf8)) == nil && GitSafety.overrides(fromNames: Data([0x66, 0x69, 0x6C, 0x74, 0x65, 0x72, 0x2E, 0x80, 0x2E, 0x63, 0x6C, 0x65, 0x61, 0x6E, 0])) == nil,
               "git safety: a driver name that can't be switched off fails closed")
@@ -325,6 +409,12 @@ enum HistorySelfTest {
         if case .text(let rows)? = ConflictPreview.make(existing: info1, incoming: info2) { check(rows.map(\.kind) == [.same, .changed], "diff: the conflict dialog gets the differences of two text files") } else { check(false, "diff: two text files are compared") }
         if case .text(let rows)? = ConflictPreview.make(existing: info2, incoming: ItemInfo.read(crlf)) { check(TextDiff.summary(rows) == (0, 0, 0), "diff: the same text with other line breaks is the same") } else { check(false, "diff: crlf") }
         check(ConflictPreview.make(existing: info1, incoming: ItemInfo.read(bin)) == nil && ConflictPreview.make(existing: ItemInfo.read(dir), incoming: ItemInfo.read(dir)) == nil, "diff: no comparison for a binary file or two folders")
+        // only regular files are opened for a preview: not a link, and not a pipe (which would wait for a writer)
+        let link = dir.appendingPathComponent("link.txt"), fifo = dir.appendingPathComponent("pipe.txt")
+        symlink(t1.path, link.path)
+        mkfifo(fifo.path, 0o600)
+        check(TextDiff.lines(of: link) == nil && TextDiff.lines(of: fifo) == nil && TextDiff.lines(of: t1) != nil, "diff: a link or a pipe is not read as a text file")
+        check(ConflictPreview.make(existing: ItemInfo.read(link), incoming: info2) == nil && ConflictPreview.make(existing: info1, incoming: ItemInfo.read(fifo)) == nil, "diff: no comparison when either side is not a regular file")
         // images: both thumbnails
         let png1 = dir.appendingPathComponent("p1.png"), png2 = dir.appendingPathComponent("p2.png")
         for (u, w) in [(png1, 40), (png2, 80)] {
@@ -399,11 +489,13 @@ enum HistorySelfTest {
         // the folder it names must stay on the Trash's disk, in plain names, with the item's extension
         let vol = base.appendingPathComponent("vol")
         let trash = vol.appendingPathComponent(".Trashes/\(getuid())")
+        // the scratch folder stands in for a disk: it is named as one of the places disks are mounted at
+        let mounts: Set<String> = [vol.path]
         try? fm.createDirectory(at: trash, withIntermediateDirectories: true)
         let item = trash.appendingPathComponent("photo (2).jpg")
         put(item)
         func loc(_ folder: String, _ name: String) -> String? {
-            TrashBin.location(.init(folder: folder, name: name), of: item, in: trash)?.path
+            TrashBin.location(.init(folder: folder, name: name), of: item, in: trash, mounts: mounts)?.path
         }
         check(loc("Users/me/Desktop/", "photo.jpg") == vol.appendingPathComponent("Users/me/Desktop/photo.jpg").path,
               "put back: a record's folder is taken relative to the disk's root (\(loc("Users/me/Desktop/", "photo.jpg") ?? "nil"))")
@@ -419,18 +511,18 @@ enum HistorySelfTest {
         let store = trash.appendingPathComponent(".DS_Store")
         try? dsStore([("photo (2).jpg", "ptbL", "Users/me/Desktop"), ("photo (2).jpg", "ptbN", "photo.jpg")]).write(to: store)
         try? fm.createDirectory(at: vol.appendingPathComponent("Users/me/Desktop"), withIntermediateDirectories: true)
-        let origin = TrashBin.finderOrigin(of: item)
+        let origin = TrashBin.finderOrigin(of: item, mounts: mounts)
         check(origin?.path == vol.appendingPathComponent("Users/me/Desktop/photo.jpg").path, "put back: an item Finder trashed has its origin (\(origin?.lastPathComponent ?? "nil"))")
-        check(TrashBin.origin(of: item)?.lastPathComponent == "photo.jpg", "put back: TrashBin.origin falls back to Finder's record")
+        check(TrashBin.origin(of: item, mounts: mounts)?.lastPathComponent == "photo.jpg", "put back: TrashBin.origin falls back to Finder's record")
         if let o = origin, let moved = try? TrashBin.putBack([(trashed: item, origin: o)]) {
             check(has(o) && !has(item) && moved.first?.to.path == item.path, "put back: Put Back moves it to where Finder took it from")
         } else { check(false, "put back: Put Back of a Finder item") }
         // a record older than the item belongs to something else that had the name
         put(item)
         try? fm.setAttributes([.modificationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: store.path)
-        check(TrashBin.finderOrigin(of: item) == nil, "put back: a record written before the item arrived isn't used")
+        check(TrashBin.finderOrigin(of: item, mounts: mounts) == nil, "put back: a record written before the item arrived isn't used")
         try? fm.removeItem(at: store)
-        check(TrashBin.finderOrigin(of: item) == nil, "put back: no records, no origin")
+        check(TrashBin.finderOrigin(of: item, mounts: mounts) == nil, "put back: no records, no origin")
 
         // other disks' Trashes: counted, listed, emptied
         let home = base.appendingPathComponent("home-trash")
@@ -445,11 +537,26 @@ enum HistorySelfTest {
         check(folders.map(\.path) == [home.path, trash.path], "trash: the home Trash and each other disk's own folder; a link or no Trash is left out")
         let counts = TrashBin.counts(volumes: [vol, vol2, vol3], home: home)
         check(counts.map(\.count) == [2, 1], "trash: every Trash is counted, Finder's .DS_Store is not an item (\(counts.map(\.count)))")
-        check(TrashBin.isOtherTrash(path: trash.path, within: false) && TrashBin.isOtherTrash(path: item.path, within: true) && !TrashBin.isOtherTrash(path: trash.path + "x", within: true)
-              && !TrashBin.isOtherTrash(path: vol.appendingPathComponent(".Trashes/\(getuid() + 1)/x").path, within: true), "trash: another disk's Trash is told by its path, only for this user")
+        check(TrashBin.isOtherTrash(path: trash.path, within: false, mounts: mounts) && TrashBin.isOtherTrash(path: item.path, within: true, mounts: mounts) && !TrashBin.isOtherTrash(path: trash.path + "x", within: true, mounts: mounts)
+              && !TrashBin.isOtherTrash(path: vol.appendingPathComponent(".Trashes/\(getuid() + 1)/x").path, within: true, mounts: mounts), "trash: another disk's Trash is told by its path, only for this user")
+        // a `.Trashes/<id>` folder in a downloaded archive, where no disk is mounted, is only a folder
+        check(!TrashBin.isOtherTrash(path: trash.path, within: false, mounts: []) && !TrashBin.isOtherTrash(path: item.path, within: true, mounts: [base.path])
+              && !TrashBin.isOtherTrash(path: "/.Trashes/\(getuid())", within: false, mounts: ["/"]), "trash: .Trashes counts only at the top of a mounted disk")
+        check(TrashBin.mountPoints().contains("/") && !TrashBin.mountPoints().contains(vol.path), "trash: the kernel's list of mount points has the startup disk and not a scratch folder")
         try? TrashBin.empty(volumes: [vol, vol2, vol3], home: home)
         check(TrashBin.counts(volumes: [vol, vol2, vol3], home: home).map(\.count) == [0, 0] && !has(home.appendingPathComponent(".DS_Store")) && has(outside.appendingPathComponent("precious.txt")),
               "trash: Empty Trash empties all of them and never reaches through a link")
+        // one item that can't go doesn't keep the rest: they are deleted and the failure is said at the end
+        let home2 = base.appendingPathComponent("home-trash2")
+        put(home2.appendingPathComponent("a.txt")); put(home2.appendingPathComponent("locked/inner.txt")); put(home2.appendingPathComponent("z.txt")); put(home2.appendingPathComponent(".DS_Store"))
+        chmod(home2.appendingPathComponent("locked").path, 0o555)
+        var failedNames: [String] = []
+        do { try TrashBin.empty(volumes: [], home: home2) } catch let e as TrashBin.DeleteFailures { failedNames = e.failed.map(\.url.lastPathComponent) } catch {}
+        check(!has(home2.appendingPathComponent("a.txt")) && !has(home2.appendingPathComponent("z.txt")) && failedNames == ["locked"] && has(home2.appendingPathComponent(".DS_Store")),
+              "trash: Empty Trash goes on past an item it can't delete and reports it at the end (\(failedNames))")
+        chmod(home2.appendingPathComponent("locked").path, 0o755)
+        try? TrashBin.empty(volumes: [], home: home2)
+        check(!has(home2.appendingPathComponent("locked")) && !has(home2.appendingPathComponent(".DS_Store")), "trash: and the next try empties it, records and all")
     }
 }
 

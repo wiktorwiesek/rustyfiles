@@ -50,6 +50,7 @@ enum FileOp: Sendable {
             var back: [(from: URL, to: URL)] = []
             for u in urls where fm.fileExists(atPath: u.path) {
                 var out: NSURL?
+                TrashBin.willTrash(u)
                 try fm.trashItem(at: u, resultingItemURL: &out)
                 if let t = out as URL? { back.append((from: t, to: u)) }
             }
@@ -468,6 +469,7 @@ final class Transfer: @unchecked Sendable {
             let old = target
             guard try attempt(old, {
                 var out: NSURL?
+                TrashBin.willTrash(old)
                 try fm.trashItem(at: old, resultingItemURL: &out)
                 trashed = out as URL?
             }) else {
