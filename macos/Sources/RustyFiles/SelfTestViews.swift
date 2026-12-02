@@ -208,6 +208,12 @@ enum ViewsSelfTest {
         check(order() == down, "Tags sort: clicking again reverses it (\(order()))")
         list.sort(by: .name, ascending: true)
         check(order() == ["folder1", "a.txt", "b.txt", "c.txt", "d.txt", "e.txt"], "Tags sort: back to the name order")
+        // the tag dots: the tagged files' tags are read; untagged ones (no extended attribute at all) are passed over
+        if AppSettings.tagDots {
+            spin(5) { list.tagNames(of: "d.txt") == ["Beta", "Alpha"] }
+            check(list.tagNames(of: "b.txt") == ["Zeta"] && list.tagNames(of: "d.txt") == ["Beta", "Alpha"] && list.tagNames(of: "a.txt").isEmpty,
+                  "Tag dots: the tags of the tagged files are read, the untagged ones have none (\(list.tagNames(of: "b.txt")), \(list.tagNames(of: "d.txt")))")
+        }
         // a row order that is not a permutation is ignored
         folder.reorder(rows: [0, 0, 1])
         folder.reorder(rows: [0, 1, 2, 3, 4, 99])

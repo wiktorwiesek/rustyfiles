@@ -38,8 +38,10 @@ enum CloudStatus: Equatable, Sendable {
     static func read(_ url: URL) -> CloudStatus? {
         var info = stat()
         guard lstat(url.path, &info) == 0, [S_IFREG, S_IFDIR].contains(info.st_mode & S_IFMT) else { return nil }
-        // a fresh URL: resource values are kept per URL object, and these change while one watches
-        guard let values = try? URL(fileURLWithPath: url.path).resourceValues(forKeys: keys) else { return nil }
+        // a fresh URL: resource values are kept per URL object, and these change while one watches (told whether it is a
+        // folder: otherwise making it looks at the disk once more)
+        let isDir = info.st_mode & S_IFMT == S_IFDIR
+        guard let values = try? URL(fileURLWithPath: url.path, isDirectory: isDir).resourceValues(forKeys: keys) else { return nil }
         guard values.isUbiquitousItem == true else {
             return isProviderFolder(url) ? provider(flags: info.st_flags) : nil
         }
@@ -67,7 +69,9 @@ enum CloudStatus: Equatable, Sendable {
         guard isCloudFolder(folder) else { return [:] }
         var out: [String: CloudStatus] = [:]
         for n in names.prefix(20_000) {
-            if let s = read(folder.appendingPathComponent(n)) { out[n] = s }
+            autoreleasepool {
+                if let s = read(folder.appendingPathComponent(n, isDirectory: false)) { out[n] = s }
+            }
         }
         return out
     }

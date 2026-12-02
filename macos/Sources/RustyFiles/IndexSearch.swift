@@ -178,7 +178,6 @@ final class ChipsView: FlippedView {
 /// understood, and the number found. ↓ and ↑ pick a result (Enter opens it); Enter with none picked searches as before.
 @MainActor
 final class SearchDropdown: NSObject, NSTableViewDataSource, NSTableViewDelegate {
-    private let panel: NSPanel
     private let chips = ChipsView()
     private let table = NSTableView()
     private let scroll = NSScrollView()
@@ -196,14 +195,7 @@ final class SearchDropdown: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private var trailing: String?
 
     override init() {
-        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 600, height: 100), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         super.init()
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.becomesKeyOnlyIfNeeded = true
-        let root = DropdownBackground()
-        panel.contentView = root
         let col = NSTableColumn(identifier: .init("c"))
         table.addTableColumn(col)
         table.headerView = nil
@@ -219,11 +211,27 @@ final class SearchDropdown: NSObject, NSTableViewDataSource, NSTableViewDelegate
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
-        [chips, scroll, foot].forEach(root.addSubview)
         foot.chips = []
     }
 
-    var isShown: Bool { panel.isVisible }
+    /// The panel, made the first time results are shown: each window has two of these, and making their panels with the
+    /// window held its first appearance back (about 7 ms each).
+    private var madePanel: NSPanel?
+    private var panel: NSPanel {
+        if let madePanel { return madePanel }
+        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 600, height: 100), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.becomesKeyOnlyIfNeeded = true
+        let root = DropdownBackground()
+        p.contentView = root
+        [chips, scroll, foot].forEach(root.addSubview)
+        madePanel = p
+        return p
+    }
+
+    var isShown: Bool { madePanel?.isVisible ?? false }
     var hasResults: Bool { isShown && !hits.isEmpty }
 
     /// Shows the panel under `anchor` (screen coordinates), over `window`.
@@ -236,7 +244,7 @@ final class SearchDropdown: NSObject, NSTableViewDataSource, NSTableViewDelegate
     }
 
     func close() {
-        guard panel.isVisible || panel.parent != nil else { return }
+        guard let panel = madePanel, panel.isVisible || panel.parent != nil else { return }
         panel.parent?.removeChildWindow(panel)
         panel.orderOut(nil)
         hits = []

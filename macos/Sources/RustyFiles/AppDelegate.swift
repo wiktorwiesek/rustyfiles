@@ -11,6 +11,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var home: URL { BrowserTab.homeURL }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // (read once: each read of the environment makes a new dictionary, and launch asks it some fifty times)
+        let environment = ProcessInfo.processInfo.environment
         setShowSystemFiles(show: AppSettings.showSystemFiles)
         Updater.start()
         GlobalHotKey.apply()
@@ -24,22 +26,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                        hour: String(localized: "{n} h ago"), day: String(localized: "{n} d ago"))
         AppSettings.apply()
         // RF_NOFERRY (development): a second copy of the app must not join the network as this Mac
-        if ProcessInfo.processInfo.environment["RF_NOFERRY"] == nil { FerryService.shared.startIfEnabled() }
+        if environment["RF_NOFERRY"] == nil { FerryService.shared.startIfEnabled() }
         // RF_SELFTEST (development): copies, moves, undoes and redoes in a scratch folder, prints, quits
-        if ProcessInfo.processInfo.environment["RF_SELFTEST"] != nil { return SelfTest.run() }
+        if environment["RF_SELFTEST"] != nil { return SelfTest.run() }
         // RF_PREVIEW_BENCH=csv=<file>;sqlite=<file> (development): times and memory of the big-file previews, prints, quits
-        if let spec = ProcessInfo.processInfo.environment["RF_PREVIEW_BENCH"] { return PreviewBench.run(spec) }
+        if let spec = environment["RF_PREVIEW_BENCH"] { return PreviewBench.run(spec) }
         // RF_DEMO_FAVORITES=<folder> (development): the favorites become a demo set made in that folder
         // (groups, colours, one folder this Mac doesn't have); RF_DEMO_COLOUR colours the sidebar's icons
-        if let dir = ProcessInfo.processInfo.environment["RF_DEMO_FAVORITES"] { FavoritesStore.shared.demo(in: URL(fileURLWithPath: dir)) }
-        if ProcessInfo.processInfo.environment["RF_DEMO_COLOUR"] != nil { UserDefaults.standard.set(true, forKey: "sidebarColorIcons") }
+        if let dir = environment["RF_DEMO_FAVORITES"] { FavoritesStore.shared.demo(in: URL(fileURLWithPath: dir)) }
+        if environment["RF_DEMO_COLOUR"] != nil { UserDefaults.standard.set(true, forKey: "sidebarColorIcons") }
         // RF_DEMO_SESSION=<name> (development): the first window's tabs, panes and layout saved as that session
-        if let name = ProcessInfo.processInfo.environment["RF_DEMO_SESSION"] {
+        if let name = environment["RF_DEMO_SESSION"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in self?.controllers.first?.storeSession(named: name) }
         }
         // RF_DEMO_OPEN_SESSION=<name>[:<n>] (development): that saved session opened in a new window, then n
         // times the next tab
-        if let spec = ProcessInfo.processInfo.environment["RF_DEMO_OPEN_SESSION"] {
+        if let spec = environment["RF_DEMO_OPEN_SESSION"] {
             let parts = spec.split(separator: ":").map(String.init)
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 guard let c = self?.controllers.first, let s = NamedSessions.all.first(where: { $0.name == parts[0] }) else { return }
@@ -50,55 +52,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         // RF_DEMO_SIDEBAR_MENU=favorite|group|header|session (development): that sidebar menu opens by itself
-        if let which = ProcessInfo.processInfo.environment["RF_DEMO_SIDEBAR_MENU"] {
+        if let which = environment["RF_DEMO_SIDEBAR_MENU"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.controllers.first?.demoSidebarMenu(which) }
         }
         // RF_DEMO_MENU=item|background (development): the list's menu opens by itself, to be looked at
         // RF_DEMO_PREVIEW=row (development): the preview pane open on that row, not remembered
-        if let row = ProcessInfo.processInfo.environment["RF_DEMO_PREVIEW"].flatMap(Int.init) {
+        if let row = environment["RF_DEMO_PREVIEW"].flatMap(Int.init) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.controllers.first?.demoPreview(row: row) }
         }
         // RF_DEMO_RICH=sort=2;find=x;choose=1;select=0:1-1:2;source;glyphs;chapter=1;page=2 (development): presses things in the
         // rich preview of the pane (after RF_DEMO_PREVIEW) or of Space's panel (after RF_DEMO_QUICKLOOK), 4 seconds in
-        if let spec = ProcessInfo.processInfo.environment["RF_DEMO_RICH"] {
+        if let spec = environment["RF_DEMO_RICH"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.controllers.first?.demoRich(spec) }
         }
         // RF_DEMO_QUICKLOOK=1 or 1,3 (development): those rows selected and Space's panel open on them
-        if let rows = ProcessInfo.processInfo.environment["RF_DEMO_QUICKLOOK"] {
+        if let rows = environment["RF_DEMO_QUICKLOOK"] {
             let list = rows.split(separator: ",").compactMap { Int($0) }
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.controllers.first?.demoQuickLook(rows: list) }
         }
         // RF_DEMO_THEN=row (development): 5 seconds in, that row is selected (the pane is already open by then)
-        if let row = ProcessInfo.processInfo.environment["RF_DEMO_THEN"].flatMap(Int.init) {
+        if let row = environment["RF_DEMO_THEN"].flatMap(Int.init) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.controllers.first?.demoSelect(rows: [row]) }
         }
         // RF_DEMO_EDIT=row (development): the preview pane open on that row, and its text file in the editor;
         // RF_DEMO_COMMENT=text also writes that Finder comment on the row's item first
-        if let row = ProcessInfo.processInfo.environment["RF_DEMO_EDIT"].flatMap(Int.init) {
+        if let row = environment["RF_DEMO_EDIT"].flatMap(Int.init) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.controllers.first?.demoEdit(row: row) }
         }
         // RF_DEMO_PROPS=path[:page] (development): a Properties window on that path
-        if let spec = ProcessInfo.processInfo.environment["RF_DEMO_PROPS"] {
+        if let spec = environment["RF_DEMO_PROPS"] {
             let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                 PropertiesWindow.show([URL(fileURLWithPath: parts[0])], page: parts.count > 1 ? Int(parts[1]) ?? 0 : 0)
             }
         }
         // (RF_DEMO_MENU=pair: two items selected, for the Compare entry; =tools: the Tools menu of the menu bar)
-        if let which = ProcessInfo.processInfo.environment["RF_DEMO_MENU"] {
+        if let which = environment["RF_DEMO_MENU"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
                 if which == "tools" { return self?.controllers.first?.demoToolsMenu() ?? () }
                 self?.controllers.first?.demoMenu(item: which == "item" || which == "pair", rows: which == "pair" ? 2 : 1)
             }
         }
         // RF_DEMO_COMMIT=<message> (development): the Commit sheet over the first window, which is in a Git repository
-        if let message = ProcessInfo.processInfo.environment["RF_DEMO_COMMIT"] {
+        if let message = environment["RF_DEMO_COMMIT"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.controllers.first?.list.showCommitSheet(message: message) }
         }
         // RF_DEMO_TOOLS=1|run|output (development): the example command-line tools added if there are none;
         // run: the first one runs on the first two items of the folder and the Status Center opens;
         // output: the same, with the output window
-        if let mode = ProcessInfo.processInfo.environment["RF_DEMO_TOOLS"] {
+        if let mode = environment["RF_DEMO_TOOLS"] {
             if ToolStore.tools.isEmpty { ToolStore.tools = ToolEditor.examples }
             if mode == "run" || mode == "output" {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
@@ -113,7 +115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // RF_DEMO_QSELECT=<text>[|select|add|deselect][;<text>|…] (development): Quick Select open with that text
         // typed; with an action it is applied too, and the next step follows
-        if let spec = ProcessInfo.processInfo.environment["RF_DEMO_QSELECT"] {
+        if let spec = environment["RF_DEMO_QSELECT"] {
             let steps = spec.split(separator: ";").map { $0.split(separator: "|", omittingEmptySubsequences: false).map(String.init) }
             for (i, step) in steps.enumerated() {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.8 + Double(i) * 0.8) { [weak self] in
@@ -125,23 +127,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         // RF_DEMO_SEARCH_MENU (development): the search field open with its options menu
-        if ProcessInfo.processInfo.environment["RF_DEMO_SEARCH_MENU"] != nil {
+        if environment["RF_DEMO_SEARCH_MENU"] != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in self?.controllers.first?.demoSearchMenu() }
         }
         // RF_DEMO_LAYOUT (development): the Layout flyout open
-        if ProcessInfo.processInfo.environment["RF_DEMO_LAYOUT"] != nil {
+        if environment["RF_DEMO_LAYOUT"] != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 guard let list = self?.controllers.first?.list else { return }
                 LayoutFlyout.show(from: list.commandBar.view, list: list)
             }
         }
         // RF_DEMO_SHORTCUTS=<text> (development): the Keyboard Shortcuts window, with that typed into its search field ("-": nothing)
-        if let text = ProcessInfo.processInfo.environment["RF_DEMO_SHORTCUTS"] {
+        if let text = environment["RF_DEMO_SHORTCUTS"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { ShortcutsWindow.demo(text == "-" ? "" : text) }
         }
         // RF_DEMO_CLIPBOARD=<count>[,cut] (development): the status bars say that many files are on the clipboard
         // (the real clipboard is left alone)
-        if let spec = ProcessInfo.processInfo.environment["RF_DEMO_CLIPBOARD"] {
+        if let spec = environment["RF_DEMO_CLIPBOARD"] {
             let parts = spec.split(separator: ",").map(String.init)
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                 ClipboardMonitor.shared.demo(ClipboardInfo(count: Int(parts[0]) ?? 3, isCut: parts.contains("cut")))
@@ -149,7 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // RF_DEMO_CLOUD=<name>:<cloud|down|up>[,…] (development): those items of the first window's folder carry a cloud
         // badge (nothing is read from or written to any cloud)
-        if let spec = ProcessInfo.processInfo.environment["RF_DEMO_CLOUD"] {
+        if let spec = environment["RF_DEMO_CLOUD"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 var states: [String: CloudStatus] = [:]
                 for pair in spec.split(separator: ",") {
@@ -162,7 +164,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // RF_DEMO_HD=<link> (development): installs the first add-on of RF_ADDONS_MANIFEST, downloads
         // the link into RF_DEMO_HD_DIR with HyperDownload, prints how it ended and quits
-        if let link = ProcessInfo.processInfo.environment["RF_DEMO_HD"], let dir = ProcessInfo.processInfo.environment["RF_DEMO_HD_DIR"] {
+        if let link = environment["RF_DEMO_HD"], let dir = environment["RF_DEMO_HD_DIR"] {
             Task.detached {
                 do {
                     let info = try Addons.list()[0]
@@ -182,14 +184,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         // RF_DEMO_FOLD=all|<group title> (development): every group folded, or that one
-        if let fold = ProcessInfo.processInfo.environment["RF_DEMO_FOLD"] {
+        if let fold = environment["RF_DEMO_FOLD"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 guard let list = self?.controllers.first?.list else { return }
                 if fold == "all" { list.toggleAllGroups() } else { list.toggleGroup(fold) }
             }
         }
         // RF_DEMO_GO=<path> (development): the list scrolled to its end, then that place opened
-        if let go = ProcessInfo.processInfo.environment["RF_DEMO_GO"] {
+        if let go = environment["RF_DEMO_GO"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 guard let c = self?.controllers.first else { return }
                 let rows = c.list.table.numberOfRows
@@ -199,21 +201,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // RF_DEMO_DUAL=[vertical][,sync][,other=<folder>][,into=<name>] (development): the window in dual pane (with
         // the panes one above the other, Sync Browsing on and the left pane going into a folder; see demoDual)
-        if let spec = ProcessInfo.processInfo.environment["RF_DEMO_DUAL"] {
+        if let spec = environment["RF_DEMO_DUAL"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in self?.controllers.first?.demoDual(spec) }
         }
         // RF_DEMO_SELECT=1,3 (development): those rows of the list selected
-        if let rows = ProcessInfo.processInfo.environment["RF_DEMO_SELECT"] {
+        if let rows = environment["RF_DEMO_SELECT"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 self?.controllers.first?.demoSelect(rows: rows.split(separator: ",").compactMap { Int($0) })
             }
         }
         // RF_DEMO_VOLUMES (development): the pop-up of the icon at the start of the path, open
-        if ProcessInfo.processInfo.environment["RF_DEMO_VOLUMES"] != nil {
+        if environment["RF_DEMO_VOLUMES"] != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.controllers.first?.demoVolumes() }
         }
         // RF_DEMO_THEME=<theme name>[:dark|:light] (development): the windows in that predefined theme, not remembered
-        if let spec = ProcessInfo.processInfo.environment["RF_DEMO_THEME"] {
+        if let spec = environment["RF_DEMO_THEME"] {
             let parts = spec.split(separator: ":").map(String.init)
             if let entry = ThemeStore.builtins().first(where: { $0.name == parts[0] }) {
                 ThemeStore.previewLook = parts.count > 1 ? parts[1] == "dark" : nil
@@ -221,22 +223,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         // RF_DEMO_THEME_EDITOR=new|<theme name>[:dark|:light] (development): the theme editor, open
-        if let spec = ProcessInfo.processInfo.environment["RF_DEMO_THEME_EDITOR"] {
+        if let spec = environment["RF_DEMO_THEME_EDITOR"] {
             let parts = spec.split(separator: ":").map(String.init)
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                 ThemeEditor.show(ThemeStore.all().first { $0.name == parts[0] })
             }
             // RF_DEMO_THEME_SAVE=<name>,<#accent> (development): then the editor saves the theme under that name
-            if let save = ProcessInfo.processInfo.environment["RF_DEMO_THEME_SAVE"]?.split(separator: ",").map(String.init), save.count == 2 {
+            if let save = environment["RF_DEMO_THEME_SAVE"]?.split(separator: ",").map(String.init), save.count == 2 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { ThemeEditor.demoSave(name: save[0], accent: save[1]) }
             }
         }
         // RF_DEMO_SHELF (development): the shelf pane open
-        if ProcessInfo.processInfo.environment["RF_DEMO_SHELF"] != nil {
+        if environment["RF_DEMO_SHELF"] != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.controllers.first?.toggleShelf(nil) }
         }
         // RF_DEMO_BULK=folder (development): bulk rename for the files in that folder
-        if let dir = ProcessInfo.processInfo.environment["RF_DEMO_BULK"] {
+        if let dir = environment["RF_DEMO_BULK"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 let urls = ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []).sorted().map { URL(fileURLWithPath: dir).appendingPathComponent($0) }
                 BulkRenameSheet.show(urls, over: self?.controllers.first?.window) { _ in }
@@ -245,8 +247,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // RF_DEMO_APPDELETER=<path to .app> (development): the App Deleter sheet for that app, over the first
         // window; RF_DEMO_APPDELETER_LIBRARY=<folder> looks in that folder as ~/Library (and its "System" folder as
         // /Library), RF_DEMO_APPDELETER_TEAM=<id> stands in for the app's team. Nothing is moved unless the sheet is used
-        if let app = ProcessInfo.processInfo.environment["RF_DEMO_APPDELETER"] {
-            let env = ProcessInfo.processInfo.environment
+        if let app = environment["RF_DEMO_APPDELETER"] {
+            let env = environment
             let roots = env["RF_DEMO_APPDELETER_LIBRARY"].map {
                 AppFinder.Roots(user: URL(fileURLWithPath: $0), system: URL(fileURLWithPath: $0).appendingPathComponent("System"))
             } ?? .real
@@ -258,7 +260,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // folder with several rules filled in (a replacement, a case, a date taken, a sequence
         // number, text); with ":conflict" rules that make two names the same, a name with a
         // forbidden character and a metadata field the files do not have
-        if var dir = ProcessInfo.processInfo.environment["RF_DEMO_RENAME"] {
+        if var dir = environment["RF_DEMO_RENAME"] {
             let conflict = dir.hasSuffix(":conflict")
             if conflict { dir.removeLast(":conflict".count) }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
@@ -295,9 +297,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // RF_INDEX_ROOTS=<folder>[:<folder>…] and RF_INDEX_DIR=<folder> (development): the file-name index scans those folders and
         // keeps itself there, and starts at launch; the index otherwise starts at first use
-        if ProcessInfo.processInfo.environment["RF_INDEX_ROOTS"] != nil { IndexService.shared.start() } else { IndexService.shared.startIfBuilt() }
+        if environment["RF_INDEX_ROOTS"] != nil { IndexService.shared.start() } else { IndexService.shared.startIfBuilt() }
         // RF_DEMO_SAVED=<name>|<text>|<folder>[;…] (development): these searches are the saved searches of the sidebar
-        if let spec = ProcessInfo.processInfo.environment["RF_DEMO_SAVED"] {
+        if let spec = environment["RF_DEMO_SAVED"] {
             SavedSearches.all = []
             for item in spec.split(separator: ";") {
                 let p = item.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
@@ -309,19 +311,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // RF_DEMO_INDEX_TYPE=<text>[|pick] (development): the search field typed into, with the index's results under it
         // (one picked with |pick); RF_DEMO_INDEX_PATH=<text>: the address bar typed into, with the folders offered for it
-        if let spec = ProcessInfo.processInfo.environment["RF_DEMO_INDEX_TYPE"] {
+        if let spec = environment["RF_DEMO_INDEX_TYPE"] {
             let parts = spec.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.controllers.first?.demoIndexType(parts[0], pick: parts.count > 1) }
         }
-        if let text = ProcessInfo.processInfo.environment["RF_DEMO_INDEX_PATH"] {
+        if let text = environment["RF_DEMO_INDEX_PATH"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.controllers.first?.demoIndexPath(text) }
         }
         // RF_DEMO_DUPES=1 (development): the second copy of the first group is the one that stays
-        if ProcessInfo.processInfo.environment["RF_DEMO_DUPES"] != nil {
+        if environment["RF_DEMO_DUPES"] != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.controllers.first?.list.demoDuplicates() }
         }
         // RF_DEMO_PALETTE=all|folders|tabs[:query] (development): the command palette, typed into
-        if let spec = ProcessInfo.processInfo.environment["RF_DEMO_PALETTE"] {
+        if let spec = environment["RF_DEMO_PALETTE"] {
             let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 guard let c = self?.controllers.first else { return }
@@ -329,7 +331,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if parts.count > 1 { CommandPalette.demoType(parts[1]) }
             }
         }
-        if ProcessInfo.processInfo.environment["RF_DEMO_STATUS"] != nil {
+        if environment["RF_DEMO_STATUS"] != nil {
             StatusCenter.demo()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 self?.controllers.first?.toggleStatusCenter()
@@ -337,7 +339,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // RF_DEMO_CONFLICT=file|folder, RF_DEMO_ERROR, RF_DEMO_QUEUE, RF_DEMO_LOG (development): a real transfer on
         // scratch files whose question, queue or Log window is there to be looked at (TransferDemo)
-        let demo = ProcessInfo.processInfo.environment
+        let demo = environment
         if let which = demo["RF_DEMO_CONFLICT"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { TransferDemo.conflict(which) }
         }
@@ -359,17 +361,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = MainMenu.make()
         DefaultFileManager.listenForReveal()
         // Settings › File organizer: automatic rules watch their folders
-        if ProcessInfo.processInfo.environment["RF_NOFERRY"] == nil { Organizer.watch() }
+        if environment["RF_NOFERRY"] == nil { Organizer.watch() }
         if controllers.isEmpty {
             // RF_START (development): a folder to open, or a file to open its folder with it selected
-            let env = ProcessInfo.processInfo.environment["RF_START"]
+            let env = environment["RF_START"]
             if let env, env.hasPrefix("settings") {
                 let wc = openWindow(at: home)
                 wc.openSettings(nil)
                 let page = env.split(separator: ":").dropFirst().first.map(String.init) ?? ""
                 if let p = SettingsPage.allCases.first(where: { "\($0)" == page }) { wc.showSettingsPage(p) }
                 // RF_DEMO_SETTINGS_SEARCH=<text> (development): typed into the settings search
-                if let q = ProcessInfo.processInfo.environment["RF_DEMO_SETTINGS_SEARCH"] { wc.list.demoSettingsSearch(q) }
+                if let q = environment["RF_DEMO_SETTINGS_SEARCH"] { wc.list.demoSettingsSearch(q) }
             } else if let env, ["recents", "large", "duplicates"].contains(env) {
                 // RF_START=recents|large|duplicates: the index's lists
                 openWindow(at: env == "recents" ? BrowserTab.recentsURL : env == "large" ? BrowserTab.largeURL : BrowserTab.duplicatesURL)
@@ -381,7 +383,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let parts = env.split(separator: ":", maxSplits: 2).map(String.init)
                 // RF_DEMO_SEARCH_OPTS=spotlight,content|both,flat,kind=image,ext=pdf,tag=Red (development): the search's options
                 var options = SearchOptions()
-                for item in (ProcessInfo.processInfo.environment["RF_DEMO_SEARCH_OPTS"] ?? "").split(separator: ",") {
+                for item in (environment["RF_DEMO_SEARCH_OPTS"] ?? "").split(separator: ",") {
                     let kv = item.split(separator: "=", maxSplits: 1).map(String.init)
                     switch kv[0] {
                     case "spotlight": options.engine = .spotlight
@@ -406,7 +408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MacDevDemo.schedule(self)
         DemoShot.schedule()
         DemoShot.scheduleInProcess()
-        if let path = ProcessInfo.processInfo.environment["RF_SNAPSHOT"] {
+        if let path = environment["RF_SNAPSHOT"] {
             snapshotAndQuit(to: path)
         }
     }

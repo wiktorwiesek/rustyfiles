@@ -241,7 +241,16 @@ final class Filmstrip: FlippedView {
 /// around it. Arrow keys step through the list while the panel stays open; Space or Esc closes it.
 @MainActor
 final class QuickLookPanel: NSPanel {
-    static let shared = QuickLookPanel()
+    static var shared: QuickLookPanel {
+        if let made { return made }
+        let p = QuickLookPanel()
+        made = p
+        return p
+    }
+    private static var made: QuickLookPanel?
+    /// The panel while it is on screen, without making it (the list asks on every change of selection, and making it
+    /// at launch held the first listing back by a few milliseconds).
+    static var visible: QuickLookPanel? { made?.isVisible == true ? made : nil }
 
     weak var owner: QuickLookOwner?
     let stage = QuickLookStage()

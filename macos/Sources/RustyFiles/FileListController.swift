@@ -61,8 +61,6 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     let tiles = TileCollectionView()
     private let tileLayout = NSCollectionViewFlowLayout()
     private let tileScroll = SwipeScrollView()
-    /// Gallery: the big picture of the selected item, above the strip (which is `tiles` in one row).
-    let galleryPreview = GalleryPreview()
     private(set) var viewMode: ViewMode = AppSettings.defaultView
     /// The Settings page, shown in the card in place of the folder.
     private var settingsView: SettingsView?
@@ -104,6 +102,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     /// Tag names by item (for the colour dots and the Tags sort), and the cloud state of the items that have one.
     private var tagNamesByName: [String: [String]] = [:]
     private(set) var cloudByName: [String: CloudStatus] = [:]
+    /// The tags read for an item of the folder shown (the self-test's).
+    func tagNames(of name: String) -> [String] { tagNamesByName[name] ?? [] }
     /// The folder the tag / cloud / property maps were read for, the reading that counts, and the cloud poll that counts.
     private var columnDataDir: URL?
     private let columnGeneration = ColumnGeneration()
@@ -277,9 +277,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         message.isHidden = true
         if card.subviews.contains(privacyButton) { privacyButton.isHidden = true }
 
-        [commandBar, header, scroll, tileScroll, galleryPreview, status, message, previewPane, previewHandle, shelfPane].forEach(card.addSubview)
-        galleryPreview.isHidden = true
-        galleryPreview.onOpen = { [weak self] in self?.openSelected() }
+        [commandBar, header, scroll, tileScroll, status, message, previewHandle, shelfPane].forEach(card.addSubview)
         for col in millerLeft + [millerNext] {
             col.isHidden = true
             col.icon = { [weak self] item, path in self?.display.icon(item, path: path) ?? NSImage() }
@@ -295,7 +293,6 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             guard let self else { return }
             self.gitMenu(info).popUp(positioning: nil, at: NSPoint(x: rect.minX, y: rect.minY - 4), in: view)
         }
-        previewPane.onStay = { [weak self] u in self?.reselect(u) }
         NotificationCenter.default.addObserver(self, selector: #selector(commentChanged(_:)), name: FinderComment.didChange, object: nil)
         previewHandle.currentWidth = { [weak self] in self?.previewWidth ?? PreviewPane.defaultWidth }
         previewHandle.onDrag = { [weak self] w in
@@ -331,7 +328,30 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
 
     // MARK: preview pane
 
-    let previewPane = PreviewPane()
+    /// The pane, made the first time it is shown: a window has two lists, and making a pane for each held its first
+    /// appearance back (about 7 ms each) though most of them are never opened.
+    private(set) var madePreviewPane: PreviewPane?
+    var previewPane: PreviewPane {
+        if let madePreviewPane { return madePreviewPane }
+        let p = PreviewPane()
+        p.onStay = { [weak self] u in self?.reselect(u) }
+        p.isHidden = true
+        card.addSubview(p, positioned: .below, relativeTo: previewHandle)
+        madePreviewPane = p
+        return p
+    }
+    /// Gallery: the big picture of the selected item, above the strip (which is `tiles` in one row); made the first time
+    /// the view is used.
+    private(set) var madeGalleryPreview: GalleryPreview?
+    var galleryPreview: GalleryPreview {
+        if let madeGalleryPreview { return madeGalleryPreview }
+        let g = GalleryPreview()
+        g.isHidden = true
+        g.onOpen = { [weak self] in self?.openSelected() }
+        card.addSubview(g, positioned: .above, relativeTo: tileScroll)
+        madeGalleryPreview = g
+        return g
+    }
     /// Columns: the two parents at the left (farthest first) and the selected folder's column.
     let millerLeft = [MillerColumn(), MillerColumn()]
     let millerNext = MillerColumn()
@@ -434,9 +454,15 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
 
     /// The pane shows the focused item: the last one clicked, else the first selected.
     func updatePreview() {
-        // what the project card is for when nothing is selected
-        previewPane.contextFolder = archive == nil && folder != nil ? url : nil
-        guard previewShown, archive == nil, folder != nil else { return previewPane.show(nil) }
+        // what the project card is for when nothing is selected (none while the pane is closed: finding out reads the
+        // whole folder, which for a big one ran beside its listing; opening the pane comes back here)
+        guard previewShown, archive == nil, folder != nil else {
+            let pane = previewShown ? previewPane : madePreviewPane
+            pane?.contextFolder = nil
+            pane?.show(nil)
+            return
+        }
+        previewPane.contextFolder = url
         let row = viewMode == .details && selectedRows.contains(table.selectedRow) ? table.selectedRow : selectedRows.first
         guard let row, let p = folder?.childPath(row: UInt32(row)) else { return previewPane.show(nil) }
         previewPane.show(URL(fileURLWithPath: p))
@@ -456,9 +482,10 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         let ph = min(max(b.height * 0.38, 160), b.height - barH - 160)
         let pw = previewShown ? (bottom ? b.width : min(previewWidth, max(card.bounds.width - 320, 0))) : 0
         let paneShown = previewShown && (bottom ? ph >= 120 : pw >= PreviewPane.minWidth) && !pageShown
-        previewPane.isHidden = !paneShown
+        let pane = paneShown ? previewPane : madePreviewPane
+        pane?.isHidden = !paneShown
         previewHandle.isHidden = !paneShown || bottom
-        previewPane.atBottom = bottom
+        pane?.atBottom = bottom
         if paneShown && !bottom {
             previewPane.frame = NSRect(x: b.width - pw, y: barH, width: pw, height: b.height - barH)
             previewHandle.frame = NSRect(x: b.width - pw - 3, y: barH, width: 6, height: b.height - barH)
@@ -502,7 +529,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         tileScroll.frame = NSRect(x: 0, y: barH, width: b.width, height: b.height - statusH - barH)
         // Gallery: the strip of thumbnails along the bottom, the big picture above it
         let galleryShown = viewMode == .gallery && !pageShown
-        galleryPreview.isHidden = !galleryShown
+        (galleryShown ? galleryPreview : madeGalleryPreview)?.isHidden = !galleryShown
         tileScroll.hasVerticalScroller = !galleryShown && AppSettings.showScrollBars
         if galleryShown {
             let area = b.height - statusH - barH
@@ -672,7 +699,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     private func updateGallery() {
         guard viewMode == .gallery, archive == nil, let folder,
             let row = selectedRows.first, let item = folder.item(row: UInt32(row)), let path = folder.childPath(row: UInt32(row))
-        else { return galleryPreview.show(nil) }
+        else { return (viewMode == .gallery ? galleryPreview : madeGalleryPreview)?.show(nil) ?? () }
         var facts = [display.kind(item)]
         if !item.isDir { facts.append(display.size(item)) }
         facts.append(display.date(item.modifiedMs))
@@ -876,7 +903,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     /// shelf go at once, not at the next layout (issue 439: the preview pane's text and edge
     /// showed through Settings).
     private func hideSidePanes() {
-        [previewPane, previewHandle, shelfPane].forEach { $0.isHidden = true }
+        madePreviewPane?.isHidden = true
+        [previewHandle, shelfPane].forEach { $0.isHidden = true }
         card.needsLayout = true
     }
 
@@ -1028,7 +1056,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         case "showScrollBars":
             applyScrollBars()
         case "previewDetails":
-            previewPane.needsLayout = true
+            madePreviewPane?.needsLayout = true
         case "showCommandBar", "showStatusBar", "previewPosition", "toolbarHidden", "toolbarAdded":
             commandBar.needsLayout = true
             card.needsLayout = true
@@ -2515,15 +2543,15 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
 
     private func refreshQuickLook() {
         // inside an archive the rows' paths are not files: the app's panel hands over to Apple's, which unpacks the members
-        if archive != nil, QuickLookPanel.shared.isVisible, QuickLookPanel.shared.owner === self {
-            QuickLookPanel.shared.closePanel()
+        if archive != nil, let panel = QuickLookPanel.visible, panel.owner === self {
+            panel.closePanel()
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.archive != nil, let panel = QLPreviewPanel.shared() else { return }
                 panel.makeKeyAndOrderFront(nil)
             }
             return
         }
-        if QuickLookPanel.shared.isVisible, QuickLookPanel.shared.owner === self { QuickLookPanel.shared.refresh() }
+        if let panel = QuickLookPanel.visible, panel.owner === self { panel.refresh() }
         if let archive {
             previewURLs = []
             guard QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.isVisible, panel.dataSource === self
@@ -3180,12 +3208,19 @@ extension FileListController {
             if wantTags || wantDots || cloudFolder {
                 let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
                 if wantTags || wantDots {
-                    // a folder of many thousands: only the first 20000 are read, so it never holds up
+                    // a folder of many thousands: only the first 20000 are read, so it never holds up. Tags live in extended
+                    // attributes: an item with none (most of them) is passed over with one system call, without a URL and its
+                    // resource cache each (which for 20,000 names took most of a second and some megabytes)
+                    let base = dir.path.hasSuffix("/") ? dir.path : dir.path + "/"
                     for n in names.prefix(20_000) {
                         guard generation.current == gen else { return }
-                        if let t = try? dir.appendingPathComponent(n).resourceValues(forKeys: [.tagNamesKey]).tagNames, !t.isEmpty {
-                            tags[n] = t.joined(separator: ", ")
-                            lists[n] = t
+                        let path = base + n
+                        guard Self.hasExtendedAttributes(path) else { continue }
+                        autoreleasepool {
+                            if let t = try? URL(fileURLWithPath: path, isDirectory: false).resourceValues(forKeys: [.tagNamesKey]).tagNames, !t.isEmpty {
+                                tags[n] = t.joined(separator: ", ")
+                                lists[n] = t
+                            }
                         }
                     }
                 }
@@ -3219,6 +3254,11 @@ extension FileListController {
 
     /// Readings of tags, cloud states and the rest run one at a time on a queue of their own.
     private static let columnQueue = DispatchQueue(label: "rf-column-data", qos: .utility)
+
+    /// Whether the item has any extended attribute (its own, not a link's target): without one it has no tags.
+    nonisolated static func hasExtendedAttributes(_ path: String) -> Bool {
+        listxattr(path, nil, 0, XATTR_NOFOLLOW) > 0
+    }
 
     /// Orders the rows by their tags. Tags not read yet count as none; the list is arranged again when they arrive, so a
     /// refresh never drops it back to the name order meanwhile. (The rows come from Rust in name order, ascending, so equal

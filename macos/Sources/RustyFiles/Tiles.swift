@@ -37,6 +37,11 @@ final class ThumbnailCache {
     }()
     private var failed: Set<String> = []
     private var pending: [String: [(NSImage) -> Void]] = [:]
+    /// The paths a thumbnail was kept for, by folder: NSCache can't be walked, and listing a big folder again only to drop
+    /// its pictures by name cost a fifth of a second on the main thread each time one opened (100,000 files).
+    private var kept: [String: Set<String>] = [:]
+    private var keptCount = 0
+    private var pruneAt = 20_000
 
     func cached(_ path: String) -> NSImage? { images.object(forKey: path as NSString) }
 
@@ -95,6 +100,17 @@ final class ThumbnailCache {
         }
         let image = NSImage(cgImage: cg, size: NSSize(width: CGFloat(cg.width) / scale, height: CGFloat(cg.height) / scale))
         images.setObject(image, forKey: path as NSString, cost: cg.bytesPerRow * cg.height)
+        kept[(path as NSString).deletingLastPathComponent, default: []].insert(path)
+        keptCount += 1
+        // the cache lets old pictures go by itself: now and then the paths of those are let go too
+        if keptCount > pruneAt {
+            kept = kept.compactMapValues { paths in
+                let alive = paths.filter { images.object(forKey: $0 as NSString) != nil }
+                return alive.isEmpty ? nil : alive
+            }
+            keptCount = kept.values.reduce(0) { $0 + $1.count }
+            pruneAt = max(20_000, keptCount * 2)
+        }
         waiting.forEach { $0(image) }
     }
 
@@ -102,14 +118,20 @@ final class ThumbnailCache {
     func clear() {
         images.removeAllObjects()
         failed = []
+        kept = [:]
+        keptCount = 0
     }
 
     /// Forgets a folder's thumbnails (its files changed).
     func forget(under dir: String) {
         let prefix = dir.hasSuffix("/") ? dir : dir + "/"
-        // (NSCache can't be walked: the folder's own pictures are dropped by name)
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] { images.removeObject(forKey: (prefix + name) as NSString) }
-        failed = failed.filter { !$0.hasPrefix(prefix) }
+        let folder = dir.count > 1 && dir.hasSuffix("/") ? String(dir.dropLast()) : dir
+        // (the folder's own pictures, dropped by the paths they were kept under)
+        if let paths = kept.removeValue(forKey: folder) {
+            keptCount -= paths.count
+            for path in paths { images.removeObject(forKey: path as NSString) }
+        }
+        if !failed.isEmpty { failed = failed.filter { !$0.hasPrefix(prefix) } }
     }
 }
 
