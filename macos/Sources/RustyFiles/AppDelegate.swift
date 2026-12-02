@@ -328,6 +328,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         NSApp.activate()
+        MacDevDemo.schedule(self)
         DemoShot.schedule()
         if let path = ProcessInfo.processInfo.environment["RF_SNAPSHOT"] {
             snapshotAndQuit(to: path)
@@ -431,6 +432,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // ones that are gone are passed over
         var target: BrowserWindowController?
         for url in urls {
+            // the rustyfiles command's links (rustyfiles://search?…)
+            if !url.isFileURL {
+                _ = handleLink(url)
+                continue
+            }
             if SmartFolder.isSmartFolder(url) {
                 openWindow(at: SmartFolder.url(url))
                 continue

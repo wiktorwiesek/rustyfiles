@@ -1733,7 +1733,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         case #selector(toggleSidebar(_:)):
             item.title = sidebarShown ? String(localized: "Hide Sidebar") : String(localized: "Show Sidebar")
             return true
-        default: return devValidate(item) ?? true
+        default: return devValidate(item) ?? macDevValidate(item) ?? true
         }
     }
 }

@@ -241,6 +241,7 @@ enum SelfTest {
 
         // 0a. Git staging and commits, file compare, and command-line tools (SelfTestDevTools.swift)
         devToolsChecks(root)
+        MacDevSelfTest.run(root, check)
 
         // 0b. a two-finger swipe as macOS 26 sends it: a .began with no movement, movement on
         // .changed, the end as .cancelled (issue 430); and a vertical scroll that is not one

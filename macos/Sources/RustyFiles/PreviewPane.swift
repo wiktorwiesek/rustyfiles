@@ -48,6 +48,14 @@ final class PreviewPane: FlippedView {
     /// player is put at that place, so Play goes on from there (issue 326). One for the app,
     /// as the pane of another tab or window may be the one that shows the file next.
     private static var resume: (url: URL, at: Double)?
+    /// The project card (ProjectCard.swift): under a selected folder's properties, or, when nothing is selected, for
+    /// the folder the list shows, in a scroll view of its own over the empty prompt.
+    private let projectCard = ProjectCardView()
+    private let projectHome = ProjectCardView()
+    private let homeScroll = NSScrollView()
+    private let homeContent = FlippedView()
+    /// The folder the list shows; what the card is for when no item is selected.
+    var contextFolder: URL?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -74,6 +82,16 @@ final class PreviewPane: FlippedView {
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
+        content.addSubview(projectCard)
+        projectCard.onChange = { [weak self] in self?.needsLayout = true }
+        homeContent.addSubview(projectHome)
+        homeScroll.documentView = homeContent
+        homeScroll.drawsBackground = false
+        homeScroll.hasVerticalScroller = true
+        homeScroll.autohidesScrollers = true
+        homeScroll.isHidden = true
+        projectHome.onChange = { [weak self] in self?.homeCardChanged() }
+        addSubview(homeScroll)
         [scroll, empty, emptyIcon].forEach(addSubview)
         show(nil)
     }
@@ -97,6 +115,8 @@ final class PreviewPane: FlippedView {
         let p = Palette.of(self)
         visualBox.layer?.backgroundColor = p.hover.cgColor
         scroll.frame = atBottom ? NSRect(x: 0, y: 1, width: bounds.width, height: bounds.height - 1) : NSRect(x: 1, y: 0, width: bounds.width - 1, height: bounds.height)
+        homeScroll.frame = scroll.frame
+        layoutHome()
         emptyIcon.frame = NSRect(x: (bounds.width - 32) / 2, y: bounds.height / 2 - 40, width: 32, height: 32)
         empty.frame = NSRect(x: 12, y: bounds.height / 2, width: bounds.width - 24, height: 20)
         empty.textColor = p.textSecondary
@@ -127,7 +147,8 @@ final class PreviewPane: FlippedView {
         let w = scroll.contentSize.width
         let inner = w - 24
         var y: CGFloat = 12
-        let visualH: CGFloat = editor == nil ? 232 : max(232, scroll.contentSize.height - 24 - 90)
+        // a project folder gives its room to the project card, which comes right under the name
+        let visualH: CGFloat = editor == nil ? (projectCard.isActive ? 112 : 232) : max(232, scroll.contentSize.height - 24 - 90)
         visualBox.frame = NSRect(x: 12, y: y, width: inner, height: visualH)
         fitVisual()
         y += visualH + 12
@@ -140,6 +161,7 @@ final class PreviewPane: FlippedView {
         let nh = nameLabel.sizeThatFits(NSSize(width: inner, height: 200)).height
         nameLabel.frame = NSRect(x: 12, y: y, width: inner, height: nh)
         y += nh + 12
+        y += layoutProject(x: 12, y: y, width: inner)
         let rh = layoutRows(width: inner)
         rows.frame = NSRect(x: 12, y: y, width: inner, height: rh)
         y += rh + 12
@@ -166,6 +188,7 @@ final class PreviewPane: FlippedView {
         rows.frame = NSRect(x: x, y: y, width: inner, height: rh)
         y += rh + 10
         y += layoutComment(x: x, y: y, width: inner)
+        y += layoutProject(x: x, y: y, width: inner)
         content.frame = NSRect(x: 0, y: 0, width: w, height: max(y + 2, side + 24, h))
     }
 
@@ -175,6 +198,39 @@ final class PreviewPane: FlippedView {
         quickLook?.frame = visualBox.bounds
         editor?.frame = visualBox.bounds
         iconView.frame = NSRect(x: (size.width - 96) / 2, y: (size.height - 96) / 2, width: 96, height: 96)
+    }
+
+    /// The project card under a selected folder's rows; returns the height taken with the gap after it.
+    private func layoutProject(x: CGFloat, y: CGFloat, width: CGFloat) -> CGFloat {
+        let h = projectCard.fit(width: width)
+        projectCard.frame = NSRect(x: x, y: y, width: width, height: h)
+        return h > 0 ? h + 12 : 0
+    }
+
+    /// The card that is showing (development hooks).
+    var projectCardForDemo: ProjectCardView? { projectHome.isActive ? projectHome : projectCard.isActive ? projectCard : nil }
+
+    /// The card for the open folder, filling the pane while nothing is selected.
+    private func layoutHome() {
+        guard !homeScroll.isHidden else { return }
+        let w = homeScroll.contentSize.width - 24
+        let h = projectHome.fit(width: w)
+        projectHome.frame = NSRect(x: 12, y: 12, width: w, height: h)
+        homeContent.frame = NSRect(x: 0, y: 0, width: homeScroll.contentSize.width, height: max(h + 24, homeScroll.contentSize.height))
+    }
+
+    /// Nothing is selected: the open folder's card instead of the prompt, when the folder is a project.
+    private func updateHome() {
+        projectHome.show(shown == nil ? contextFolder : nil)
+        homeCardChanged()
+    }
+
+    private func homeCardChanged() {
+        let on = shown == nil && projectHome.isActive
+        homeScroll.isHidden = !on
+        empty.isHidden = on || shown != nil
+        emptyIcon.isHidden = on || shown != nil
+        needsLayout = true
     }
 
     /// The "Comments" key and its field, like a property row; returns the height taken (with
@@ -226,10 +282,14 @@ final class PreviewPane: FlippedView {
         actionBar.set(.hidden)
         guard let url else {
             quickLook?.previewItem = nil
+            projectCard.show(nil)
+            updateHome()
             return
         }
         let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
         let folder = values?.isDirectory == true && values?.isPackage != true
+        projectCard.show(folder && AppSettings.previewDetails ? url : nil)
+        updateHome()
         nameLabel.stringValue = FileManager.default.displayName(atPath: url.path)
 
         if folder {

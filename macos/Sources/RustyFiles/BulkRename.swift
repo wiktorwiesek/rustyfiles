@@ -27,7 +27,7 @@ final class BulkRenameSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
         }
     }
 
-    static func message(_ p: RenameProblem) -> String {
+    nonisolated static func message(_ p: RenameProblem) -> String {
         switch p {
         case .empty: String(localized: "The name would be empty")
         case .invalidChars: String(localized: "Not allowed in a name: < > : \" / \\ | ? *")
