@@ -588,16 +588,38 @@ final class SidebarListView: HoverView {
 
     // (asked again while the pointer rests, so the edge keeps scrolling)
     override func wantsPeriodicDraggingUpdates() -> Bool { true }
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { dragOperation(sender) }
-    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { dragOperation(sender) }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { springed(dragOperation(sender)) }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { springed(dragOperation(sender)) }
     override func draggingExited(_ sender: NSDraggingInfo?) {
+        spring.cancel()
         dropIndex = nil
         fileDrag = false
     }
 
     override func draggingEnded(_ sender: NSDraggingInfo) {
+        spring.cancel()
         dropIndex = nil
         fileDrag = false
+    }
+
+    /// Spring-loaded folders: a drag that rests on a folder or a drive of the sidebar opens it.
+    private lazy var spring = SpringLoader<Int>(
+        open: { [weak self] i in
+            guard let self, self.items.indices.contains(i) else { return }
+            self.owner?.clicked(self.items[i])
+        },
+        stillOver: { [weak self] i in
+            guard let self, let window = self.window, self.items.indices.contains(i) else { return false }
+            return window.convertToScreen(self.convert(self.rects()[i], to: nil)).contains(NSEvent.mouseLocation)
+        })
+
+    private func springed(_ op: NSDragOperation) -> NSDragOperation {
+        if op != [], let i = dropIndex, dropURL(i) != nil, ![.trash, .tag, .header, .group].contains(items[i].kind) {
+            spring.hover(i)
+        } else {
+            spring.hover(nil)
+        }
+        return op
     }
 
     /// While files are dragged over the sidebar, the "Pinned" header says it takes them.
@@ -608,6 +630,7 @@ final class SidebarListView: HoverView {
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        spring.cancel()
         defer {
             dropIndex = nil
             fileDrag = false

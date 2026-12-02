@@ -776,6 +776,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     var activeTab: Int { active }
     /// Each tab's right pane in a dual pane ("" for a tab with one pane), and whether the right pane has the keyboard.
     var tabRights: [String] { tabs.map { $0.right.map { Sessions.string($0.url) } ?? "" } }
+    /// Each tab's Back / Forward stacks, and each right pane's (empty for a tab with one pane), for the session saved at quit.
+    var tabHistories: [PaneHistory] { tabs.map { PaneHistory(of: $0) } }
+    var tabRightHistories: [PaneHistory] { tabs.map { $0.right.map { PaneHistory(of: $0) } ?? PaneHistory() } }
     var rightPaneActive: Bool { dual && rightActive }
 
     /// How the window stands now, for a saved session.
@@ -802,14 +805,21 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     /// Opens these addresses as the window's tabs (a saved session), with the right panes of a
     /// dual pane and the window's layout when it has them. Folders that are gone are passed over.
-    func restore(_ addresses: [String], active a: Int, rights: [String]? = nil, rightActive right: Bool = false, layout: WindowLayout? = nil) {
+    func restore(
+        _ addresses: [String], active a: Int, rights: [String]? = nil, rightActive right: Bool = false, layout: WindowLayout? = nil,
+        histories: [PaneHistory]? = nil, rightHistories: [PaneHistory]? = nil
+    ) {
         var made: [BrowserTab] = []
         var chosen: Int?
         for (n, address) in addresses.enumerated() {
             guard let url = Sessions.url(address) else { continue }
             if n == a { chosen = made.count }
             let t = BrowserTab(url: url)
-            if let r = rights, r.indices.contains(n), !r[n].isEmpty, let ru = Sessions.url(r[n]) { t.right = BrowserTab(url: ru) }
+            if let h = histories, h.indices.contains(n) { h[n].apply(to: t) }
+            if let r = rights, r.indices.contains(n), !r[n].isEmpty, let ru = Sessions.url(r[n]) {
+                t.right = BrowserTab(url: ru)
+                if let h = rightHistories, h.indices.contains(n), let pane = t.right { h[n].apply(to: pane) }
+            }
             made.append(t)
         }
         guard !made.isEmpty else { return }
@@ -1910,6 +1920,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     @objc func showCards(_ sender: Any?) { list.setViewMode(.cards) }
     @objc func showListStyle(_ sender: Any?) { list.setViewMode(.list) }
     @objc func showColumns(_ sender: Any?) { list.setViewMode(.columns) }
+    @objc func showGallery(_ sender: Any?) { list.setViewMode(.gallery) }
 
     /// Properties of the selection, or of the folder shown when nothing is selected (⌘I).
     @objc func showProperties(_ sender: Any?) { list.showProperties() }
@@ -1971,6 +1982,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             return true
         case #selector(showColumns(_:)):
             item.state = list.viewMode == .columns ? .on : .off
+            return true
+        case #selector(showGallery(_:)):
+            item.state = list.viewMode == .gallery ? .on : .off
             return true
         case #selector(zoomIn(_:)), #selector(zoomOut(_:)): return !tab.isPage
         case #selector(toggleAllGroups(_:)): return list.groupsApply && !list.groupCounts.isEmpty

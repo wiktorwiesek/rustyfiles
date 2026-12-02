@@ -142,7 +142,7 @@ extension SelfTest {
 
         // 16. the predefined themes: both looks complete, and readable
         let builtins = ThemeStore.builtins()
-        check(builtins.map(\.name) == ["Solarized", "Nord", "High contrast", "Polar Night"], "four predefined themes")
+        check(Array(builtins.map(\.name).prefix(4)) == ["Solarized", "Nord", "High contrast", "Polar Night"] && builtins.count == 4 + ColorPresets.all.count, "four predefined themes of the app's own, then the colour presets")
         for e in builtins {
             for dark in [true, false] {
                 let t = e.file[dark: dark]

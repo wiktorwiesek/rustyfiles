@@ -1,5 +1,6 @@
 import AppKit
 import Quartz
+import ImageIO
 import QuickLookThumbnailing
 
 /// The grid view's Tiles style, sized as on Windows at its default size (folder_view.rs
@@ -48,22 +49,53 @@ final class ThumbnailCache {
             return
         }
         pending[path] = [done]
+        // a book: its cover, read out of the zip (Quick Look has none for a comic); without one, Quick Look is asked
+        if BookCover.extensions.contains((path as NSString).pathExtension.lowercased()) {
+            let side = TileMetrics.visual
+            BookCover.queue.addOperation {
+                let cover = BookCover.imageData(for: URL(fileURLWithPath: path)).flatMap { Self.scaled($0, side: side, scale: scale) }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        // no cover (or a book only in the cloud): Quick Look is asked
+                        if let cover { ThumbnailCache.shared.finish(path, cover, scale: scale) } else { ThumbnailCache.shared.quickLook(path, scale: scale) }
+                    }
+                }
+            }
+            return
+        }
+        quickLook(path, scale: scale)
+    }
+
+    /// A cover image scaled to the tile's picture.
+    nonisolated private static func scaled(_ data: Data, side: CGFloat, scale: CGFloat) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: Int(side * scale),
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    }
+
+    private func quickLook(_ path: String, scale: CGFloat) {
         let side = TileMetrics.visual
         let request = QLThumbnailGenerator.Request(
             fileAt: URL(fileURLWithPath: path), size: CGSize(width: side, height: side), scale: scale, representationTypes: .thumbnail)
         QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { rep, _ in
             let cg = rep?.cgImage
-            Task { @MainActor in
-                let waiting = ThumbnailCache.shared.pending.removeValue(forKey: path) ?? []
-                guard let cg else {
-                    ThumbnailCache.shared.failed.insert(path)
-                    return
-                }
-                let image = NSImage(cgImage: cg, size: NSSize(width: CGFloat(cg.width) / scale, height: CGFloat(cg.height) / scale))
-                ThumbnailCache.shared.images.setObject(image, forKey: path as NSString, cost: cg.bytesPerRow * cg.height)
-                waiting.forEach { $0(image) }
-            }
+            Task { @MainActor in ThumbnailCache.shared.finish(path, cg, scale: scale) }
         }
+    }
+
+    /// A thumbnail came (nil: there is none, and none is asked for again): kept, and handed to everyone waiting for it.
+    private func finish(_ path: String, _ cg: CGImage?, scale: CGFloat) {
+        let waiting = pending.removeValue(forKey: path) ?? []
+        guard let cg else {
+            failed.insert(path)
+            return
+        }
+        let image = NSImage(cgImage: cg, size: NSSize(width: CGFloat(cg.width) / scale, height: CGFloat(cg.height) / scale))
+        images.setObject(image, forKey: path as NSString, cost: cg.bytesPerRow * cg.height)
+        waiting.forEach { $0(image) }
     }
 
     /// Forgets every thumbnail (Advanced › Cache › Clear).
@@ -110,6 +142,11 @@ final class TileView: HoverView, NSViewToolTipOwner {
     /// (a tile moved by the layout may now be on the other kind of line)
     override var frame: NSRect { didSet { if style == .list && frame.origin != oldValue.origin { needsDisplay = true } } }
     var isThumbnail = false { didSet { picture.layer?.cornerRadius = isThumbnail ? 4 : 0 } }
+    /// Settings › Files › Show tag colours: the colours of the item's tags, as small dots.
+    var tagDots: [NSColor] = [] { didSet { if tagDots != oldValue { needsDisplay = true } } }
+    /// The cloud badge of an item that is only in iCloud (or another cloud) or on its way.
+    var cloud: CloudStatus? { didSet { if cloud != oldValue { updateBadge() } } }
+    private let badge = NSImageView()
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -129,6 +166,9 @@ final class TileView: HoverView, NSViewToolTipOwner {
         addSubview(picture)
         addSubview(label)
         addSubview(facts)
+        badge.imageScaling = .scaleProportionallyDown
+        badge.isHidden = true
+        addSubview(badge)
     }
 
     private func applyStyle() {
@@ -159,6 +199,25 @@ final class TileView: HoverView, NSViewToolTipOwner {
 
     override func layout() {
         super.layout()
+        layoutParts()
+        placeBadge()
+    }
+
+    /// The badge in the picture's lower right corner (a smaller one on a List's small icon).
+    private func placeBadge() {
+        let side: CGFloat = style == .list ? 12 : 16
+        badge.frame = NSRect(x: picture.frame.maxX - side + 3, y: picture.frame.maxY - side + 3, width: side, height: side)
+    }
+
+    private func updateBadge() {
+        let shown = cloud.flatMap { $0.showsBadge ? $0 : nil }
+        badge.isHidden = shown == nil
+        badge.image = shown.flatMap { NSImage(systemSymbolName: $0.symbol, accessibilityDescription: $0.label) }
+        badge.contentTintColor = .secondaryLabelColor
+        badge.toolTip = shown?.label
+    }
+
+    private func layoutParts() {
         removeAllToolTips()
         if detailTip != nil { addToolTip(bounds, owner: self, userData: nil) }
         switch style {
@@ -178,6 +237,12 @@ final class TileView: HoverView, NSViewToolTipOwner {
             picture.frame = NSRect(x: 8, y: (bounds.height - 20) / 2, width: 20, height: 20)
             let lh = ceil(Metrics.textSm.ascender - Metrics.textSm.descender) + 2
             label.frame = NSRect(x: 8 + 20 + 8, y: (bounds.height - lh) / 2, width: bounds.width - 44, height: lh)
+            return
+        case .gallery:
+            // the strip's thumbnail: the picture 60, the name under it
+            let side: CGFloat = 60
+            picture.frame = NSRect(x: (bounds.width - side) / 2, y: 4, width: side, height: side)
+            label.frame = NSRect(x: 4, y: 4 + side + 4, width: bounds.width - 8, height: bounds.height - (4 + side + 8))
             return
         default: break
         }
@@ -204,6 +269,7 @@ final class TileView: HoverView, NSViewToolTipOwner {
             p.stripe.setFill()
             path.fill()
         }
+        TagDots.draw(tagDots, in: bounds, style: style)
     }
 }
 
@@ -277,6 +343,17 @@ final class TileCollectionView: NSCollectionView, NSServicesMenuRequestor {
     override func keyDown(with event: NSEvent) {
         if list?.handleKey(event) == true { return }
         super.keyDown(with: event)
+    }
+
+    // Spring-loaded folders: a drag that leaves, ends or is cancelled (Escape) stops the countdown
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        super.draggingExited(sender)
+        list?.springCancel()
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        super.draggingEnded(sender)
+        list?.springCancel()
     }
 
     override func mouseDown(with event: NSEvent) {

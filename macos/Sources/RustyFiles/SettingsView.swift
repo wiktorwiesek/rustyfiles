@@ -166,6 +166,20 @@ enum SettingsContent {
                 .card(
                     title: String(localized: "Show thumbnails"), detail: String(localized: "Pictures of the files themselves in the Tiles layout."), icon: "image",
                     control: .toggle(get: { AppSettings.showThumbnails }, set: { AppSettings.showThumbnails = $0 })),
+                .card(
+                    title: String(localized: "Show tag colours"), detail: String(localized: "Small dots in the colours of an item’s tags beside its name."), icon: "tag",
+                    control: .toggle(get: { AppSettings.tagDots }, set: { AppSettings.tagDots = $0 })),
+                .card(
+                    title: String(localized: "Spring-loaded folders"),
+                    detail: String(localized: "While you drag files, resting on a folder, a sidebar item or a tab opens it, so you can drop deeper without letting go. Escape or leaving cancels."),
+                    icon: "folder-open",
+                    control: .toggle(get: { AppSettings.springLoading }, set: { AppSettings.springLoading = $0 })),
+                .card(
+                    title: String(localized: "Spring delay"), detail: String(localized: "How long a drag rests on a folder before it opens."), icon: "clock",
+                    control: .choice(
+                        options: [("0.4", "0.4 s"), ("0.8", "0.8 s"), ("1.2", "1.2 s"), ("2.0", "2 s")],
+                        get: { ["0.4", "0.8", "1.2", "2.0"].min { abs((Double($0) ?? 0) - AppSettings.springDelay) < abs((Double($1) ?? 0) - AppSettings.springDelay) }! },
+                        set: { AppSettings.springDelay = Double($0) ?? 0.8 })),
                 .section(String(localized: "Behaviours")),
                 .card(
                     title: String(localized: "Size format"), detail: String(localized: "Binary: 1 KB = 1024 bytes. Decimal: 1 KB = 1000 bytes, as macOS counts."),

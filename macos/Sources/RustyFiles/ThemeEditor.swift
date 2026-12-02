@@ -31,6 +31,11 @@ enum ThemesPage {
                 control: .choice(
                     options: [("", String(localized: "Default"))] + entries.map { ($0.id, $0.title) },
                     get: { AppSettings.themeFolder }, set: { AppSettings.themeFolder = $0 })),
+            .card(
+                title: String(localized: "Tint the window"),
+                detail: String(localized: "A colour theme colours the window, the sidebar and the file list. Off, only the accent and the selection take its colour. Applies to the predefined colour themes."),
+                icon: "paintbrush",
+                control: .toggle(get: { AppSettings.themeTint }, set: { AppSettings.themeTint = $0 })),
             .table(
                 title: String(localized: "All themes"),
                 detail: String(localized: "Customise makes a copy of a predefined theme to change; your own themes are changed where they are."),
@@ -104,7 +109,9 @@ final class ThemeEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     private init(_ entry: ThemeStore.Entry?) {
         // a new theme starts as a copy of the app's own colours
-        let own = entry?.file ?? ThemeStore.appColours()
+        var own = entry?.file ?? ThemeStore.appColours()
+        // a copy of a colour preset is a theme of its own: it applies in full, whatever Tint the window says
+        own.tintable = false
         kept = own
         var f = own
         // every colour is there to change; what the theme left out starts as the app's own
@@ -290,7 +297,7 @@ final class ThemeEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let i = startFrom.indexOfSelectedItem
         defer { startFrom.selectItem(at: 0) }
         guard i >= 1 else { return }
-        kept = i >= 2 ? starts[i - 2].file : ThemeStore.appColours()
+        kept = i >= 2 ? { var f = starts[i - 2].file; f.tintable = false; return f }() : ThemeStore.appColours()
         for isDark in [true, false] {
             var t = ThemeStore.baseColours(dark: isDark)
             for (k, c) in kept[dark: isDark] { t[k] = c }

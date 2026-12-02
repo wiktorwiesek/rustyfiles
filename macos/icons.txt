@@ -156,3 +156,6 @@ star
 bookmark
 file-search
 trending-up
+gallery-thumbnails
+cloud-download
+cloud-off

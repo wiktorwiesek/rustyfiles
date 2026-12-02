@@ -220,11 +220,33 @@ final class TabStripView: HoverView, NSViewToolTipOwner {
         return FileListController.dropKind(info, urls, into: dest) == .copy ? .copy : .move
     }
 
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { dropOperation(sender) }
-    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { dropOperation(sender) }
-    override func draggingExited(_ sender: NSDraggingInfo?) { dropTab = nil }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { springed(dropOperation(sender)) }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { springed(dropOperation(sender)) }
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        spring.cancel()
+        dropTab = nil
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        spring.cancel()
+        dropTab = nil
+    }
+
+    /// Spring-loaded folders: a drag that rests on a tab brings that tab to the front.
+    private lazy var spring = SpringLoader<Int>(
+        open: { [weak self] i in self?.onSelect?(i) },
+        stillOver: { [weak self] i in
+            guard let self, let window = self.window, self.tabs.indices.contains(i) else { return false }
+            return window.convertToScreen(self.convert(self.tabRect(i), to: nil)).contains(NSEvent.mouseLocation)
+        })
+
+    private func springed(_ op: NSDragOperation) -> NSDragOperation {
+        spring.hover(op != [] ? dropTab : nil)
+        return op
+    }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        spring.cancel()
         defer { dropTab = nil }
         guard let i = dropTab, dropOperation(sender) != [] else { return false }
         return onDropFiles?(i, sender) ?? false
