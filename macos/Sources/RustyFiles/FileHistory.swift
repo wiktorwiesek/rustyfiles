@@ -255,6 +255,8 @@ extension FileOp {
         case .movesSkippingTaken(let p): return ["k": "skipping", "p": pairs(p)]
         case .trash(let urls): return ["k": "trash", "u": urls.map(\.path)]
         case .tags(let list): return ["k": "tags", "t": list.map { ["u": $0.url.path, "t": $0.tags] as [String: Any] }]
+        case .removeEmpty(let urls): return ["k": "removeEmpty", "u": urls.map(\.path)]
+        case .makeFolders(let urls): return ["k": "makeFolders", "u": urls.map(\.path)]
         case .group(let ops): return ["k": "group", "o": ops.map { $0.json() }]
         }
     }
@@ -290,6 +292,11 @@ extension FileOp {
                 out.append((url: u, tags: names))
             }
             return .tags(out)
+        case "removeEmpty", "makeFolders":
+            guard let list = d["u"] as? [Any] else { return nil }
+            let urls = list.compactMap(path)
+            guard urls.count == list.count else { return nil }
+            return kind == "removeEmpty" ? .removeEmpty(urls) : .makeFolders(urls)
         case "group":
             guard let list = d["o"] as? [Any] else { return nil }
             let ops = list.compactMap { decode($0, depth: depth + 1) }
@@ -304,6 +311,8 @@ extension FileOp {
         case .moves(let p), .movesSkippingTaken(let p): return p.map(\.from.path)
         case .trash(let urls): return urls.map(\.path)
         case .tags(let list): return list.map(\.url.path)
+        case .removeEmpty(let urls): return urls.map(\.path)
+        case .makeFolders: return []
         case .group(let ops): return ops.flatMap(\.sourcePaths)
         }
     }
@@ -350,6 +359,9 @@ extension FileOp {
             // the items must still be there (and the same ones)
             for t in list { if let why = disk.problem(source: t.url) { return why } }
             return nil
+        case .removeEmpty, .makeFolders:
+            // each folder is looked at when it is removed or made: one that is not empty simply stays
+            return nil
         case .group(let ops):
             for op in ops { if let why = op.refusal(&disk) { return why } }
             return nil
@@ -362,6 +374,7 @@ extension FileOp {
         case .moves(let p), .movesSkippingTaken(let p): return p
         case .trash(let urls): return urls.map { (from: $0, to: $0) }
         case .tags(let list): return list.map { (from: $0.url, to: $0.url) }
+        case .removeEmpty(let urls), .makeFolders(let urls): return urls.map { (from: $0, to: $0) }
         case .group(let ops): return ops.flatMap(\.pairsForDetail)
         }
     }
@@ -388,6 +401,8 @@ extension FileOp {
                 for u in urls { parts.append(String(localized: "New: \(u.lastPathComponent)")) }
             case .tags(let list):
                 for t in list { parts.append(String(localized: "Tags of \(t.url.lastPathComponent)")) }
+            case .removeEmpty(let urls), .makeFolders(let urls):
+                for u in urls { parts.append(String(localized: "New: \(u.lastPathComponent)")) }
             case .group(let ops): ops.forEach(collect)
             }
         }

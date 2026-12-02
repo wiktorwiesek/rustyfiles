@@ -51,9 +51,35 @@ enum CommandLineTool {
     static func state(in dir: URL, app: URL = Bundle.main.bundleURL, bundleID: String = Bundle.main.bundleIdentifier ?? "com.rustyfiles.mac") -> State {
         let path = file(in: dir).path
         guard FileManager.default.fileExists(atPath: path) || (try? FileManager.default.destinationOfSymbolicLink(atPath: path)) != nil else { return .absent }
-        // a link or a script of someone else is not ours; only text with the marker is
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8), text.contains(marker) else { return .foreign }
-        return .installed(current: text == script(app: app, bundleID: bundleID))
+        // a link or a script of someone else is not ours; only a regular file of text with the marker is
+        if (try? FileManager.default.destinationOfSymbolicLink(atPath: path)) != nil { return .foreign }
+        guard let text = SafeRead.text(URL(fileURLWithPath: path), limit: 64 * 1024), text.contains(marker) else { return .foreign }
+        return .installed(current: text == script(app: app, bundleID: bundleID, token: token(create: false) ?? ""))
+    }
+
+    // MARK: the token of the link
+
+    private static let tokenKey = "commandLineToken"
+
+    /// The secret of this installation, written into the launcher and checked by the app: a link to `rustyfiles://search`
+    /// from a web page, a mail or another app doesn't have it. Made on the first install.
+    static func token(create: Bool) -> String? {
+        if let t = UserDefaults.standard.string(forKey: tokenKey), t.count == 32 { return t }
+        guard create else { return nil }
+        var bytes = [UInt8](repeating: 0, count: 16)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { return nil }
+        let t = bytes.map { String(format: "%02x", $0) }.joined()
+        UserDefaults.standard.set(t, forKey: tokenKey)
+        return t
+    }
+
+    /// Folders a link may not name: the automounter's (a path under /net or /home connects to a server the moment it
+    /// is looked at) and what is mounted by it.
+    static func isAutomountPath(_ path: String) -> Bool {
+        let p = URL(fileURLWithPath: path).standardizedFileURL.path
+        for root in ["/net", "/Network", "/home", "/System/Volumes/Data/net", "/System/Volumes/Data/home", "/private/net", "/private/home"] where p == root || p.hasPrefix(root + "/") { return true }
+        var fs = statfs()
+        return statfs(p, &fs) == 0 && withUnsafePointer(to: &fs.f_fstypename) { $0.withMemoryRebound(to: CChar.self, capacity: Int(MFSTYPENAMELEN)) { String(cString: $0) } } == "autofs"
     }
 
     /// Where the command is installed now, if it is.
@@ -67,13 +93,14 @@ enum CommandLineTool {
     // MARK: the script
 
     /// The launcher. `RF_OPEN` replaces `/usr/bin/open` (a test records what would be run).
-    static func script(app: URL, bundleID: String) -> String {
+    static func script(app: URL, bundleID: String, token: String) -> String {
         let q = ToolCommand.quote
         return """
             #!/bin/sh
             \(marker) (installed by rustyfiles; remove it in Settings › Advanced).
             RF_APP=\(q(app.path))
             RF_BUNDLE=\(q(bundleID))
+            RF_TOKEN=\(q(token))
             RF_OPEN="${RF_OPEN:-/usr/bin/open}"
 
             usage() {
@@ -125,7 +152,7 @@ enum CommandLineTool {
               dir="${1:-.}"
               [ -d "$dir" ] || { echo "rustyfiles: $dir: not a folder" >&2; exit 1; }
               root="$(absolute "$dir")" || exit 1
-              launch "rustyfiles://search?path=$(encode "$root")&q=$(encode "$query")"
+              launch "rustyfiles://search?path=$(encode "$root")&q=$(encode "$query")&t=$RF_TOKEN"
               exit $?
             fi
 
@@ -152,7 +179,8 @@ enum CommandLineTool {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let target = file(in: dir)
         let temp = dir.appendingPathComponent(".rustyfiles-\(UUID().uuidString).tmp")
-        try script(app: app, bundleID: bundleID).write(to: temp, atomically: false, encoding: .utf8)
+        guard let token = token(create: true) else { throw FileOps.Failure(message: String(localized: "The command could not be installed.")) }
+        try script(app: app, bundleID: bundleID, token: token).write(to: temp, atomically: false, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: temp.path)
         // rename over ours (an older launcher); nothing else is ever there
         if rename(temp.path, target.path) != 0 {
@@ -178,14 +206,20 @@ enum CommandLineTool {
     static func runAsAdministrator(install: Bool, into dir: URL) throws {
         let q = ToolCommand.quote
         let target = file(in: dir).path
+        // never a file that is not ours: asked here, and asked again in the root shell, where it counts
+        if state(in: dir) == .foreign {
+            throw FileOps.Failure(message: String(localized: "There is already a different “rustyfiles” in \(dir.path). It was left alone."))
+        }
+        let ours = "[ ! -L \(q(target)) ] && /usr/bin/grep -q \(q(marker)) \(q(target))"
         var shell: String
         if install {
+            guard let token = token(create: true) else { throw FileOps.Failure(message: String(localized: "The command could not be installed.")) }
             let temp = FileManager.default.temporaryDirectory.appendingPathComponent("rustyfiles-launcher-\(UUID().uuidString)")
-            try script(app: Bundle.main.bundleURL, bundleID: Bundle.main.bundleIdentifier ?? "com.rustyfiles.mac").write(to: temp, atomically: true, encoding: .utf8)
-            shell = "/bin/mkdir -p \(q(dir.path)) && /usr/bin/install -m 755 \(q(temp.path)) \(q(target)); s=$?; /bin/rm -f \(q(temp.path)); exit $s"
+            try script(app: Bundle.main.bundleURL, bundleID: Bundle.main.bundleIdentifier ?? "com.rustyfiles.mac", token: token).write(to: temp, atomically: true, encoding: .utf8)
+            shell = "if [ -e \(q(target)) ] || [ -L \(q(target)) ]; then \(ours) || { /bin/rm -f \(q(temp.path)); exit 3; }; fi; /bin/mkdir -p \(q(dir.path)) && /usr/bin/install -m 755 \(q(temp.path)) \(q(target)); s=$?; /bin/rm -f \(q(temp.path)); exit $s"
         } else {
             // only a file that carries the marker
-            shell = "/usr/bin/grep -q \(q(marker)) \(q(target)) && /bin/rm -f \(q(target))"
+            shell = "\(ours) && /bin/rm -f \(q(target))"
         }
         let escaped = shell.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
         var error: NSDictionary?
@@ -230,7 +264,9 @@ extension AppDelegate {
         guard url.scheme == "rustyfiles", url.host == "search",
             let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
         else { return false }
-        guard let path = items.first(where: { $0.name == "path" })?.value, path.hasPrefix("/") else { return true }
+        // only the launcher knows this installation's token; a link from anywhere else is ignored
+        guard let expected = CommandLineTool.token(create: false), items.first(where: { $0.name == "t" })?.value == expected else { return true }
+        guard let path = items.first(where: { $0.name == "path" })?.value, path.hasPrefix("/"), !CommandLineTool.isAutomountPath(path) else { return true }
         let query = items.first(where: { $0.name == "q" })?.value ?? ""
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { return true }
@@ -278,7 +314,11 @@ enum CommandLineSettings {
         }
         let anyMine = mine(home) || mine(system)
         let place = chosenPlace
-        var buttons: [(String, () -> Void)] = [(anyMine ? String(localized: "Update") : String(localized: "Install"), { run(place, install: true) })]
+        // nothing to install over a different "rustyfiles" in the chosen place
+        var buttons: [(String, () -> Void)] = []
+        if CommandLineTool.state(in: CommandLineTool.directory(place)) != .foreign {
+            buttons.append((anyMine ? String(localized: "Update") : String(localized: "Install"), { run(place, install: true) }))
+        }
         if anyMine {
             buttons.append((String(localized: "Remove"), {
                 for p in CommandLineTool.Place.allCases where mine(CommandLineTool.directory(p)) { run(p, install: false) }

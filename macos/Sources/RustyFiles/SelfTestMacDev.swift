@@ -150,9 +150,49 @@ enum MacDevSelfTest {
             let kept = ProjectDetector.untracked(all, in: repo).map(\.name)
             check(all.map(\.name) == ["node_modules", "dist"] && kept == ["node_modules"], "a committed dist/ is not offered, node_modules is (\(kept))")
             check(ProjectDetector.untracked(nodeInfo?.artifacts ?? [], in: node).count == 2, "outside a repository nothing is dropped")
+            write(repo.appendingPathComponent("build/own.js"))
+            func buildTicked() -> Bool? {
+                let all = ProjectDetector.detect(repo)?.artifacts ?? []
+                return ProjectDetector.untracked(all, in: repo).first { $0.name == "build" }?.isSelectedByDefault
+            }
+            check(buildTicked() == false, "new, untracked, not ignored: build/ is listed but not ticked")
+            write(repo.appendingPathComponent(".gitignore"), "build/\n")
+            check(buildTicked() == true, "once git ignores build/, it is ticked")
+            // a folder whose name looks like a git pathspec is a name
+            let odd = p.appendingPathComponent("repo-odd")
+            write(odd.appendingPathComponent("package.json"), #"{"scripts":{}}"#)
+            write(odd.appendingPathComponent("node_modules/x"))
+            _ = GitRepo.run(["init", "-q", "-b", "main"], in: odd)
+            let literal = ProjectDetector.untracked([ProjectArtifact(name: ":(exclude)zz", urls: [odd.appendingPathComponent(":(exclude)zz")], kind: .node, role: .build)], in: odd)
+            check(literal.count == 1, "a folder named like a pathspec is asked about as a name")
         } else {
             check(false, "this Mac has a git program for the project tests")
         }
+
+        check(nodeInfo?.artifacts.first { $0.name == "dist" }?.isSelectedByDefault == false, "outside a repository `dist` is listed but not ticked: it may be someone's own work")
+        // a repository that hands over special files instead of project files: nothing hangs, nothing is read
+        let hostile = p.appendingPathComponent("hostile")
+        try? fm.createDirectory(at: hostile, withIntermediateDirectories: true)
+        try? fm.createSymbolicLink(at: hostile.appendingPathComponent("package.json"), withDestinationURL: URL(fileURLWithPath: "/dev/zero"))
+        mkfifo(hostile.appendingPathComponent("Makefile").path, 0o644)
+        let started = Date()
+        check(ProjectDetector.packageScripts(hostile.appendingPathComponent("package.json")).isEmpty && ProjectDetector.makeTargets(hostile.appendingPathComponent("Makefile")).isEmpty, "a package.json that is /dev/zero and a Makefile that is a FIFO read as empty")
+        check(SafeRead.data(hostile.appendingPathComponent("Makefile")) == nil && SafeRead.data(hostile.appendingPathComponent("package.json")) == nil && Date().timeIntervalSince(started) < 3, "and neither blocks")
+        write(hostile.appendingPathComponent("big.json"), bytes: 1_200_000)
+        write(hostile.appendingPathComponent("small.json"), "{}")
+        check(SafeRead.data(hostile.appendingPathComponent("big.json")) == nil && SafeRead.data(hostile.appendingPathComponent("small.json"))?.count == 2, "a file over the size limit is not read, a small one is")
+        try? fm.createSymbolicLink(at: hostile.appendingPathComponent("link.json"), withDestinationURL: hostile.appendingPathComponent("small.json"))
+        check(SafeRead.data(hostile.appendingPathComponent("link.json"))?.count == 2, "a link to a regular file is followed")
+        // a .NET solution is the only thing that makes the folders below it worth listing
+        let loose = p.appendingPathComponent("loose")
+        write(loose.appendingPathComponent("Some.Api/Some.Api.csproj"))
+        write(loose.appendingPathComponent("Some.Api/bin/x"), bytes: 10)
+        check(ProjectDetector.detect(loose) == nil, "a folder of project folders without a solution is not scanned below")
+        let isoFolder = p.appendingPathComponent("hostile-app")
+        try? fm.createDirectory(at: isoFolder.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        mkfifo(isoFolder.appendingPathComponent("Contents/Info.plist").path, 0o644)
+        let appStart = Date()
+        check(InstalledApp.read(isoFolder).source == .unreadable && Date().timeIntervalSince(appStart) < 3, "an app whose Info.plist is a FIFO is unreadable, at once")
 
         // a script is run in a login shell, in its folder, with its name and directory quoted whatever they hold
         let odd = work.appendingPathComponent("it's a \"dir\"")
@@ -252,6 +292,8 @@ enum MacDevSelfTest {
             ("https://updates.example.invalid/a.xml", true), ("http://updates.example.invalid/a.xml", false), ("https://localhost/a.xml", false), ("https://127.0.0.1/a.xml", false),
             ("https://127.1/a.xml", false), ("https://10.1.2.3/a.xml", false), ("https://192.168.0.5/a.xml", false), ("https://[::1]/a.xml", false), ("https://printer.local/a.xml", false),
             ("https://93.184.216.34/a.xml", true), ("file:///etc/passwd", false), ("https://2130706433/a.xml", false),
+            ("https://[::ffff:127.0.0.1]/a.xml", false), ("https://[::ffff:c0a8:5]/a.xml", false), ("https://[::]/a.xml", false), ("https://100.64.1.1/a.xml", false),
+            ("https://[64:ff9b::7f00:1]/a.xml", false), ("https://[fe80::1]/a.xml", false), ("https://[fd00::1]/a.xml", false), ("https://[2606:4700::1111]/a.xml", true), ("https://[::ffff:5db8:d822]/a.xml", true),
         ]
         let wrong = addresses.filter { FeedAddress.isAllowed(URL(string: $0.0)!) != $0.1 }.map(\.0)
         check(wrong.isEmpty, "feed addresses: HTTPS to another machine only (wrong: \(wrong))")
@@ -398,12 +440,30 @@ enum MacDevSelfTest {
             let count = app.controllers.count
             check(app.handleLink(url) && app.controllers.count == count + 1, "the app opens a window for the link")
             app.controllers.last?.close()
+            let token = items.first { $0.name == "t" }?.value ?? ""
+            check(token.count == 32 && token == CommandLineTool.token(create: false) && (try? String(contentsOf: file, encoding: .utf8))?.contains("RF_TOKEN='\(token)'") == true, "the launcher carries this installation's token")
+            func link(_ path: String, token t: String?) -> URL {
+                var c = URLComponents(string: "rustyfiles://search")!
+                c.queryItems = [URLQueryItem(name: "path", value: path), URLQueryItem(name: "q", value: "x")] + (t.map { [URLQueryItem(name: "t", value: $0)] } ?? [])
+                return c.url!
+            }
+            let before = app.controllers.count
+            _ = app.handleLink(link(here, token: nil))
+            _ = app.handleLink(link(here, token: String(repeating: "0", count: 32)))
+            _ = app.handleLink(link(here, token: "short"))
+            check(app.controllers.count == before, "a link with no token, or a wrong one, opens nothing")
+            for bad in ["/net/attacker.example/export", "/Network/Servers/x", "/home/someone", "/System/Volumes/Data/net/x", "/net/../net/y"] { _ = app.handleLink(link(bad, token: token)) }
+            check(app.controllers.count == before, "a link into the automounter's folders opens nothing, even with the token")
+            check(CommandLineTool.isAutomountPath("/net/x") && CommandLineTool.isAutomountPath("/Network") && CommandLineTool.isAutomountPath("/home/a/b") && !CommandLineTool.isAutomountPath("/tmp/net") && !CommandLineTool.isAutomountPath(here), "which paths are the automounter's")
+            _ = app.handleLink(link(here, token: token))
+            check(app.controllers.count == before + 1, "with the token the same link opens a window")
+            app.controllers.last?.close()
             check(!app.handleLink(URL(string: "rustyfiles://other?x=1")!) && !app.handleLink(URL(string: "https://example.com")!), "the app ignores links that are not its search")
         } else {
             check(false, "the search link parses")
         }
-        check(launch(["--search=abc"], cwd: proj).lines.last?.hasSuffix("&q=%61%62%63") == true, "--search=text works")
-        check(launch(["-s", "x"], cwd: proj).lines.last?.contains("path=") == true && launch(["-s", ""], cwd: proj).lines.last?.hasSuffix("&q=") == true, "a search with no folder searches the current one; an empty text is allowed")
+        check(launch(["--search=abc"], cwd: proj).lines.last?.contains("&q=%61%62%63&t=") == true, "--search=text works")
+        check(launch(["-s", "x"], cwd: proj).lines.last?.contains("path=") == true && launch(["-s", ""], cwd: proj).lines.last?.contains("&q=&t=") == true, "a search with no folder searches the current one; an empty text is allowed")
         let noText = launch(["-s"], cwd: proj)
         check(noText.status == 2 && noText.lines.isEmpty && noText.err.contains("needs the text"), "-s with no text is a usage error")
         check(launch(["-s", "a", "b", "c"], cwd: proj).status == 2 && launch(["-s", "a", "nope"], cwd: proj).status == 1, "a search takes one folder, and it must be one")
@@ -426,6 +486,17 @@ enum MacDevSelfTest {
         check(CommandLineTool.state(in: foreignDir) == .foreign, "a different file of that name is foreign")
         check((try? CommandLineTool.install(into: foreignDir)) == nil && (try? String(contentsOf: CommandLineTool.file(in: foreignDir), encoding: .utf8)) == "#!/bin/sh\necho mine\n", "install never replaces someone else's file")
         check((try? CommandLineTool.uninstall(from: foreignDir)) == nil && fm.fileExists(atPath: CommandLineTool.file(in: foreignDir).path), "uninstall never removes someone else's file")
+        // the administrator route looks first, before any password question: nothing foreign is replaced or removed
+        check((try? CommandLineTool.runAsAdministrator(install: true, into: foreignDir)) == nil && (try? String(contentsOf: CommandLineTool.file(in: foreignDir), encoding: .utf8)) == "#!/bin/sh\necho mine\n", "the administrator install refuses a foreign file before asking for a password")
+        check((try? CommandLineTool.runAsAdministrator(install: false, into: foreignDir)) == nil && fm.fileExists(atPath: CommandLineTool.file(in: foreignDir).path), "and so does the administrator removal")
+        setenv("RF_CLI_BIN", foreignDir.path, 1)
+        UserDefaults.standard.removeObject(forKey: "commandLinePlace")
+        if case .card(_, let detail, _, .buttons(let b))? = CommandLineSettings.rows().first {
+            check(b.isEmpty && detail?.contains("different") == true, "Settings offers no Install over a foreign file (\(b.map(\.0)))")
+        } else {
+            check(false, "Settings has the command card with a foreign file")
+        }
+        setenv("RF_CLI_BIN", bin.path, 1)
         let linkDir = work.appendingPathComponent("link-bin", isDirectory: true)
         try? fm.createDirectory(at: linkDir, withIntermediateDirectories: true)
         try? fm.createSymbolicLink(at: CommandLineTool.file(in: linkDir), withDestinationURL: stub)
@@ -656,6 +727,79 @@ enum MacDevSelfTest {
         do { _ = try AskExecutor.run(runPlan) } catch { stale.value = true }
         check(stale.value && names(run) == ["Faktury", "a.txt", "b.txt", "c.pdf", "d.pdf"] && names(run.appendingPathComponent("Faktury/2026")) == ["d.pdf"], "a plan the disk no longer agrees with is not run, and nothing changes (\(names(run)))")
 
+        // ---- moves into a folder the plan moves or renames itself
+        let nest = fresh("nest")
+        try? fm.createDirectory(at: nest.appendingPathComponent("Images"), withIntermediateDirectories: true)
+        try? fm.createDirectory(at: nest.appendingPathComponent("X"), withIntermediateDirectories: true)
+        for n in ["a.jpg", "b.jpg", "A", "B.txt"] { write(nest.appendingPathComponent(n), n) }
+        let nestItems = ["Images", "X", "a.jpg", "b.jpg", "A", "B.txt"].map { AskItem.load(nest.appendingPathComponent($0)) }
+        func nestPlan(_ ps: [AskProposal]) -> AskPlan { AskValidator.plan(ps, items: nestItems, base: nest, summary: "", source: .model) }
+        let into = nestPlan([AskProposal(kind: "move", item: "Images", value: "Folders"), AskProposal(kind: "move", item: "a.jpg", value: "Images")])
+        check(into.rows[0].runnable && into.rows[2].problem?.contains("moved or renamed") == true, "a file can't go into a folder the same plan moves (\(summary(into)))")
+        let intoCase = nestPlan([AskProposal(kind: "move", item: "Images", value: "Folders"), AskProposal(kind: "move", item: "a.jpg", value: "images/sub")])
+        check(intoCase.rows[2].problem != nil, "the folder name is compared without regard to case")
+        let intoRenamed = nestPlan([AskProposal(kind: "rename", item: "X", value: "Y"), AskProposal(kind: "move", item: "a.jpg", value: "X")])
+        check(intoRenamed.rows[1].runnable && intoRenamed.rows[2].problem != nil, "nor into a folder the plan renames")
+        let swapFolders = nestPlan([AskProposal(kind: "rename", item: "Images", value: "X2"), AskProposal(kind: "rename", item: "X", value: "Images"), AskProposal(kind: "move", item: "b.jpg", value: "Images")])
+        check(swapFolders.rows[3].problem != nil && swapFolders.runnable.count == 2, "a swap of two folders leaves out a move into either name")
+        let plainInto = nestPlan([AskProposal(kind: "move", item: "a.jpg", value: "Images"), AskProposal(kind: "move", item: "b.jpg", value: "Images")])
+        check(plainInto.runnable.count == 2 && plainInto.newFolders.isEmpty, "into a folder that stays as it is, nothing is in the way")
+        let fileFolder = nestPlan([AskProposal(kind: "move", item: "B.txt", value: "A/sub")])
+        check(fileFolder.rows[5].problem != nil && fileFolder.newFolders.isEmpty, "a file where the folder should be leaves the row out and makes no folder")
+        let chain = nestPlan([AskProposal(kind: "rename", item: "a.jpg", value: "A"), AskProposal(kind: "move", item: "B.txt", value: "A/sub")])
+        check(chain.runnable.count <= 1 && AskExecutorTestHelper.runnableRunsClean(chain), "a row left out for a file in its folder's place never makes Apply fail (\(summary(chain)))")
+
+        // ---- a move that fails part way: ⌘Z puts back what was moved, and the folder it made goes only if empty
+        let part = fresh("partial")
+        for n in ["p1.pdf", "p2.pdf", "p3.pdf", "p4.pdf"] { write(part.appendingPathComponent(n), n) }
+        let partItems = ["p1.pdf", "p2.pdf", "p3.pdf", "p4.pdf"].map { AskItem.load(part.appendingPathComponent($0)) }
+        let partPlan = AskValidator.plan(partItems.map { AskProposal(kind: "move", item: $0.name, value: "Invoices") }, items: partItems, base: part, summary: "", source: .model)
+        let locked = part.appendingPathComponent("p3.pdf").path
+        chflags(locked, UInt32(UF_IMMUTABLE))
+        var partFailure: AskExecutor.Failure?
+        do { _ = try AskExecutor.run(partPlan) } catch { partFailure = error as? AskExecutor.Failure }
+        chflags(locked, 0)
+        check(partFailure != nil && partFailure?.undo != nil, "a locked file in the middle stops the plan, with the part that was done recorded")
+        check(names(part) == ["Invoices", "p3.pdf", "p4.pdf"] && names(part.appendingPathComponent("Invoices")) == ["p1.pdf", "p2.pdf"], "p1 and p2 had moved (\(names(part)))")
+        if let undo = partFailure?.undo {
+            FileUndo.shared.record(undo, title: "Ask")
+            FileUndo.shared.manager.undo()
+            check(names(part) == ["p1.pdf", "p2.pdf", "p3.pdf", "p4.pdf"] && (try? String(contentsOf: part.appendingPathComponent("p2.pdf"), encoding: .utf8)) == "p2.pdf", "⌘Z puts p1 and p2 back and removes the empty folder (\(names(part)))")
+            check(!((try? fm.contentsOfDirectory(atPath: TrashBin.url.path)) ?? []).contains { TrashBin.origin(of: TrashBin.url.appendingPathComponent($0))?.path.hasPrefix(part.path) == true }, "nothing went to the Trash")
+            FileUndo.shared.manager.redo()
+            check(names(part) == ["Invoices", "p3.pdf", "p4.pdf"], "and a redo moves them again (\(names(part)))")
+            FileUndo.shared.manager.undo()
+        }
+        // a folder the plan made that has something else in it by the time of the undo stays
+        let keep = fresh("keep")
+        let made = keep.appendingPathComponent("Made")
+        try? fm.createDirectory(at: made, withIntermediateDirectories: true)
+        write(made.appendingPathComponent("someone-elses.txt"), "x")
+        _ = try? FileOp.removeEmpty([made]).perform()
+        check(fm.fileExists(atPath: made.appendingPathComponent("someone-elses.txt").path), "removeEmpty leaves a folder that has something in it")
+        try? fm.removeItem(at: made.appendingPathComponent("someone-elses.txt"))
+        let inverse = try? FileOp.removeEmpty([made]).perform()
+        check(!fm.fileExists(atPath: made.path), "and removes an empty one")
+        _ = try? inverse?.perform()
+        check(fm.fileExists(atPath: made.path), "whose inverse makes it again")
+        let encoded = FileOp.group([.removeEmpty([made]), .makeFolders([made])]).json()
+        if case .group(let ops)? = FileOp.decode(encoded, depth: 0), ops.count == 2, case .removeEmpty = ops[0], case .makeFolders = ops[1] {
+            check(true, "the two folder operations survive the history file")
+        } else {
+            check(false, "the two folder operations survive the history file")
+        }
+        // tags: one that fails puts back the ones already changed
+        let tg = fresh("tags")
+        write(tg.appendingPathComponent("t1.txt")); write(tg.appendingPathComponent("t2.txt"))
+        let lockedTag = tg.appendingPathComponent("t2.txt").path
+        chflags(lockedTag, UInt32(UF_IMMUTABLE))
+        let tagResult = Result { try FileOp.tags([(url: tg.appendingPathComponent("t1.txt"), tags: ["Red"]), (url: tg.appendingPathComponent("t2.txt"), tags: ["Red"])]).perform() }
+        chflags(lockedTag, 0)
+        if case .failure = tagResult {
+            check(((try? tg.appendingPathComponent("t1.txt").resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? []).isEmpty, "a tag change that fails half way puts back the tags already changed")
+        } else {
+            check(false, "a locked file refuses a tag change")
+        }
         purgeTrash(under: ask)
         check(!((try? fm.contentsOfDirectory(atPath: TrashBin.url.path)) ?? []).contains { TrashBin.origin(of: TrashBin.url.appendingPathComponent($0))?.path.hasPrefix(ask.path) == true }, "the Ask tests left nothing in the Trash")
 
@@ -690,6 +834,20 @@ enum MacDevSelfTest {
             spin(5) { big.value != nil }
             check(big.value != nil, "the model path reports when it is not usable")
         }
+    }
+}
+
+enum AskExecutorTestHelper {
+    /// Whether every runnable row of the plan, run on a copy of nothing, would pass the executor's own re-check.
+    static func runnableRunsClean(_ plan: AskPlan) -> Bool {
+        let items = plan.runnable.map(\.item)
+        let again = AskValidator.plan(plan.runnable.flatMap { r -> [AskProposal] in
+            var out: [AskProposal] = []
+            if r.renames { out.append(AskProposal(kind: "rename", item: r.item.name, value: r.newName)) }
+            if let f = r.folder { out.append(AskProposal(kind: "move", item: r.item.name, value: f)) }
+            return out
+        }, items: items, base: plan.base, summary: "", source: plan.source)
+        return again.refused.isEmpty && again.skipped.isEmpty
     }
 }
 

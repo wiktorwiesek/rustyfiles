@@ -273,6 +273,30 @@ enum AskValidator {
         var again = true
         while again {
             again = false
+            // a folder the plan moves into must stay what it is: not one the plan itself renames or moves, and not a file
+            let changing = Set(rows.filter { $0.problem == nil && ($0.renames || $0.folder != nil) }.map { $0.item.name.lowercased() })
+            for i in rows.indices where rows[i].problem == nil {
+                guard let rel = rows[i].folder else { continue }
+                if let first = rel.split(separator: "/").first, changing.contains(first.lowercased()) {
+                    rows[i].problem = String(localized: "The folder it goes into is moved or renamed in this plan.")
+                    again = true
+                    continue
+                }
+                var path = ""
+                for comp in rel.split(separator: "/") {
+                    path += (path.isEmpty ? "" : "/") + comp
+                    var isDir: ObjCBool = false
+                    if fm.fileExists(atPath: baseDir.appendingPathComponent(path).path, isDirectory: &isDir) {
+                        if !isDir.boolValue {
+                            rows[i].problem = String(localized: "There is a file where the folder should be.")
+                            again = true
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
             var finalPaths: [String: Int] = [:]
             let leaving = Set(rows.filter { $0.problem == nil && ($0.renames || $0.folder != nil) }.map { $0.item.url.standardizedFileURL.path })
             for i in rows.indices where rows[i].problem == nil && (rows[i].renames || rows[i].folder != nil) {
@@ -299,11 +323,7 @@ enum AskValidator {
                 path += (path.isEmpty ? "" : "/") + comp
                 var isDir: ObjCBool = false
                 let full = baseDir.appendingPathComponent(path).path
-                if fm.fileExists(atPath: full, isDirectory: &isDir) {
-                    if !isDir.boolValue, let j = rows.firstIndex(where: { $0.item.url == r.item.url }) {
-                        rows[j].problem = String(localized: "There is a file where the folder should be.")
-                    }
-                } else if !made.contains(path) {
+                if !fm.fileExists(atPath: full, isDirectory: &isDir), !made.contains(path) {
                     made.append(path)
                 }
             }
@@ -391,23 +411,22 @@ enum AskExecutor {
         var inverses: [FileOp] = []
         func fail(_ error: Error) -> Failure { Failure(underlying: error, undo: inverses.isEmpty ? nil : .group(inverses.reversed())) }
 
-        // 1. the folders
+        // 1. the folders (undone by removing them again, and only when they are empty by then)
         var made: [URL] = []
         for rel in again.newFolders {
             let u = base.appendingPathComponent(rel, isDirectory: true)
             do {
                 try fm.createDirectory(at: u, withIntermediateDirectories: false)
                 made.append(u)
-                inverses.append(.trash([u]))
+                inverses.append(.removeEmpty([u]))
             } catch { throw fail(error) }
         }
-        // 2. into folders, straight to the name they get there
-        let moves = rows.compactMap { r -> (from: URL, to: URL)? in
-            guard let f = r.folder else { return nil }
-            return (from: base.appendingPathComponent(r.item.name), to: base.appendingPathComponent(f, isDirectory: true).appendingPathComponent(r.newName))
-        }
-        if !moves.isEmpty {
-            do { inverses.append(try FileOp.moves(moves).perform()) } catch { throw fail(error) }
+        // 2. into folders, straight to the name they get there; each move is recorded as it happens, so a failure
+        // part way leaves exactly the moves that were made to be undone
+        for r in rows {
+            guard let f = r.folder else { continue }
+            let move = (from: base.appendingPathComponent(r.item.name), to: base.appendingPathComponent(f, isDirectory: true).appendingPathComponent(r.newName))
+            do { inverses.append(try FileOp.moves([move]).perform()) } catch { throw fail(error) }
         }
         // 3. names, in place, for the items that stay (after the moves: a name they left may be taken now)
         let renames = rows.filter { $0.folder == nil && $0.renames }.map { (from: $0.item.name, to: $0.newName) }

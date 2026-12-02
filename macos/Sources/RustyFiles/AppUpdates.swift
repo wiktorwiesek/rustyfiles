@@ -32,10 +32,15 @@ struct InstalledApp: Sendable, Equatable {
     let build: String?
     let source: Source
 
-    static func read(_ url: URL) -> InstalledApp {
-        let fm = FileManager.default
+    /// What is known of an app before its Info.plist has been read: its name from the file name.
+    static func placeholder(_ url: URL) -> InstalledApp {
+        InstalledApp(url: url, name: url.deletingPathExtension().lastPathComponent, bundleID: nil, version: nil, build: nil, source: .unreadable)
+    }
+
+    nonisolated static func read(_ url: URL) -> InstalledApp {
         let fallbackName = url.deletingPathExtension().lastPathComponent
-        guard let data = fm.contents(atPath: url.appendingPathComponent("Contents/Info.plist").path), data.count < 2_000_000,
+        // a regular file of reasonable size only: an app from a download can name anything as its Info.plist
+        guard let data = SafeRead.data(url.appendingPathComponent("Contents/Info.plist"), limit: 2_000_000),
             let info = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any]
         else { return InstalledApp(url: url, name: fallbackName, bundleID: nil, version: nil, build: nil, source: .unreadable) }
         let id = info["CFBundleIdentifier"] as? String
@@ -82,6 +87,12 @@ struct InstalledApp: Sendable, Equatable {
 enum FeedAddress {
     /// HTTPS, and not this Mac or a private network: an app's bundle names the address, so the request goes only where
     /// a feed on the internet would be. (Redirects are held to the same rule.)
+    /// Loopback, "this network", private, link-local and shared (carrier-grade NAT, 100.64/10) addresses, by their first two bytes.
+    private static func privateV4(_ a: UInt8, _ b: UInt8) -> Bool {
+        a == 127 || a == 10 || a == 0 || (a == 169 && b == 254) || (a == 172 && (16...31).contains(b)) || (a == 192 && b == 168) || (a == 100 && (64...127).contains(b))
+    }
+
+    /// A host name that resolves to a private address is not caught here: only addresses written out are judged.
     static func isAllowed(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "https", var host = url.host?.lowercased(), !host.isEmpty else { return false }
         if host.hasSuffix(".") { host.removeLast() }
@@ -89,12 +100,15 @@ enum FeedAddress {
         var v4 = in_addr(), v6 = in6_addr()
         if inet_pton(AF_INET, host, &v4) == 1 {
             let b = withUnsafeBytes(of: v4) { Array($0) }
-            return !(b[0] == 127 || b[0] == 10 || b[0] == 0 || (b[0] == 169 && b[1] == 254) || (b[0] == 172 && (16...31).contains(b[1])) || (b[0] == 192 && b[1] == 168))
+            return !privateV4(b[0], b[1])
         }
         if inet_pton(AF_INET6, host, &v6) == 1 {
             let b = withUnsafeBytes(of: v6) { Array($0) }
-            let loopback = b.dropLast().allSatisfy { $0 == 0 } && b.last == 1
-            return !(loopback || b[0] == 0xfe || (b[0] & 0xfe) == 0xfc)
+            // an IPv4 address in IPv6 clothes (::ffff:a.b.c.d, ::a.b.c.d, the NAT64 range) is judged as the IPv4 one
+            let mapped = b[0..<10].allSatisfy { $0 == 0 } && ((b[10] == 0xff && b[11] == 0xff) || (b[10] == 0 && b[11] == 0))
+            let nat64 = b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && b[4..<12].allSatisfy { $0 == 0 }
+            if mapped || nat64 { return privateV4(b[12], b[13]) == false }
+            return !(b[0] == 0xfe || (b[0] & 0xfe) == 0xfc)
         }
         // forms like "127.1" or "2130706433" that a resolver takes as numbers
         if host.allSatisfy({ $0.isNumber || $0 == "." }) || host.hasPrefix("0x") { return false }
@@ -409,14 +423,14 @@ final class AppUpdatesWindow: NSObject, NSTableViewDataSource, NSTableViewDelega
     private static var open: [AppUpdatesWindow] = []
 
     struct Row {
-        let app: InstalledApp
+        var app: InstalledApp
         var result: AppUpdateResult?
     }
 
     /// Shows the window for `urls` (app bundles) and starts checking. `fetch` stands in for the network (the self-test, a demo).
     @discardableResult
     static func show(_ urls: [URL], title: String? = nil, fetch: @escaping AppUpdateCheck.Fetch = AppUpdateNetwork.fetch, system: String = VersionOrder.system, start: Bool = true) -> AppUpdatesWindow {
-        let w = AppUpdatesWindow(apps: urls.map(InstalledApp.read), title: title, fetch: fetch, system: system)
+        let w = AppUpdatesWindow(apps: urls.map(InstalledApp.placeholder), title: title, fetch: fetch, system: system)
         open.append(w)
         w.window.center()
         w.window.makeKeyAndOrderFront(nil)
@@ -510,21 +524,25 @@ final class AppUpdatesWindow: NSObject, NSTableViewDataSource, NSTableViewDelega
     /// Starts the checks: six at a time.
     func begin() {
         guard task == nil else { return }
-        let apps = rows.map(\.app)
+        // the apps are read in the checks themselves, a few at a time, never on the main thread
+        let apps = rows.map(\.app.url)
         let fetch = fetch, system = system
         updateSummary()
         task = Task { [weak self] in
-            await withTaskGroup(of: (Int, AppUpdateResult).self) { group in
+            await withTaskGroup(of: (Int, InstalledApp, AppUpdateResult).self) { group in
                 var next = 0
                 func add() {
                     guard next < apps.count, !Task.isCancelled else { return }
                     let i = next
                     next += 1
-                    group.addTask { (i, await AppUpdateCheck.check(apps[i], fetch: fetch, system: system)) }
+                    group.addTask {
+                        let app = InstalledApp.read(apps[i])
+                        return (i, app, await AppUpdateCheck.check(app, fetch: fetch, system: system))
+                    }
                 }
                 for _ in 0..<min(6, apps.count) { add() }
-                for await (i, result) in group {
-                    await MainActor.run { self?.record(i, result) }
+                for await (i, app, result) in group {
+                    await MainActor.run { self?.record(i, app, result) }
                     add()
                 }
             }
@@ -537,8 +555,9 @@ final class AppUpdatesWindow: NSObject, NSTableViewDataSource, NSTableViewDelega
     /// For a test: waits until every check has ended.
     func waitUntilDone() async { await task?.value }
 
-    private func record(_ i: Int, _ result: AppUpdateResult) {
+    private func record(_ i: Int, _ app: InstalledApp, _ result: AppUpdateResult) {
         guard rows.indices.contains(i) else { return }
+        rows[i].app = app
         rows[i].result = result
         progress.doubleValue = Double(finished)
         updateSummary()

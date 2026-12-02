@@ -14,6 +14,11 @@ enum FileOp: Sendable {
     case movesSkippingTaken([(from: URL, to: URL)])
     /// Finder tags: each item gets exactly these (its inverse puts back what it had).
     case tags([(url: URL, tags: [String])])
+    /// Folders made by an operation: undone by removing each one, but only if it is empty by then (what was put
+    /// in it has been moved out first). Never sent to the Trash with its contents.
+    case removeEmpty([URL])
+    /// Makes the folders (parents first); the redo of `removeEmpty`.
+    case makeFolders([URL])
     indirect case group([FileOp])
 
     /// Does it, and returns what undoes it with the items left alone because their place was taken.
@@ -60,13 +65,38 @@ enum FileOp: Sendable {
             return .moves(back)
         case .tags(let list):
             var back: [(url: URL, tags: [String])] = []
-            for t in list where fm.fileExists(atPath: t.url.path) {
-                let before = (try? t.url.resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? []
-                try (t.url as NSURL).setResourceValue(t.tags, forKey: .tagNamesKey)
-                back.append((url: t.url, tags: before))
+            do {
+                for t in list where fm.fileExists(atPath: t.url.path) {
+                    let before = (try? t.url.resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? []
+                    try (t.url as NSURL).setResourceValue(t.tags, forKey: .tagNamesKey)
+                    back.append((url: t.url, tags: before))
+                }
+            } catch {
+                // the ones already changed get their tags back before the failure is reported
+                for b in back.reversed() { try? (b.url as NSURL).setResourceValue(b.tags, forKey: .tagNamesKey) }
+                if !back.isEmpty { TagStore.edited() }
+                throw error
             }
             if !back.isEmpty { TagStore.edited() }
             return .tags(back)
+        case .removeEmpty(let urls):
+            var removed: [URL] = []
+            for u in urls {
+                // only a real folder with nothing in it (a .DS_Store does not count); anything else stays
+                guard let kids = try? fm.contentsOfDirectory(atPath: u.path), kids.allSatisfy({ $0 == ".DS_Store" }),
+                    (try? u.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true
+                else { continue }
+                try fm.removeItem(at: u)
+                removed.append(u)
+            }
+            return .makeFolders(removed.reversed())
+        case .makeFolders(let urls):
+            var made: [URL] = []
+            for u in urls where !fm.fileExists(atPath: u.path) {
+                try fm.createDirectory(at: u, withIntermediateDirectories: false)
+                made.append(u)
+            }
+            return .removeEmpty(made.reversed())
         case .group(let ops):
             var inverses: [FileOp] = []
             for op in ops { inverses.append(try op.perform()) }

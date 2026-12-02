@@ -1670,6 +1670,7 @@
 "The rustyfiles command": "Polecenie rustyfiles",
 "The “rustyfiles” in %@ was not installed by rustyfiles. It was left alone.": "„rustyfiles” w %@ nie zostało zainstalowane przez rustyfiles. Zostało nietknięte.",
 "There is a file where the folder should be.": "Tam, gdzie ma być folder, leży plik.",
+"The folder it goes into is moved or renamed in this plan.": "Folder docelowy jest w tym planie przenoszony lub przemianowywany.",
 "There is already a different “rustyfiles” in %@. It was left alone.": "W %@ jest już inne „rustyfiles”. Zostało nietknięte.",
 "They can be made again by building the project. ⌘Z puts them back.": "Można je odtworzyć, budując projekt. ⌘Z je przywróci.",
 "This Mac can’t run Apple Intelligence.": "Ten Mac nie obsługuje Apple Intelligence.",

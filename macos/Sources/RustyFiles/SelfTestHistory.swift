@@ -71,7 +71,7 @@ enum HistorySelfTest {
                 switch op {
                 case .moves(let p), .movesSkippingTaken(let p): for pair in p where pair.from.pathComponents.contains(".Trash") { try? fm.removeItem(at: pair.from) }
                 case .group(let ops): ops.forEach(walk)
-                case .trash, .tags: break
+                case .trash, .tags, .removeEmpty, .makeFolders: break
                 }
             }
             if let e = s.entry(id) { walk(e.op) }

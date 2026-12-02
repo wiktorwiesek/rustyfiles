@@ -67,7 +67,10 @@ struct ProjectArtifact: Sendable, Identifiable {
     var files: Int?
 
     var id: String { name }
-    var isSelectedByDefault: Bool { role != .environment }
+    /// A name that might hold someone's own work (`dist`, `build`, `bin`, `vendor`): listed, but ticked only once git
+    /// says it ignores the folder.
+    var uncertain = false
+    var isSelectedByDefault: Bool { role != .environment && !uncertain }
     var isMeasured: Bool { bytes != nil }
 }
 
@@ -112,7 +115,9 @@ enum ProjectDetector {
         }
         var info = ProjectInfo(folder: folder, kinds: [], artifacts: [], scripts: [])
         func artifact(_ name: String, _ kind: ProjectKind, _ role: ProjectArtifact.Role) {
-            if let u = dir(name) { info.artifacts.append(ProjectArtifact(name: name, urls: [u], kind: kind, role: role)) }
+            if let u = dir(name) {
+                info.artifacts.append(ProjectArtifact(name: name, urls: [u], kind: kind, role: role, uncertain: ["dist", "build", "vendor", "coverage"].contains(name)))
+            }
         }
 
         // Node
@@ -174,7 +179,7 @@ enum ProjectDetector {
                     let u = p.appendingPathComponent(n)
                     guard let v = try? u.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]), v.isDirectory == true, v.isSymbolicLink != true else { continue }
                     let rel = relative(u, to: folder)
-                    info.artifacts.append(ProjectArtifact(name: rel, urls: [u], kind: .dotnet, role: .build))
+                    info.artifacts.append(ProjectArtifact(name: rel, urls: [u], kind: .dotnet, role: .build, uncertain: true))
                 }
             }
         }
@@ -182,7 +187,7 @@ enum ProjectDetector {
         // Python
         let pythonMarkers = ["pyproject.toml", "requirements.txt", "setup.py", "setup.cfg", "Pipfile"]
         if pythonMarkers.contains(where: has) {
-            let pyproject = has("pyproject.toml") ? (try? String(contentsOf: folder.appendingPathComponent("pyproject.toml"), encoding: .utf8)) ?? "" : ""
+            let pyproject = has("pyproject.toml") ? SafeRead.text(folder.appendingPathComponent("pyproject.toml")) ?? "" : ""
             let tool = has("uv.lock") ? "uv" : (has("poetry.lock") || pyproject.contains("[tool.poetry]")) ? "Poetry" : has("Pipfile") ? "Pipenv" : "pip"
             info.kinds.append(ProjectKindInfo(kind: .python, detail: tool))
             for (n, target) in tomlScripts(pyproject) {
@@ -232,7 +237,7 @@ enum ProjectDetector {
 
     /// The `scripts` of a package.json, the usual ones first.
     nonisolated static func packageScripts(_ file: URL) -> [(String, String)] {
-        guard let data = try? Data(contentsOf: file), let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        guard let data = SafeRead.data(file), let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
             let scripts = json["scripts"] as? [String: Any]
         else { return [] }
         let usual = ["dev", "start", "build", "test", "lint", "preview"]
@@ -246,7 +251,7 @@ enum ProjectDetector {
     /// Targets of a Makefile that someone would run: not pattern rules, not `.PHONY` and friends, not variable
     /// assignments (`A := b`). The text after `##` on the same line is its description.
     nonisolated static func makeTargets(_ file: URL) -> [(name: String, help: String)] {
-        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
+        guard let text = SafeRead.text(file) else { return [] }
         var out: [(name: String, help: String)] = []
         var seen = Set<String>()
         for raw in text.split(separator: "\n", omittingEmptySubsequences: true).prefix(5000) {
@@ -312,7 +317,8 @@ enum ProjectDetector {
         for c in children {
             let v = try? c.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             guard v?.isDirectory == true, v?.isSymbolicLink != true,
-                let plist = NSDictionary(contentsOf: c.appendingPathComponent("info.plist")),
+                let data = SafeRead.data(c.appendingPathComponent("info.plist")),
+                let plist = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
                 let path = plist["WorkspacePath"] as? String
             else { continue }
             if wanted.contains(URL(fileURLWithPath: path).standardizedFileURL.path) { out.append(c) }
@@ -327,6 +333,8 @@ enum ProjectDetector {
         func isProject(_ n: String) -> Bool { n.hasSuffix(".csproj") || n.hasSuffix(".fsproj") || n.hasSuffix(".vbproj") }
         var out: [URL] = []
         if names.contains(where: isProject) { out.append(folder) }
+        // folders below are looked at only for a solution: a plain listing of ~ must not walk ~/Library and ~/Pictures
+        guard names.contains(where: { $0.hasSuffix(".sln") || $0.hasSuffix(".slnx") }) else { return out }
         for n in names.sorted() where !n.hasPrefix(".") && !skip.contains(n) {
             let u = folder.appendingPathComponent(n)
             guard let v = try? u.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]), v.isDirectory == true, v.isSymbolicLink != true else { continue }
@@ -378,14 +386,54 @@ enum ProjectDetector {
     nonisolated static func untracked(_ artifacts: [ProjectArtifact], in folder: URL) -> [ProjectArtifact] {
         guard !artifacts.isEmpty, GitRepo.repoRoot(folder) != nil else { return artifacts }
         // git is asked about the folders themselves: anything tracked inside one makes it not an artifact
+        // (--literal-pathspecs: a folder named ":(exclude)x" is a name, not a pattern)
         let paths = artifacts.flatMap(\.urls).map { relative($0, to: folder) }
-        let (status, out, _) = GitRepo.run(["ls-files", "-z", "--"] + paths, in: folder)
+        let (status, out, _) = GitRepo.run(["--literal-pathspecs", "ls-files", "-z", "--"] + paths, in: folder)
         guard status == 0 else { return [] }
         let tracked = out.split(separator: "\0").map(String.init)
-        return artifacts.filter { a in
+        var kept = artifacts.filter { a in
             let rels = a.urls.map { relative($0, to: folder) }
             return !tracked.contains { t in rels.contains { t == $0 || t.hasPrefix($0 + "/") } }
         }
+        // a name that might hold own work is ticked only when git ignores it
+        let doubtful = kept.flatMap { $0.uncertain ? $0.urls : [] }.map { relative($0, to: folder) }
+        if !doubtful.isEmpty {
+            let (code, ignoredOut, _) = GitRepo.run(["check-ignore", "-z", "--stdin"], in: folder, input: Data((doubtful.joined(separator: "\0") + "\0").utf8))
+            if code <= 1 {
+                let ignored = Set(ignoredOut.split(separator: "\0").map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "/")) })
+                for i in kept.indices where kept[i].uncertain {
+                    if kept[i].urls.allSatisfy({ ignored.contains(relative($0, to: folder)) }) { kept[i].uncertain = false }
+                }
+            }
+        }
+        return kept
+    }
+}
+
+/// Reads a file that a repository, an archive or an app hands over: only a regular file (a link is followed first, so
+/// `package.json -> /dev/zero` is a device and refused; a FIFO is refused before it can block), and not more than `limit`
+/// bytes.
+enum SafeRead {
+    nonisolated static func data(_ url: URL, limit: Int = 1_000_000) -> Data? {
+        let path = url.resolvingSymlinksInPath().path
+        let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size <= off_t(limit) else { return nil }
+        var out = Data()
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while out.count <= limit {
+            let n = read(fd, &buffer, buffer.count)
+            if n < 0 { return nil }
+            if n == 0 { break }
+            out.append(contentsOf: buffer[0..<n])
+        }
+        return out.count <= limit ? out : nil
+    }
+
+    nonisolated static func text(_ url: URL, limit: Int = 1_000_000) -> String? {
+        data(url, limit: limit).flatMap { String(data: $0, encoding: .utf8) }
     }
 }
 
@@ -454,13 +502,15 @@ enum ProjectActions {
     nonisolated static func commandFile(_ script: ProjectScript) -> String {
         let q = ToolCommand.quote
         let ended = String(localized: "exit code")
+        // the command is handed to the user's shell as data, in the environment, and run by /bin/sh from the folder:
+        // their startup files can't change where it runs, and their shell never parses the quoting
         return """
             #!/bin/sh
             cd \(q(script.directory.path)) || exit 1
-            rf_command=\(q(script.command))
-            printf '$ %s\\n' "$rf_command"
+            export RF_DIR=\(q(script.directory.path)) RF_COMMAND=\(q(script.command))
+            printf '$ %s\\n' "$RF_COMMAND"
             rf_shell="${SHELL:-/bin/zsh}"
-            "$rf_shell" -lic "$rf_command"
+            "$rf_shell" -lic 'cd "$RF_DIR" && exec /bin/sh -c "$RF_COMMAND"'
             rf_status=$?
             printf '\\n[%s %d]\\n' \(q(ended)) "$rf_status"
             exec "$rf_shell" -l
