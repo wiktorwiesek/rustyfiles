@@ -56,6 +56,18 @@ enum FolderHistory {
         try? FileManager.default.removeItem(at: file)
     }
 
+    /// The folders visited most often (at least twice), for the sidebar's Frequent section; the favorites and the
+    /// home folder are left out, and ones that are gone.
+    static func frequent(limit: Int, skipping: Set<String>) -> [URL] {
+        topVisited(entries, limit: limit, skipping: skipping, home: FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path, exists: { FileManager.default.fileExists(atPath: $0) })
+    }
+
+    static func topVisited(_ entries: [Entry], limit: Int, skipping: Set<String>, home: String, exists: (String) -> Bool) -> [URL] {
+        entries.filter { $0.visits >= 2 && $0.path != home && !skipping.contains($0.path) && exists($0.path) }
+            .sorted { $0.visits != $1.visits ? $0.visits > $1.visits : $0.last > $1.last }
+            .prefix(limit).map { URL(fileURLWithPath: $0.path) }
+    }
+
     /// The folders, most visited and most recent first; ones that are gone are left out.
     static var folders: [Entry] {
         let now = Date().timeIntervalSince1970
@@ -85,6 +97,8 @@ struct PaletteEntry {
     let hint: String
     /// A picture in place of the icon (an app's, for "Open with").
     var image: NSImage? = nil
+    /// The line saying how the typed text was understood: shown, not picked.
+    var isInfo = false
     let run: @MainActor () -> Void
 }
 
@@ -116,6 +130,10 @@ final class CommandPalette: NSObject, NSTextFieldDelegate, NSTableViewDataSource
     private weak var controller: BrowserWindowController?
     private var all: [PaletteEntry] = []
     private var shown: [PaletteEntry] = []
+    /// The commands and folders that match what is typed, and the index's files and folders beside them.
+    private var base: [PaletteEntry] = []
+    private var indexHits: [IndexHit] = []
+    private var indexQuery: IndexQuery?
     private let panel: PalettePanel
     private let field = NSTextField()
     private let table = NSTableView()
@@ -329,10 +347,55 @@ final class CommandPalette: NSObject, NSTextFieldDelegate, NSTableViewDataSource
                 }, at: 0)
             }
         }
-        shown = Array(list.prefix(200))
+        base = list
+        indexHits = []
+        indexQuery = nil
+        // the index: files and folders by name, and plain words read as a query ("pdfs from last month")
+        if mode == .all, !q.isEmpty, IndexService.shared.enabled {
+            indexQuery = IndexService.shared.parse(q)
+            if q.count >= 2 {
+                if IndexService.shared.ready {
+                    IndexService.shared.search(q, channel: "palette", options: IndexService.shared.searchOptions(scope: nil, hidden: false, limit: 30)) { [weak self] a in
+                        guard let self, self.field.stringValue.trimmingCharacters(in: .whitespaces) == q else { return }
+                        self.indexHits = a.hits
+                        self.indexQuery = a.query
+                        self.applyShown()
+                    }
+                } else {
+                    IndexService.shared.start()
+                }
+            }
+        }
+        applyShown()
+    }
+
+    /// The rows: the commands and folders, with the index's results after them (first, with a line saying how it was read, when
+    /// the text is a plain-word query).
+    private func applyShown() {
+        var out = base
+        let structured = indexQuery.map(QueryChips.isStructured) ?? false
+        let extra = indexHits.map(hitEntry)
+        if structured, let q = indexQuery {
+            let info = PaletteEntry(title: QueryChips.line(q), detail: "", icon: "sparkles", hint: indexHits.isEmpty ? "" : String(localized: "\(indexHits.count.formatted()) found"), isInfo: true) {}
+            out = [info] + extra + Array(base.prefix(extra.isEmpty ? 8 : 4))
+        } else if !extra.isEmpty {
+            out = Array(base.prefix(6)) + extra
+        }
+        shown = Array(out.prefix(200))
         table.reloadData()
-        if !shown.isEmpty { table.selectRowIndexes([0], byExtendingSelection: false) }
+        let first = shown.firstIndex { !$0.isInfo }
+        if let first { table.selectRowIndexes([first], byExtendingSelection: false) }
         resize()
+    }
+
+    private func hitEntry(_ h: IndexHit) -> PaletteEntry {
+        let url = URL(fileURLWithPath: h.path)
+        let icon = NSWorkspace.shared.icon(forFile: h.path)
+        icon.size = NSSize(width: 16, height: 16)
+        return PaletteEntry(title: url.lastPathComponent, detail: HitRow.shortPath(h.path), icon: h.isDir ? "folder" : "file", hint: h.isDir ? "" : formatSize(bytes: h.size), image: icon) { [weak controller] in
+            IndexService.shared.recordUse(url)
+            if h.isDir { controller?.navigate(to: url) } else { controller?.navigate(to: url.deletingLastPathComponent(), selecting: url.lastPathComponent) }
+        }
     }
 
     // MARK: view
@@ -350,7 +413,7 @@ final class CommandPalette: NSObject, NSTextFieldDelegate, NSTableViewDataSource
         field.focusRingType = .none
         field.font = .systemFont(ofSize: 17)
         field.placeholderString = switch mode {
-        case .all: String(localized: "Type a command, a folder or a path")
+        case .all: IndexPrefs.enabled ? String(localized: "Type a command, a file, a folder or what to find") : String(localized: "Type a command, a folder or a path")
         case .folders: String(localized: "Go to a folder you visited")
         case .tabs: String(localized: "Search open and closed tabs")
         }
@@ -378,7 +441,13 @@ final class CommandPalette: NSObject, NSTextFieldDelegate, NSTableViewDataSource
         root.addSubview(scroll)
     }
 
+    private var indexObserver: NSObjectProtocol?
+
     private func present(over parent: NSWindow) {
+        // a scan that finishes while the palette is open fills in its results
+        indexObserver = NotificationCenter.default.addObserver(forName: .rfIndexChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { if self?.field.stringValue.isEmpty == false { self?.refilter() } }
+        }
         refilter()
         let f = parent.frame
         let h = panel.frame.height
@@ -404,6 +473,7 @@ final class CommandPalette: NSObject, NSTextFieldDelegate, NSTableViewDataSource
     func close() {
         guard Self.current === self else { return }
         Self.current = nil
+        if let indexObserver { NotificationCenter.default.removeObserver(indexObserver) }
         panel.onResign = nil
         panel.parent?.removeChildWindow(panel)
         panel.orderOut(nil)
@@ -438,12 +508,15 @@ final class CommandPalette: NSObject, NSTextFieldDelegate, NSTableViewDataSource
 
     private func move(_ by: Int) {
         guard !shown.isEmpty else { return }
-        let row = min(max(table.selectedRow + by, 0), shown.count - 1)
+        let first = shown[0].isInfo ? 1 : 0
+        let row = min(max(table.selectedRow + by, first), shown.count - 1)
         table.selectRowIndexes([row], byExtendingSelection: false)
         table.scrollRowToVisible(row)
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { shown.count }
+
+    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { !shown[row].isInfo }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let cell = (tableView.makeView(withIdentifier: PaletteRow.id, owner: nil) as? PaletteRow) ?? PaletteRow()
@@ -506,6 +579,22 @@ private final class PaletteRow: NSTableCellView {
         guard let e = entry else { return }
         let p = Palette.of(self)
         let h = bounds.height
+        if e.isInfo {
+            Draw.icon("sparkles", in: NSRect(x: 8, y: 0, width: 24, height: h), size: 15, color: p.accent)
+            let para = NSMutableParagraphStyle()
+            para.lineBreakMode = .byTruncatingTail
+            let hintW: CGFloat = e.hint.isEmpty ? 0 : 90
+            (e.title as NSString).draw(
+                in: NSRect(x: 40, y: (h - 17) / 2, width: bounds.width - 52 - hintW, height: 17), withAttributes: [.font: NSFont.systemFont(ofSize: 12.5, weight: .medium), .foregroundColor: p.accent, .paragraphStyle: para])
+            if !e.hint.isEmpty {
+                let right = NSMutableParagraphStyle()
+                right.alignment = .right
+                (e.hint as NSString).draw(
+                    in: NSRect(x: bounds.width - hintW - 12, y: (h - 16) / 2, width: hintW, height: 16),
+                    withAttributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: p.textTertiary, .paragraphStyle: right])
+            }
+            return
+        }
         if let image = e.image {
             image.draw(in: NSRect(x: 12, y: (h - 16) / 2, width: 16, height: 16), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
         } else {

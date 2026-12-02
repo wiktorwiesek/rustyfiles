@@ -227,6 +227,7 @@ enum SelfTest {
         RenameSelfTest.run(root: root, check: check)
         HistorySelfTest.run(root: root, check: check)
         SelectSearchTest.run(check)
+        IndexSelfTest.run(root: root, check: check)
 
         let tileItem = TileItem()
         tileItem.tile.hoverPoint = NSPoint(x: 10, y: 10)

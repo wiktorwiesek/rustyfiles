@@ -251,6 +251,16 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
     var searchHint: () -> String = { String(localized: "Filter by name · Enter searches subfolders") }
     /// Whether Enter searches with nothing typed (criteria are set).
     var searchWithoutText: () -> Bool = { false }
+    /// ↓ and ↑ in the filter move the pick in the results under it (false: there are none).
+    var onMove: ((Int) -> Bool)?
+    /// Enter opens the result that was picked (false: none was).
+    var onOpenPicked: (() -> Bool)?
+    /// The filter or the path was closed.
+    var onEnded: (() -> Void)?
+    /// A path is being typed: folders are offered for it.
+    var onPathText: ((String) -> Void)?
+    /// Tab completes the path with the folder picked (or the first); false when none is offered.
+    var onComplete: (() -> String?)?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -344,6 +354,7 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
     /// Back to the breadcrumb (a filter is cleared).
     func end() {
         if mode == .filter { onFilter?("") }
+        onEnded?()
         mode = .breadcrumb
         field.isHidden = true
         breadcrumb.isHidden = false
@@ -361,16 +372,20 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
 
     func controlTextDidChange(_ note: Notification) {
         if mode == .filter { onFilter?(field.stringValue) }
+        if mode == .path { onPathText?(field.stringValue) }
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         switch selector {
         case #selector(NSResponder.insertNewline(_:)):
             if mode == .path {
+                // a folder picked from the list is gone to
+                if onOpenPicked?() == true { return true }
                 let text = field.stringValue
                 end()
                 onSubmitPath?(text)
             } else {
+                if onOpenPicked?() == true { return true }
                 // Enter in the filter searches the subfolders too (Location::Search)
                 let text = field.stringValue
                 guard !text.trimmingCharacters(in: .whitespaces).isEmpty || searchWithoutText() else {
@@ -383,6 +398,16 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
             return true
         case #selector(NSResponder.cancelOperation(_:)):
             end()
+            return true
+        case #selector(NSResponder.moveDown(_:)):
+            return mode != .breadcrumb && onMove?(1) == true
+        case #selector(NSResponder.moveUp(_:)):
+            return mode != .breadcrumb && onMove?(-1) == true
+        case #selector(NSResponder.insertTab(_:)):
+            guard mode == .path, let path = onComplete?() else { return false }
+            field.stringValue = path
+            field.currentEditor()?.selectedRange = NSRange(location: (path as NSString).length, length: 0)
+            onPathText?(path)
             return true
         default:
             return false

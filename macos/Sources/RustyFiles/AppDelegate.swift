@@ -252,6 +252,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 BulkRenameSheet.show(urls, over: self?.controllers.first?.window, preset: RenamePreset(name: "Demo", rules: rules)) { _ in }
             }
         }
+        // RF_INDEX_ROOTS=<folder>[:<folder>…] and RF_INDEX_DIR=<folder> (development): the file-name index scans those folders and
+        // keeps itself there, and starts at launch; the index otherwise starts at first use
+        if ProcessInfo.processInfo.environment["RF_INDEX_ROOTS"] != nil { IndexService.shared.start() } else { IndexService.shared.startIfBuilt() }
+        // RF_DEMO_SAVED=<name>|<text>|<folder>[;…] (development): these searches are the saved searches of the sidebar
+        if let spec = ProcessInfo.processInfo.environment["RF_DEMO_SAVED"] {
+            SavedSearches.all = []
+            for item in spec.split(separator: ";") {
+                let p = item.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+                guard p.count == 3 else { continue }
+                var o = SearchOptions()
+                o.engine = .index
+                SavedSearches.add(name: p[0], url: BrowserTab.searchURL(root: URL(fileURLWithPath: p[2]), query: p[1], options: o))
+            }
+        }
+        // RF_DEMO_INDEX_TYPE=<text>[|pick] (development): the search field typed into, with the index's results under it
+        // (one picked with |pick); RF_DEMO_INDEX_PATH=<text>: the address bar typed into, with the folders offered for it
+        if let spec = ProcessInfo.processInfo.environment["RF_DEMO_INDEX_TYPE"] {
+            let parts = spec.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.controllers.first?.demoIndexType(parts[0], pick: parts.count > 1) }
+        }
+        if let text = ProcessInfo.processInfo.environment["RF_DEMO_INDEX_PATH"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.controllers.first?.demoIndexPath(text) }
+        }
+        // RF_DEMO_DUPES=1 (development): the second copy of the first group is the one that stays
+        if ProcessInfo.processInfo.environment["RF_DEMO_DUPES"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.controllers.first?.list.demoDuplicates() }
+        }
         // RF_DEMO_PALETTE=all|folders|tabs[:query] (development): the command palette, typed into
         if let spec = ProcessInfo.processInfo.environment["RF_DEMO_PALETTE"] {
             let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)
@@ -302,6 +329,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let p = SettingsPage.allCases.first(where: { "\($0)" == page }) { wc.showSettingsPage(p) }
                 // RF_DEMO_SETTINGS_SEARCH=<text> (development): typed into the settings search
                 if let q = ProcessInfo.processInfo.environment["RF_DEMO_SETTINGS_SEARCH"] { wc.list.demoSettingsSearch(q) }
+            } else if let env, ["recents", "large", "duplicates"].contains(env) {
+                // RF_START=recents|large|duplicates: the index's lists
+                openWindow(at: env == "recents" ? BrowserTab.recentsURL : env == "large" ? BrowserTab.largeURL : BrowserTab.duplicatesURL)
             } else if let env, env.hasPrefix("diskusage:") {
                 // RF_START=diskusage:<folder>
                 openWindow(at: BrowserTab.diskUsageURL(URL(fileURLWithPath: String(env.dropFirst("diskusage:".count)))))
@@ -314,6 +344,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let kv = item.split(separator: "=", maxSplits: 1).map(String.init)
                     switch kv[0] {
                     case "spotlight": options.engine = .spotlight
+                    case "index": options.engine = .index
                     case "content": options.scope = .content
                     case "both": options.scope = .both
                     case "flat": options.subfolders = false

@@ -25,6 +25,9 @@ rf-core = { path = "../rf-core" }
 rf-archive = { path = "../rf-archive" }
 rf-nearby = { path = "../rf-nearby" }
 rayon = "1"
+# for the file-name index: both are already in the build through rf-core
+regex = "1"
+memchr = "2"
 thiserror = "2"
 anyhow = "1"
 uniffi = { version = "0.32", features = ["cli"] }

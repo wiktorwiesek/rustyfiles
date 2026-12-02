@@ -142,13 +142,15 @@ extension AppSettings {
     // MARK: sidebar and Home sections
 
     enum SidebarSection: String, CaseIterable {
-        case libraries, pinned, sessions, cloud, tree, tags, drives
+        case libraries, pinned, frequent, search, sessions, cloud, tree, tags, drives
 
         var title: String {
             switch self {
             case .cloud: String(localized: "Cloud")
             case .libraries: String(localized: "Applications and Library")
             case .pinned: String(localized: "Pinned")
+            case .frequent: String(localized: "Frequent folders")
+            case .search: String(localized: "Search: Recents, large files, saved searches")
             case .sessions: String(localized: "Sessions")
             case .tree: String(localized: "Folder tree")
             case .tags: String(localized: "Tags")

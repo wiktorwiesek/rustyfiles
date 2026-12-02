@@ -151,3 +151,8 @@ inbox
 move-horizontal
 arrow-down
 ellipsis
+weight
+star
+bookmark
+file-search
+trending-up
