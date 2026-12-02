@@ -14,10 +14,19 @@ enum WOFF {
         let flavor = u32(4), count = u16(12)
         guard count > 0, count < 256, data.count >= 44 + count * 20 else { return nil }
         var tables: [(tag: Int, body: Data, checksum: Int)] = []
+        // all the tables together may not inflate past this, however the entries overlap
+        var total = 0
+        var ranges: [Range<Int>] = []
         for i in 0..<count {
             let e = 44 + i * 20
             let offset = u32(e + 4), comp = u32(e + 8), orig = u32(e + 12)
             guard offset >= 0, comp >= 0, offset + comp <= data.count, orig <= 64 << 20 else { return nil }
+            total += orig
+            guard total <= 64 << 20 else { return nil }
+            // tables never share bytes in a real font
+            let range = offset..<offset + comp
+            guard !ranges.contains(where: { $0.overlaps(range) && !range.isEmpty }) else { return nil }
+            ranges.append(range)
             let raw = data.subdata(in: offset..<offset + comp)
             if comp < orig {
                 // zlib: two header bytes, raw deflate, a checksum; the decoder wants only the deflate part

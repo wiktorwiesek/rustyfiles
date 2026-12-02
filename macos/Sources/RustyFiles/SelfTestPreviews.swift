@@ -81,6 +81,7 @@ enum PreviewsSelfTest {
         fonts(check)
         web(dir, check)
         QuickLookSelfTest.run(in: dir, check: check)
+        HostileSelfTest.run(in: dir, check: check)
     }
 
     private static func kinds(_ check: Check) {

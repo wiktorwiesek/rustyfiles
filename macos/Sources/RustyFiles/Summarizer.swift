@@ -36,7 +36,12 @@ enum Summarizer {
                 out += (doc.page(at: i)?.string ?? "") + "\n"
                 if out.count > textLimit { break }
             }
-        } else if ["docx", "doc", "odt", "rtf", "html", "htm"].contains(ext) {
+        } else if ["html", "htm"].contains(ext) {
+            // the app's own tag stripping: AppKit's HTML importer needs the main thread and may fetch what the page links to
+            if let prefix = try? PreviewText.readPrefix(url, limit: 2 << 20), PreviewText.looksLikeText(prefix.data) {
+                out = stripHTML(PreviewText.decode(prefix.data, truncated: prefix.truncated))
+            }
+        } else if ["docx", "doc", "odt", "rtf"].contains(ext) {
             let attributed = try? NSAttributedString(url: url, options: [:], documentAttributes: nil)
             out = attributed?.string ?? ""
         } else if let prefix = try? PreviewText.readPrefix(url, limit: 512 << 10), PreviewText.looksLikeText(prefix.data) {
@@ -44,6 +49,38 @@ enum Summarizer {
         }
         out = out.replacingOccurrences(of: "\u{00AD}", with: "").split(whereSeparator: { $0 == "\n" || $0 == "\r" }).joined(separator: "\n")
         return out.count > 80 ? String(out.prefix(textLimit)) : nil
+    }
+
+    /// The text of an HTML page: scripts and styles dropped, tags removed, the common entities decoded.
+    nonisolated static func stripHTML(_ html: String) -> String {
+        var out = ""
+        out.reserveCapacity(html.count / 2)
+        var tag = ""
+        var inTag = false
+        var skipping: String?
+        for c in html {
+            if inTag {
+                if c == ">" {
+                    inTag = false
+                    let name = tag.lowercased().drop { $0 == "/" }.prefix { $0.isLetter || $0.isNumber }
+                    if let s = skipping {
+                        if tag.hasPrefix("/"), name == s { skipping = nil }
+                    } else if !tag.hasPrefix("/"), name == "script" || name == "style" {
+                        skipping = String(name)
+                    }
+                    if ["p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"].contains(String(name)) { out.append("\n") } else { out.append(" ") }
+                } else if tag.count < 200 { tag.append(c) }
+            } else if c == "<" {
+                inTag = true
+                tag = ""
+            } else if skipping == nil {
+                out.append(c)
+            }
+        }
+        for (entity, text) in [("&nbsp;", " "), ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'")] {
+            out = out.replacingOccurrences(of: entity, with: text)
+        }
+        return out
     }
 
     /// The sentences that carry the text: each is scored by how often its longer words occur in the whole text, and the

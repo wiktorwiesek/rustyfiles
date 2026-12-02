@@ -72,17 +72,23 @@ struct JSONLexer {
 }
 
 enum JSONFormat {
+    nonisolated static let maxOutput = 12 << 20
+
     /// `bytes` re-indented with two spaces; `problem` says what is wrong with the text, if anything
     /// (the formatted text is still returned, as far as it could be made).
     nonisolated static func format(_ bytes: UnsafeBufferPointer<UInt8>, truncated: Bool) -> (text: String, problem: String?) {
         var lexer = JSONLexer(bytes)
         var tokens: [JSONLexer.Token] = []
-        while let t = lexer.next() { tokens.append(t) }
+        var tooMany = false
+        while let t = lexer.next() {
+            tokens.append(t)
+            if tokens.count >= 1_500_000 { tooMany = true; break }
+        }
         var out = [UInt8]()
         out.reserveCapacity(bytes.count + bytes.count / 4)
         var depth = 0
         var lineStart = true
-        var problem: String?
+        var problem: String? = tooMany ? String(localized: "Only the first part is formatted: the rest is too large.") : nil
         var stack: [UInt8] = []
         func indent() { out.append(contentsOf: [UInt8](repeating: 0x20, count: min(depth, 64) * 2)) }
         func newline() {
@@ -97,6 +103,11 @@ enum JSONFormat {
         var previous: JSONLexer.Kind?
         var k = 0
         while k < tokens.count {
+            // deeply nested input makes far more output than input: the formatting stops at a bound
+            if out.count > maxOutput {
+                problem = problem ?? String(localized: "Only the first part is formatted: the rest is too large.")
+                break
+            }
             let t = tokens[k]
             switch t.kind {
             case .open:

@@ -33,6 +33,7 @@ final class SQLiteDatabase: @unchecked Sendable {
         guard sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else {
             let why = db.map { String(cString: sqlite3_errmsg($0)) } ?? ""
             sqlite3_close(db)
+            db = nil
             throw PreviewReadError.corrupt(why)
         }
         sqlite3_exec(db, "PRAGMA query_only=1", nil, nil, nil)

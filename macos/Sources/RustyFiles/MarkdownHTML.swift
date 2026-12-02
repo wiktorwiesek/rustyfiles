@@ -55,7 +55,16 @@ enum MarkdownHTML {
 
     // MARK: blocks
 
+    /// How much text may go through the emphasis patterns in one render, and the longest piece that may: the patterns
+    /// are quadratic on hostile lines, so past these limits text is only escaped.
+    private final class Budget { var left = 100_000 }
+    private nonisolated static let maxFormatted = 1_000
+    private nonisolated static let maxQuoteDepth = 12
+    private nonisolated static let budgetKey = "rf.markdown.budget"
+
     nonisolated static func render(_ markdown: String) -> String {
+        Thread.current.threadDictionary[budgetKey] = Budget()
+        defer { Thread.current.threadDictionary.removeObject(forKey: budgetKey) }
         var text = markdown.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         var out = ""
         // front matter: shown as code
@@ -64,10 +73,10 @@ enum MarkdownHTML {
             text = String(text[end.upperBound...])
         }
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        return out + blocks(lines)
+        return out + blocks(lines, depth: 0)
     }
 
-    private nonisolated static func blocks(_ lines: [String]) -> String {
+    private nonisolated static func blocks(_ lines: [String], depth: Int) -> String {
         var out = ""
         var i = 0
         func indentOf(_ s: String) -> Int {
@@ -152,7 +161,7 @@ enum MarkdownHTML {
                 }
             }
             if isRule(line), indentOf(line) < 4 { out += "<hr>"; i += 1; continue }
-            if t.first == ">" {
+            if t.first == ">", depth < maxQuoteDepth {
                 var quote: [String] = []
                 while i < lines.count, !isBlank(lines[i]) {
                     var s = lines[i].drop { $0 == " " }
@@ -160,7 +169,7 @@ enum MarkdownHTML {
                     quote.append(String(s))
                     i += 1
                 }
-                out += "<blockquote>" + blocks(quote) + "</blockquote>"
+                out += "<blockquote>" + blocks(quote, depth: depth + 1) + "</blockquote>"
                 continue
             }
             if i + 1 < lines.count, line.contains("|"), isTableRule(lines[i + 1]) {
@@ -293,6 +302,9 @@ enum MarkdownHTML {
     private nonisolated static func format(_ s: String) -> String {
         guard !s.isEmpty else { return "" }
         var t = escape(s)
+        let budget = Thread.current.threadDictionary[budgetKey] as? Budget
+        guard s.utf16.count <= maxFormatted, (budget?.left ?? Int.max) >= s.utf16.count else { return t }
+        budget?.left -= s.utf16.count
         for (re, template) in patterns {
             t = re.stringByReplacingMatches(in: t, range: NSRange(t.startIndex..., in: t), withTemplate: template)
         }

@@ -355,23 +355,34 @@ final class EPUBSchemeHandler: NSObject, WKURLSchemeHandler {
         }
     }
 
+    /// Tasks WebKit has stopped: answering one afterwards raises an exception. Touched on the main thread only.
+    private var stopped = Set<ObjectIdentifier>()
+
+    /// Unpacking happens off the main thread; the answer goes back to WebKit on it.
     func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
         guard let url = task.request.url else { return task.didFailWithError(URLError(.badURL)) }
         let path = String(url.path.dropFirst()).removingPercentEncoding ?? ""
-        guard let entry = book.zip.entry(named: path), let data = try? book.zip.read(entry, limit: PreviewLimits.epubResourceBytes).data else {
-            return task.didFailWithError(URLError(.fileDoesNotExist))
+        let zip = book.zip
+        let id = ObjectIdentifier(task)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let data = zip.entry(named: path).flatMap { try? zip.read($0, limit: PreviewLimits.epubResourceBytes).data }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.stopped.remove(id) != nil { return }
+                guard let data else { return task.didFailWithError(URLError(.fileDoesNotExist)) }
+                let type = Self.mime(path)
+                var headers = ["Content-Type": type.hasPrefix("text/") ? type + "; charset=utf-8" : type, "Content-Length": String(data.count)]
+                if type == "text/html" {
+                    headers["Content-Security-Policy"] = "default-src 'none'; img-src rfepub: data:; style-src rfepub: 'unsafe-inline'; font-src rfepub: data:"
+                }
+                task.didReceive(HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!)
+                task.didReceive(data)
+                task.didFinish()
+            }
         }
-        let type = Self.mime(path)
-        var headers = ["Content-Type": type.hasPrefix("text/") ? type + "; charset=utf-8" : type, "Content-Length": String(data.count)]
-        if Self.mime(path) == "text/html" {
-            headers["Content-Security-Policy"] = "default-src 'none'; img-src rfepub: data:; style-src rfepub: 'unsafe-inline'; font-src rfepub: data:"
-        }
-        task.didReceive(HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!)
-        task.didReceive(data)
-        task.didFinish()
     }
 
-    func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) {}
+    func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) { stopped.insert(ObjectIdentifier(task)) }
 }
 
 /// An EPUB's chapters, one at a time, with a list of them and previous / next buttons.

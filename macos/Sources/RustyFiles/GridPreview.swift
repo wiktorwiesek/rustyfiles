@@ -358,6 +358,14 @@ final class GridPreviewView: FlippedView, NSTableViewDataSource, NSTableViewDele
         }
     }
 
+    /// The file shown changed: whatever is running (a page, a count) is told to stop, and its answer is dropped.
+    func teardown() {
+        generation += 1
+        stopCounting()
+        (source as? SQLiteGrid)?.cancelPage()
+        source = nil
+    }
+
     private func stopCounting() {
         countGeneration += 1
         (source as? SQLiteGrid)?.stopCounting()

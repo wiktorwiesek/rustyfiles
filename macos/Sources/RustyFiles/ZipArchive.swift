@@ -19,11 +19,12 @@ struct ZipArchive {
     private let data: Data
     private(set) var entries: [Entry] = []
     private var byName: [String: Int] = [:]
+    private var byLowercasedName: [String: Int] = [:]
 
     private static let maxEntries = 100_000
 
     init(url: URL) throws {
-        data = try Data(contentsOf: url, options: .alwaysMapped)
+        data = try Data(contentsOf: url, options: .mappedIfSafe)
         try readDirectory()
     }
 
@@ -34,8 +35,7 @@ struct ZipArchive {
 
     func entry(named name: String) -> Entry? {
         if let i = byName[name] { return entries[i] }
-        let lower = name.lowercased()
-        return entries.first { $0.name.lowercased() == lower }
+        return byLowercasedName[name.lowercased()].map { entries[$0] }
     }
 
     // MARK: directory
@@ -63,14 +63,14 @@ struct ZipArchive {
         var dirSize = UInt64(u32(eocd + 12))
         var dirOffset = UInt64(u32(eocd + 16))
         if (count == 0xFFFF || dirOffset == 0xFFFF_FFFF || dirSize == 0xFFFF_FFFF), eocd >= 20, u32(eocd - 20) == 0x0706_4B50 {
-            let z = Int(u64(eocd - 20 + 8))
-            if z >= 0, z + 56 <= n, u32(z) == 0x0606_4B50 {
+            // the ZIP64 end record: its place is a 64-bit number from the file, so it is checked before it is used
+            if let z = Int(exactly: u64(eocd - 20 + 8)), z >= 0, z <= n - 56, u32(z) == 0x0606_4B50 {
                 count = u64(z + 32)
                 dirSize = u64(z + 40)
                 dirOffset = u64(z + 48)
             }
         }
-        guard dirOffset + dirSize <= UInt64(n), count <= UInt64(Self.maxEntries) else {
+        guard dirOffset <= UInt64(n), dirSize <= UInt64(n) - dirOffset, count <= UInt64(Self.maxEntries) else {
             throw PreviewReadError.corrupt(String(localized: "The zip archive’s directory is damaged."))
         }
         var p = Int(dirOffset)
@@ -100,6 +100,7 @@ struct ZipArchive {
             // names with a path that climbs out ("../") are never looked up by anything here, but keep them out of the list
             if !name.contains("../") {
                 byName[name] = entries.count
+                if byLowercasedName[name.lowercased()] == nil { byLowercasedName[name.lowercased()] = entries.count }
                 entries.append(Entry(name: name, method: method, flags: flags, compressedSize: csize, size: size, offset: offset))
             }
             p += 46 + nameLen + extraLen + commentLen
@@ -112,12 +113,12 @@ struct ZipArchive {
     func read(_ entry: Entry, limit: Int, allowTruncated: Bool = false) throws -> (data: Data, truncated: Bool) {
         guard entry.flags & 1 == 0 else { throw PreviewReadError.corrupt(String(localized: "This part of the archive is encrypted.")) }
         let n = data.count
+        guard n >= 30, entry.offset <= UInt64(n - 30) else { throw PreviewReadError.corrupt(String(localized: "The zip archive is damaged.")) }
         let local = Int(entry.offset)
-        guard entry.offset < UInt64(n), local + 30 <= n, u32(local) == 0x0403_4B50 else {
-            throw PreviewReadError.corrupt(String(localized: "The zip archive is damaged."))
-        }
+        guard u32(local) == 0x0403_4B50 else { throw PreviewReadError.corrupt(String(localized: "The zip archive is damaged.")) }
+        // the header's own lengths may point past the end of the file
         let start = local + 30 + Int(u16(local + 26)) + Int(u16(local + 28))
-        guard entry.compressedSize <= UInt64(n - start) else { throw PreviewReadError.corrupt(String(localized: "The zip archive is damaged.")) }
+        guard start <= n, entry.compressedSize <= UInt64(n - start) else { throw PreviewReadError.corrupt(String(localized: "The zip archive is damaged.")) }
         let stored = data.subdata(in: data.startIndex + start..<data.startIndex + start + Int(entry.compressedSize))
         let truncated = entry.size > UInt64(limit)
         if truncated, !allowTruncated { throw PreviewReadError.tooLarge }

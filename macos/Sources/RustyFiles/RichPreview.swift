@@ -138,7 +138,7 @@ final class RichPreviewView: FlippedView {
     private func grid(titles: [String], make: @escaping @Sendable (Int) throws -> GridSource) {
         let view = GridPreviewView(titles: titles, makeSource: make)
         view.onUnsupported = onUnsupported
-        install(view)
+        install(view) { [weak view] in view?.teardown() }
         view.load(0)
     }
 

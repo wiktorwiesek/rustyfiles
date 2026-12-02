@@ -265,24 +265,38 @@ enum QuickLookSelfTest {
         var urls: [URL]
         var selection: [URL]
         var current = 0
-        var steps: [UInt16] = []
+        var steps: [Int] = []
         var closed = 0
         var system = 0
+        /// The file in focus while several are selected (the selection itself does not move then).
+        var focus = 0
         init(urls: [URL], selection: [URL]) {
             self.urls = urls
             self.selection = selection
         }
-        func quickLookContext() -> QuickLookContext { QuickLookContext(selection: selection, neighbours: urls, current: current) }
-        func quickLookStep(_ event: NSEvent) {
-            steps.append(event.keyCode)
-            if event.keyCode == 124 { current = min(current + 1, urls.count - 1) }
-            if event.keyCode == 123 { current = max(current - 1, 0) }
-            selection = [urls[current]]
+        func quickLookContext() -> QuickLookContext {
+            selection.count > 1
+                ? QuickLookContext(selection: selection, neighbours: selection, current: focus)
+                : QuickLookContext(selection: selection, neighbours: urls, current: current)
+        }
+        // the same rules as the list: several selected → the focus moves inside them; one → the selection moves a row
+        func quickLookStep(delta: Int) {
+            steps.append(delta)
+            if selection.count > 1 {
+                if let i = QuickLookStepper.move(current: focus, count: selection.count, delta: delta) { focus = i }
+            } else if let i = QuickLookStepper.move(current: current, count: urls.count, delta: delta) {
+                current = i
+                selection = [urls[i]]
+            }
             QuickLookPanel.shared.refresh()
         }
         func quickLookChoose(_ url: URL) {
-            current = urls.firstIndex(of: url) ?? current
-            selection = [url]
+            if selection.count > 1, let i = selection.firstIndex(of: url) {
+                focus = i
+            } else {
+                current = urls.firstIndex(of: url) ?? current
+                selection = [url]
+            }
             QuickLookPanel.shared.refresh()
         }
         func quickLookUseSystem() { system += 1 }
@@ -307,7 +321,7 @@ enum QuickLookSelfTest {
         // arrows pressed in the panel go to the list, which moves the selection; the panel follows
         panel.makeFirstResponder(panel.contentView)
         panel.sendEvent(key(124, String(UnicodeScalar(NSRightArrowFunctionKey)!), window: panel))
-        check(owner.steps == [124] && panel.stage.shown == [b], "panel: the right arrow steps the list on, and the panel shows the next file")
+        check(owner.steps == [1] && panel.stage.shown == [b], "panel: the right arrow steps the list on, and the panel shows the next file")
         panel.sendEvent(key(124, String(UnicodeScalar(NSRightArrowFunctionKey)!), window: panel))
         check(panel.stage.kind == .rich(.delimited(0)), "panel: stepping on to a CSV switches to the table preview")
         panel.sendEvent(key(123, String(UnicodeScalar(NSLeftArrowFunctionKey)!), window: panel))
@@ -319,6 +333,18 @@ enum QuickLookSelfTest {
         owner.selection = [b]
         panel.refresh()
         check(panel.stage.content is ImagePreviewView, "panel: one picture again is a single picture")
+        // the up and down arrows step too, and the ‹ › buttons are not arrow keys: they step by one
+        panel.sendEvent(key(126, String(UnicodeScalar(NSUpArrowFunctionKey)!), window: panel))
+        check(owner.steps.last == -1 && owner.current == 0 && panel.stage.shown == [a], "panel: the up arrow steps back one")
+        // several selected: stepping moves the focus inside the selection and leaves the selection as it was
+        let many = FakeOwner(urls: [a, b, csv], selection: [a, csv])
+        panel.present(owner: many)
+        panel.sendEvent(key(124, String(UnicodeScalar(NSRightArrowFunctionKey)!), window: panel))
+        check(many.selection == [a, csv] && many.focus == 1 && panel.stage.shown == [csv], "panel: with two files selected, stepping shows the second and keeps both selected")
+        panel.sendEvent(key(124, String(UnicodeScalar(NSRightArrowFunctionKey)!), window: panel))
+        check(many.selection == [a, csv] && many.focus == 1, "panel: stepping past the last selected file stays on it")
+        check(QuickLookStepper.move(current: 0, count: 3, delta: -1) == nil && QuickLookStepper.move(current: 1, count: 3, delta: 1) == 2, "panel: the step stops at both ends of the list")
+        panel.present(owner: owner)
         // Space and Esc close it, and the list is told
         panel.sendEvent(key(49, " ", window: panel))
         check(!panel.isVisible && owner.closed == 1, "panel: Space closes it and tells the list")

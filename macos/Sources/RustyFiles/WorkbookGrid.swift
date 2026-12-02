@@ -275,11 +275,11 @@ final class ODSWorkbook: WorkbookReader, @unchecked Sendable {
                 if tableDepth == 1 { sheetNames.append(a["table:name"] ?? "") }
             case "table:table-row":
                 row = []
-                rowRepeat = a["table:number-rows-repeated"].flatMap(Int.init) ?? 1
+                rowRepeat = min(max(a["table:number-rows-repeated"].flatMap(Int.init) ?? 1, 1), 1_048_576)
             case "table:table-cell", "table:covered-table-cell":
                 cell = ""
                 paragraphs = 0
-                cellRepeat = a["table:number-columns-repeated"].flatMap(Int.init) ?? 1
+                cellRepeat = min(max(a["table:number-columns-repeated"].flatMap(Int.init) ?? 1, 1), 16_384)
                 cellType = a["office:value-type"] ?? ""
                 cellValue = a["office:string-value"] ?? a["office:date-value"] ?? a["office:time-value"] ?? a["office:value"] ?? a["office:boolean-value"]
             case "text:p":
@@ -306,7 +306,7 @@ final class ODSWorkbook: WorkbookReader, @unchecked Sendable {
                     row.append(contentsOf: [String](repeating: "", count: max(0, min(cellRepeat, PreviewLimits.columns - row.count))))
                 } else {
                     for _ in 0..<min(cellRepeat, 100) { row.append(clip(text)) }
-                    budget -= cellRepeat
+                    budget -= min(cellRepeat, 100)
                 }
                 if row.count > PreviewLimits.columns { row.removeLast(row.count - PreviewLimits.columns) }
             case "table:table-row":

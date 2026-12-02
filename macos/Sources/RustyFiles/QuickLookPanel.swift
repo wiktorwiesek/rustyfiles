@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import QuickLookThumbnailing
 import QuickLookUI
 import UniformTypeIdentifiers
@@ -11,11 +12,20 @@ struct QuickLookContext {
     var current: Int
 }
 
+/// Where a step by `delta` lands among `count` items, or nil when it would leave them.
+enum QuickLookStepper {
+    static func move(current: Int, count: Int, delta: Int) -> Int? {
+        let target = current + delta
+        return target >= 0 && target < count && target != current ? target : nil
+    }
+}
+
 @MainActor
 protocol QuickLookOwner: AnyObject {
     func quickLookContext() -> QuickLookContext
     /// An arrow key pressed in the panel: the list moves its selection, and the panel follows.
-    func quickLookStep(_ event: NSEvent)
+    /// Steps the focus by `delta` (-1 / +1): within the selection when several files are selected, else to the neighbouring row.
+    func quickLookStep(delta: Int)
     /// A picture in the filmstrip was clicked.
     func quickLookChoose(_ url: URL)
     func quickLookUseSystem()
@@ -34,7 +44,11 @@ enum QuickLookContent: Equatable {
         if CertificateInfo.extensions.contains(ext) { return .certificate }
         if isArchive(path: url.path) { return .archive }
         if let type = values?.contentType ?? UTType(filenameExtension: ext) {
-            if type.conforms(to: .image), !type.conforms(to: .pdf) { return .image }
+            if type.conforms(to: .image), !type.conforms(to: .pdf) {
+                // an animated GIF, APNG or WebP: Apple's preview plays it, a still decode would show the first frame only
+                if let src = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetCount(src) > 1, type.conforms(to: .gif) || type.identifier.contains("png") || type.identifier.contains("webp") { return .system }
+                return .image
+            }
             if type.conforms(to: .movie) || type.conforms(to: .video) { return .video }
             if type.conforms(to: .audio) { return .audio }
         }
@@ -348,15 +362,8 @@ final class QuickLookPanel: NSPanel {
         layoutRoot()
     }
 
-    @objc private func goPrevious() { step(keyCode: 123, special: NSLeftArrowFunctionKey) }
-    @objc private func goNext() { step(keyCode: 124, special: NSRightArrowFunctionKey) }
-
-    private func step(keyCode: UInt16, special: Int) {
-        guard let owner, let char = UnicodeScalar(special).map({ String($0) }),
-            let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.function, .numericPad], timestamp: 0, windowNumber: windowNumber, context: nil, characters: char, charactersIgnoringModifiers: char, isARepeat: false, keyCode: keyCode)
-        else { return }
-        owner.quickLookStep(e)
-    }
+    @objc private func goPrevious() { owner?.quickLookStep(delta: -1) }
+    @objc private func goNext() { owner?.quickLookStep(delta: 1) }
 
     func closePanel() {
         orderOut(nil)
@@ -385,7 +392,8 @@ final class QuickLookPanel: NSPanel {
             if mods.isEmpty, event.charactersIgnoringModifiers == " " { return closePanel() }
             // the arrows step through the list unless the key is meant for what is in focus (a table, a text, a player)
             if mods.isEmpty, [123, 124, 125, 126].contains(event.keyCode), firstResponder === root || firstResponder === self || firstResponder === stage {
-                owner?.quickLookStep(event)
+                // left and up go back, right and down go on
+                owner?.quickLookStep(delta: event.keyCode == 123 || event.keyCode == 126 ? -1 : 1)
                 return
             }
         }

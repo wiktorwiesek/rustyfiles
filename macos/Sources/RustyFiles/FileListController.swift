@@ -2371,6 +2371,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     // MARK: Quick Look
 
     private var previewURLs: [URL] = []
+    /// The file the panel shows while several are selected (stepping moves this, not the selection).
+    private var quickLookFocus: URL?
 
     /// Space: the app's own panel (rich previews, folders and archives as lists, pictures with Live Text, a
     /// filmstrip, arrows that step through the list); Apple's Quick Look panel stays for items inside an open
@@ -2390,6 +2392,15 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     }
 
     private func refreshQuickLook() {
+        // inside an archive the rows' paths are not files: the app's panel hands over to Apple's, which unpacks the members
+        if archive != nil, QuickLookPanel.shared.isVisible, QuickLookPanel.shared.owner === self {
+            QuickLookPanel.shared.closePanel()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.archive != nil, let panel = QLPreviewPanel.shared() else { return }
+                panel.makeKeyAndOrderFront(nil)
+            }
+            return
+        }
         if QuickLookPanel.shared.isVisible, QuickLookPanel.shared.owner === self { QuickLookPanel.shared.refresh() }
         if let archive {
             previewURLs = []
@@ -2430,7 +2441,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         let focusRow = viewMode == .details && selectedRows.contains(table.selectedRow) ? table.selectedRow : selectedRows.first
         guard let folder, let focusRow else { return QuickLookContext(selection: selection, neighbours: selection, current: 0) }
         if selection.count > 1 {
-            let focus = folder.childPath(row: UInt32(focusRow)).map(URL.init(fileURLWithPath:))
+            let focus = quickLookFocus.flatMap { selection.contains($0) ? $0 : nil }
+                ?? folder.childPath(row: UInt32(focusRow)).map(URL.init(fileURLWithPath:))
             return QuickLookContext(selection: selection, neighbours: selection, current: focus.flatMap { selection.firstIndex(of: $0) } ?? 0)
         }
         let lo = max(focusRow - 12, 0), hi = min(focusRow + 12, Int(folder.count()) - 1)
@@ -2445,11 +2457,33 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         return QuickLookContext(selection: selection, neighbours: urls, current: current)
     }
 
-    func quickLookStep(_ event: NSEvent) {
-        (viewMode == .details ? table as NSView : tiles).keyDown(with: event)
+    /// With several files selected the panel steps through those (the selection stays); with one it moves the
+    /// selection to the row before or after it.
+    func quickLookStep(delta: Int) {
+        let selection = selectedURLs
+        if selection.count > 1 {
+            let c = quickLookContext()
+            guard let i = QuickLookStepper.move(current: c.current, count: selection.count, delta: delta) else { return }
+            quickLookFocus = selection[i]
+            QuickLookPanel.shared.refresh()
+            return
+        }
+        guard let folder, let row = viewMode == .details && selectedRows.contains(table.selectedRow) ? table.selectedRow : selectedRows.first,
+            let target = QuickLookStepper.move(current: row, count: Int(folder.count()), delta: delta)
+        else { return }
+        selectRows([target], scrollToFirst: true)
+        selectionChanged()
     }
 
-    func quickLookChoose(_ url: URL) { reselect(url) }
+    func quickLookChoose(_ url: URL) {
+        let selection = selectedURLs
+        if selection.count > 1, selection.contains(url) {
+            quickLookFocus = url
+            QuickLookPanel.shared.refresh()
+        } else {
+            reselect(url)
+        }
+    }
 
     func quickLookUseSystem() {
         QuickLookPanel.shared.closePanel()
@@ -2458,7 +2492,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         panel.makeKeyAndOrderFront(nil)
     }
 
-    func quickLookClosed() {}
+    func quickLookClosed() { quickLookFocus = nil }
 
     func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { previewURLs.count }
 

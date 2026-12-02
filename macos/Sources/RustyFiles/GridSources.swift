@@ -374,6 +374,8 @@ enum WorkbookColumn {
         var n = 0
         for c in ref.utf8 {
             if c >= 65 && c <= 90 { n = n * 26 + Int(c - 64) } else if c >= 97 && c <= 122 { n = n * 26 + Int(c - 96) } else if c == 36 { continue } else { break }
+            // far past any column that is kept: stop before the number can overflow
+            if n > 1_000_000 { return 1_000_000 }
         }
         return max(n - 1, 0)
     }

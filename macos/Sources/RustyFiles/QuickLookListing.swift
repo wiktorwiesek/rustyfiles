@@ -17,6 +17,7 @@ final class ListingView: FlippedView, NSTableViewDataSource, NSTableViewDelegate
     }
 
     private static let limit = 5000
+    private static let listQueue = DispatchQueue(label: "rustyfiles.listing", qos: .userInitiated)
 
     private let bar = FlippedView()
     private let up = NSButton()
@@ -127,9 +128,14 @@ final class ListingView: FlippedView, NSTableViewDataSource, NSTableViewDelegate
         let here = place, url = root, asArchive = isArchive
         up.isEnabled = here != topPlace
         pathLabel.stringValue = asArchive ? (url?.lastPathComponent ?? "") + (here.isEmpty ? "" : "/" + here) : here
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        // one listing at a time: stepping quickly through archives does not stack their decompression
+        Self.listQueue.async { [weak self] in
             let result = Result { () -> ([Entry], Archive?, Bool) in
                 if asArchive, let url {
+                    // a compressed tar or an image is read whole to be listed: not for a big one
+                    let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                    let streamed = ["gz", "tgz", "xz", "txz", "zst", "bz2", "tbz", "tbz2", "lz", "lzma", "iso"].contains(url.pathExtension.lowercased())
+                    if streamed, size > 64 << 20 { throw PreviewReadError.corrupt(String(localized: "This archive is too big to list here: open it in the window.")) }
                     let a = try Archive.open(path: url.path, password: nil)
                     guard !a.needsPassword() else { throw PreviewReadError.corrupt(String(localized: "This archive has a password: open it in the window to look inside.")) }
                     guard let folder = a.folder(inner: here, column: .name, ascending: true, foldersFirst: true, showHidden: false) else { throw PreviewReadError.corrupt(String(localized: "This folder isn’t in the archive.")) }
@@ -167,7 +173,8 @@ final class ListingView: FlippedView, NSTableViewDataSource, NSTableViewDelegate
                         let count = Self.limit
                         self.summary.stringValue = String(localized: "\(n) items, \(dirs) folders") + (more ? " · " + String(localized: "only the first \(count) are listed") : "")
                         self.preview.clear()
-                        if n > 0 { self.table.selectRowIndexes([entries.firstIndex { !$0.isDir } ?? 0], byExtendingSelection: false) }
+                        // only a file is chosen by itself: a folder would open another list inside this one, down a chain of folders
+                        if let first = entries.firstIndex(where: { !$0.isDir }) { self.table.selectRowIndexes([first], byExtendingSelection: false) }
                     case .failure(let error):
                         self.entries = []
                         self.table.reloadData()
