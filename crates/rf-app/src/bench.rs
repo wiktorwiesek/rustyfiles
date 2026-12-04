@@ -249,6 +249,18 @@ fn make_copy_sources(root: &Path, report: &dyn Fn(f32)) -> std::io::Result<(Path
 }
 
 /// Writes the benchmark instance's settings: nothing that would stay running or reach out.
+/// The folder an open test lists (empty, files, pictures), made afresh.
+fn make_open_folder(dir: &Path, t: OpenTest, report: &dyn Fn(f32)) -> anyhow::Result<()> {
+    match t {
+        OpenTest::Start => std::fs::create_dir_all(dir)?,
+        OpenTest::Files1k => make_files(dir, 1_000, report)?,
+        OpenTest::Files10k => make_files(dir, 10_000, report)?,
+        OpenTest::Files100k => make_files(dir, 100_000, report)?,
+        OpenTest::Images => make_images(dir, 2_000, report)?,
+    }
+    Ok(())
+}
+
 fn prepare_rustyfiles_settings() -> std::io::Result<()> {
     let cfg = bench_dir().join("rustyfiles-settings");
     std::fs::create_dir_all(&cfg)?;
@@ -425,13 +437,7 @@ pub fn run(plan: &Plan, progress: &dyn Fn(Progress), cancel: &AtomicBool) -> any
         let dir = root.join(t.folder());
         let label = t.folder().to_string();
         let report = |f: f32| progress(Progress::Preparing(label.clone(), f));
-        match t {
-            OpenTest::Start => std::fs::create_dir_all(&dir)?,
-            OpenTest::Files1k => make_files(&dir, 1_000, &report)?,
-            OpenTest::Files10k => make_files(&dir, 10_000, &report)?,
-            OpenTest::Files100k => make_files(&dir, 100_000, &report)?,
-            OpenTest::Images => make_images(&dir, 2_000, &report)?,
-        }
+        make_open_folder(&dir, *t, &report)?;
         if cancel.load(Ordering::Relaxed) {
             anyhow::bail!("cancelled");
         }
@@ -483,6 +489,13 @@ pub fn run(plan: &Plan, progress: &dyn Fn(Progress), cancel: &AtomicBool) -> any
             }
         }
         open.push(OpenResults { test: t, apps: per_app });
+    }
+    // a window an app opened after its measurement gave up on it is asked to close too
+    if !plan.open.is_empty() {
+        let left = rf_win::bench::close_test_windows();
+        if left > 0 {
+            log::info!("bench: closed {left} test window(s) left open");
+        }
     }
 
     let mut engines = Engines::default();
@@ -537,6 +550,13 @@ pub fn run(plan: &Plan, progress: &dyn Fn(Progress), cancel: &AtomicBool) -> any
     let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
     let r = Results { when, version: crate::installer::version(), machine, open, engines };
     let _ = std::fs::write(root.join("results.json"), serde_json::to_vec_pretty(&r).unwrap_or_default());
+    // the test folders (over a gigabyte) are not left behind: only the results stay; the next test makes them again
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        for e in rd.flatten().filter(|e| e.file_name() != "results.json") {
+            let p = e.path();
+            let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        }
+    }
     Ok(r)
 }
 
@@ -739,7 +759,10 @@ directlook_enabled = false
         let names = ["rustyfiles, from scratch", "rustyfiles, already running", "File Explorer", "Arke, from scratch", "Arke, already running"];
         for t in folders {
             let dir = super::bench_dir().join(t.folder());
-            assert!(dir.is_dir(), "{} is missing: run the speed test once", dir.display());
+            // (Settings › Speed test removes its folders when it is done: they are made again here)
+            if !dir.is_dir() {
+                super::make_open_folder(&dir, t, &|_| {}).unwrap();
+            }
             let mut runs: Vec<Vec<rf_win::bench::OpenResult>> = vec![Vec::new(); names.len()];
             for round in 0..=super::RUNS {
                 for (k, app) in [&ours, &warm, &explorer, &arke, &arke].into_iter().enumerate() {
@@ -865,7 +888,10 @@ mod live_all {
         let mut out = serde_json::Map::new();
         for t in super::OpenTest::ALL {
             let dir = super::bench_dir().join(t.folder());
-            assert!(dir.is_dir(), "{} is missing: run the speed test once", dir.display());
+            // (Settings › Speed test removes its folders when it is done: they are made again here)
+            if !dir.is_dir() {
+                super::make_open_folder(&dir, t, &|_| {}).unwrap();
+            }
             let mut runs: Vec<Vec<OpenResult>> = vec![Vec::new(); entries.len()];
             let mut errors: Vec<Option<String>> = vec![None; entries.len()];
             for round in 0..=super::RUNS {
@@ -910,6 +936,11 @@ mod live_all {
                 row.insert(name.to_string(), serde_json::json!({ "ms": m.settled_ms, "window_ms": m.window_ms, "cpu_ms": m.cpu_ms, "memory_mb": m.private_ws >> 20, "runs": ms, "shared": m.shared }));
             }
             out.insert(t.folder().to_string(), serde_json::Value::Object(row));
+        }
+        // and any window still showing a test folder is asked to close (Files kept one open after a run)
+        let left = rf_win::bench::close_test_windows();
+        if left > 0 {
+            eprintln!("closed {left} test window(s) left open");
         }
         // the running copies the test made are ended: Arke's, Sigma's and the warm rustyfiles
         for (_, app, ..) in &entries {

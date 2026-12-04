@@ -15,6 +15,7 @@ use gpui_kit::*;
 use rf_core::Location;
 use rustyfiles_dialog::proto::{Mode, Request, Response, first_ext, read_msg, write_msg};
 
+use crate::folder_view::FolderView;
 use crate::t;
 use crate::theme::{self, Palette};
 use crate::workspace::Workspace;
@@ -59,7 +60,8 @@ impl PickSession {
     fn answer(&self, resp: Response) {
         if let Some(mut f) = self.pipe.borrow_mut().take() {
             if self.req.owner != 0 {
-                rf_win::window::hand_foreground(self.req.owner);
+                let (top, taken) = rf_win::window::hand_foreground(self.req.owner);
+                dialog_log(&format!("app picker: the foreground goes back to {top:#x} (owner {:#x}), taken: {taken}", self.req.owner));
             }
             if let Err(e) = write_msg(&mut f, &resp) {
                 log::warn!("picker answer: {e}");
@@ -270,9 +272,19 @@ fn ok_label(req: &Request) -> SharedString {
 
 /// The size the user left the dialog at, else room for the list and the preview side by side: 1100x700, at most 70 % of the screen
 /// (issue 89: 1240x780 up to 85 % covered nearly all of a 1080p laptop's screen at its usual scaling).
-fn picker_size(cx: &App) -> Size<Pixels> {
-    let screen = cx.primary_display().map(|d| d.bounds().size).unwrap_or(size(px(1920.), px(1080.)));
+fn picker_size(display: Option<DisplayId>, cx: &App) -> Size<Pixels> {
+    let on = display.and_then(|id| cx.displays().into_iter().find(|d| d.id() == id)).or_else(|| cx.primary_display());
+    let screen = on.map(|d| d.bounds().size).unwrap_or(size(px(1920.), px(1080.)));
     picker_size_for(cx.global::<crate::settings::Settings>().picker_size, screen)
+}
+
+/// The display the window `owner` is on (a display's id is its monitor's handle), when the toolkit lists it.
+fn owner_display(owner: isize, cx: &App) -> Option<DisplayId> {
+    if owner == 0 {
+        return None;
+    }
+    let id = DisplayId::new(rf_win::dock::monitors::monitor_of_window(owner)? as u64);
+    cx.displays().into_iter().any(|d| d.id() == id).then_some(id)
 }
 
 fn picker_size_for(kept: Option<[u16; 2]>, screen: Size<Pixels>) -> Size<Pixels> {
@@ -327,8 +339,12 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
         if req.app.is_empty() { base } else { format!("{base} — {}", req.app.trim_end_matches(".exe")) }
     };
     let owner = req.owner;
+    // On the monitor of the window that asked, as Windows' own dialog is (issue 1022: an app on the second monitor got its Open
+    // dialog in the middle of the primary one). Without an owner, or with one whose monitor the toolkit does not list: the primary.
+    let display = owner_display(owner, cx);
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(picker_size(cx), cx)),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, picker_size(display, cx), cx))),
+        display_id: display,
         window_min_size: Some(size(px(640.), px(400.))),
         window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
         ..gpui_kit::component::TitleBar::window_options()
@@ -350,6 +366,12 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
         if owner != 0 {
             // stays above the app that asked, like its own dialog would
             rf_win::window::set_owner(hwnd, owner);
+        }
+        if owner != 0 && rf_win::window::owner_chain_topmost(owner) {
+            // the app's window is "always on top" (Prism's Download File dialog): a normal window, however far forward, stays under
+            // it. Windows' own dialog would be topmost with its owner, so ours is too (it goes away with the picker).
+            let _ = rf_win::window::set_topmost(hwnd, true);
+            dialog_log("app picker: owner is always on top, picker made topmost");
         }
         rf_win::window::bring_to_front(hwnd);
         if owner != 0 {
@@ -419,9 +441,35 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
             ws
         })
     });
-    if let Err(e) = opened {
-        log::error!("picker window: {e:#}");
-        return;
+    let picker = match opened {
+        Ok(picker) => picker,
+        Err(e) => {
+            log::error!("picker window: {e:#}");
+            return;
+        }
+    };
+    // The app that asked can go away while its dialog is up (it crashed, or was ended): its window goes with it, and the dialog
+    // stayed on the screen with nobody left to answer (seen on 2026-12-04, with a test program closed under its Open dialog: two
+    // such windows were still there minutes later). Windows closes a dialog with its owner; ours belongs to another process, so
+    // it looks for the owner itself and leaves with it.
+    if owner != 0 {
+        let shown = shown_hwnd.clone();
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                let hwnd = shown.get();
+                if hwnd != 0 && !rf_win::window::exists(hwnd) {
+                    break;
+                }
+                if !rf_win::window::exists(owner) {
+                    dialog_log("app picker: the window that asked is gone, the picker closes");
+                    let (handle, workspace) = &picker;
+                    let _ = handle.update(cx, |_, window, cx| workspace.update(cx, |ws, _| cancel(ws, window)));
+                    break;
+                }
+            }
+        })
+        .detach();
     }
     // Asked from a background process (Chrome's file dialog helper), Windows may refuse the
     // switch while the window is still being shown: try again once it is on screen.
@@ -690,31 +738,87 @@ pub(crate) fn accept(ws: &mut Workspace, window: &mut Window, cx: &mut Context<W
                 }
             }
             if target.exists() && s.req.overwrite_prompt {
-                let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let ws_handle = cx.entity().downgrade();
-                let t2 = target.clone();
-                crate::prompt::show(
-                    format!("{name} {}", t!("zaten var.")),
-                    Some(t!("Değiştirmek istiyor musunuz?").to_string()),
-                    None,
-                    vec![
-                        crate::prompt::Button::new(t!("Değiştir"), crate::prompt::Kind::Primary, move |_, window, cx| {
-                            if let Some(ws) = ws_handle.upgrade() {
-                                let p = t2.clone();
-                                ws.update(cx, |ws, _| finish(ws, vec![p], window));
-                            }
-                            Ok(())
-                        }),
-                        crate::prompt::Button::cancel(),
-                    ],
-                    window,
-                    cx,
-                );
+                confirm_overwrite(target, window, cx);
                 return;
             }
             finish(ws, vec![target], window);
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AddressFileAction {
+    Finish(PathBuf),
+    ConfirmOverwrite { target: PathBuf, parent: Option<PathBuf>, name: String },
+    Navigate(PathBuf),
+}
+
+pub(crate) fn address_file_action(mode: Mode, overwrite_prompt: bool, path: PathBuf) -> AddressFileAction {
+    match mode {
+        Mode::Open => AddressFileAction::Finish(path),
+        Mode::Save if !overwrite_prompt => AddressFileAction::Finish(path),
+        Mode::Save => AddressFileAction::ConfirmOverwrite {
+            parent: path.parent().map(Path::to_path_buf),
+            name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            target: path,
+        },
+        Mode::Folder => AddressFileAction::Navigate(path.parent().map(Path::to_path_buf).unwrap_or(path)),
+    }
+}
+
+pub(crate) fn pick_address_file(ws: &mut Workspace, tab: Entity<FolderView>, path: PathBuf, window: &mut Window, cx: &mut Context<Workspace>) {
+    let Some(s) = ws.picker() else { return };
+    match address_file_action(s.req.mode, s.req.overwrite_prompt, path) {
+        AddressFileAction::Finish(target) => finish(ws, vec![target], window),
+        AddressFileAction::ConfirmOverwrite { target, parent, name } => {
+            if let Some(parent) = parent {
+                let same_dir = tab.read(cx).current_dir().is_some_and(|d| d.as_os_str().eq_ignore_ascii_case(parent.as_os_str()));
+                if same_dir {
+                    if !name.is_empty() {
+                        tab.update(cx, |v, cx| v.select_now(name.clone(), cx));
+                    }
+                } else {
+                    if !name.is_empty() {
+                        tab.update(cx, |v, _| v.set_reselect(name.clone()));
+                    }
+                    tab.update(cx, |v, cx| v.navigate(Location::Path(parent), cx));
+                }
+            }
+            s.touched.set(true);
+            *s.last_selection.borrow_mut() = vec![target.clone()];
+            s.name.update(cx, |st, cx| st.set_value(name, window, cx));
+            confirm_overwrite(target, window, cx);
+        }
+        AddressFileAction::Navigate(dir) => {
+            tab.update(cx, |v, cx| v.navigate(Location::Path(dir), cx));
+            if ws.active_view() == tab {
+                ws.focus_active(window, cx);
+            }
+        }
+    }
+}
+
+fn confirm_overwrite(target: PathBuf, window: &mut Window, cx: &mut Context<Workspace>) {
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let ws_handle = cx.entity().downgrade();
+    let t2 = target.clone();
+    crate::prompt::show(
+        format!("{name} {}", t!("zaten var.")),
+        Some(t!("Değiştirmek istiyor musunuz?").to_string()),
+        None,
+        vec![
+            crate::prompt::Button::new(t!("Değiştir"), crate::prompt::Kind::Primary, move |_, window, cx| {
+                if let Some(ws) = ws_handle.upgrade() {
+                    let p = t2.clone();
+                    ws.update(cx, |ws, _| finish(ws, vec![p], window));
+                }
+                Ok(())
+            }),
+            crate::prompt::Button::cancel(),
+        ],
+        window,
+        cx,
+    );
 }
 
 fn tell(msg: &str, window: &mut Window, cx: &mut App) {
@@ -872,6 +976,30 @@ mod tests {
         assert_eq!(resolve(Some(Path::new(r"C:\a")), "b.txt"), Some(PathBuf::from(r"C:\a\b.txt")));
         assert_eq!(resolve(None, r"D:\x.txt"), Some(PathBuf::from(r"D:\x.txt")));
         assert_eq!(resolve(None, "x.txt"), None);
+    }
+
+    #[test]
+    fn address_file_action_handles_open_save_and_folder_modes() {
+        use super::{AddressFileAction, address_file_action};
+        use rustyfiles_dialog::proto::Mode;
+
+        let xpi = PathBuf::from(r"C:\Users\tb\Documents\firefox-extensions\Picket Domain Router-2.0.3.xpi");
+        let zip = PathBuf::from(r"C:\Users\tb\archive.zip");
+        assert_eq!(address_file_action(Mode::Open, true, xpi.clone()), AddressFileAction::Finish(xpi.clone()));
+        assert_eq!(address_file_action(Mode::Open, false, zip.clone()), AddressFileAction::Finish(zip));
+        assert_eq!(address_file_action(Mode::Save, false, xpi.clone()), AddressFileAction::Finish(xpi.clone()));
+        assert_eq!(
+            address_file_action(Mode::Save, true, xpi.clone()),
+            AddressFileAction::ConfirmOverwrite {
+                target: xpi.clone(),
+                parent: Some(PathBuf::from(r"C:\Users\tb\Documents\firefox-extensions")),
+                name: "Picket Domain Router-2.0.3.xpi".into(),
+            }
+        );
+        assert_eq!(
+            address_file_action(Mode::Folder, false, xpi),
+            AddressFileAction::Navigate(PathBuf::from(r"C:\Users\tb\Documents\firefox-extensions"))
+        );
     }
 }
 

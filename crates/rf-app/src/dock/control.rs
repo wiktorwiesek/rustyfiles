@@ -119,6 +119,7 @@ static TOLD: Mutex<Told> = Mutex::new(Told { started: None, keys: None });
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Keys {
     pub reserve: bool,
+    pub position: crate::settings::DockPosition,
     pub city: String,
     /// The weather from the PC's position: the running dock must start (or stop) asking Windows for it.
     pub weather_location: bool,
@@ -178,6 +179,7 @@ impl Keys {
     pub fn of(s: &Settings) -> Keys {
         Keys {
             reserve: s.dock_reserve,
+            position: s.dock_position,
             city: s.dock_weather_city.trim().to_string(),
             weather_location: s.dock_weather_location,
             look: [s.hg_frost, s.hg_tint, s.hg_refraction, s.hg_saturation],
@@ -249,8 +251,9 @@ pub fn sync_process(s: &Settings) {
     }
     let _one_at_a_time = BUSY.lock().unwrap_or_else(|p| p.into_inner());
     let mut running = is_running();
-    if !running && !s.dock_enabled {
-        // switched off while the process this rustyfiles started is still coming up: wait for its pipe, then stop it
+    if !running {
+        // A process this rustyfiles started is still coming up and has no pipe yet. Switched off meanwhile: wait for its pipe, then
+        // stop it. Still wanted (the start at sign-in starts the dock first, `start_early`): wait too, or a second dock is started.
         let started = TOLD.lock().unwrap_or_else(|p| p.into_inner()).started;
         if may_still_be_starting(started, Instant::now()) {
             running = wait_until_running(started);
@@ -336,6 +339,33 @@ pub fn stop_now() -> bool {
     rf_win::single_instance::send_to(APP, "stop")
 }
 
+/// The start at sign-in, before the app prepares anything of its own: the dock is started first, when the setting is on and none
+/// runs. Until 1.0.10 the dock was started where the app's own start-up was done (`start_if_wanted`), after its window system and
+/// its graphics device: in the log of a sign-in (2026-12-03) the app's first line was at 16:23:41.9 and the dock's at 16:23:43.6,
+/// with Explorer up since 16:23:38 and the bottom of the screen empty all that time. Costs the read of the settings file, one look
+/// for the dock's pipe and one process start; blocks for none of them longer than a moment. Returns whether a dock was started here.
+pub fn start_early(s: &Settings) -> bool {
+    if !s.dock_enabled || crate::background::side_process() || disabled_by_environment() {
+        return false;
+    }
+    let _one_at_a_time = BUSY.lock().unwrap_or_else(|p| p.into_inner());
+    if is_running() {
+        return false;
+    }
+    match start_process() {
+        Ok(()) => {
+            let mut told = TOLD.lock().unwrap_or_else(|p| p.into_inner());
+            told.started = Some(Instant::now());
+            told.keys = Some(Keys::of(s));
+            true
+        }
+        Err(e) => {
+            log::warn!("dock: cannot start at sign-in: {e}");
+            false
+        }
+    }
+}
+
 /// At the start of the main rustyfiles: starts the dock when the setting is on (off the UI thread).
 pub fn start_if_wanted(s: &Settings) {
     if !s.dock_enabled || crate::background::side_process() || disabled_by_environment() {
@@ -387,7 +417,7 @@ mod tests {
     }
 
     fn keys(reserve: bool, city: &str) -> Keys {
-        Keys { reserve, city: city.into(), weather_location: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, own_control_centre: true, own_calendar: true, own_notifications: true, status: Default::default(), side_tall: false, tray_compact: false, tray_two_rows: false, show_desktop: false, clock_seconds: false, labels: false, pins_left: false, hover_previews: true, app_menu: true, thin_when_maximized: true, start_recommended: true, start_grow: true, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, String::new()), shell: [false; 5], corner_radius: 24, preview_size: 100 }
+        Keys { reserve, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, own_control_centre: true, own_calendar: true, own_notifications: true, status: Default::default(), side_tall: false, tray_compact: false, tray_two_rows: false, show_desktop: false, clock_seconds: false, labels: false, pins_left: false, hover_previews: true, app_menu: true, thin_when_maximized: true, start_recommended: true, start_grow: true, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, String::new()), shell: [false; 5], corner_radius: 24, preview_size: 100 }
     }
 
     #[test]
@@ -434,6 +464,7 @@ mod tests {
             Settings { dock_status_order: vec!["volume".into(), "network".into()], ..base.clone() },
             Settings { dock_status_hidden: vec!["security".into()], ..base.clone() },
             Settings { dock_side_tall: true, ..base.clone() },
+            Settings { dock_position: crate::settings::DockPosition::Right, ..base.clone() },
         ] {
             let mut told = Some(k.clone());
             assert!(needs_reload(&mut told, Keys::of(&change)), "{:?}", Keys::of(&change));
