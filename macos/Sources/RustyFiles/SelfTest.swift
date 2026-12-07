@@ -254,6 +254,24 @@ enum SelfTest {
         tileItem.tile.hovered = true
         tileItem.prepareForReuse()
         check(!tileItem.tile.hovered && tileItem.tile.hoverPoint == nil, "a reused grid tile forgets the old item's hover")
+        // a press beside an item's picture / icon and short name is on empty space: a drag there draws a selection box
+        let grabTile = TileItem().tile
+        grabTile.label.stringValue = "a.txt"
+        grabTile.frame = NSRect(origin: .zero, size: ViewMode.tiles.cellSize)
+        grabTile.layoutSubtreeIfNeeded()
+        let tg = grabTile.grabRect, textY = grabTile.label.frame.minY + 4
+        check(tg.contains(NSPoint(x: grabTile.picture.frame.midX, y: grabTile.picture.frame.midY))
+                  && tg.contains(NSPoint(x: grabTile.label.frame.midX, y: textY))
+                  && !tg.contains(NSPoint(x: grabTile.bounds.maxX - 2, y: textY))
+                  && !tg.contains(NSPoint(x: grabTile.bounds.midX, y: grabTile.bounds.maxY - 2)),
+              "a grid tile is taken hold of on its picture and name, not beside them (\(tg) in \(grabTile.bounds))")
+        let grabCell = NameCellView(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        grabCell.textField?.stringValue = "a.txt"
+        grabCell.layoutSubtreeIfNeeded()
+        let cg = grabCell.grabRect, rowY = grabCell.bounds.midY
+        check(cg.contains(NSPoint(x: grabCell.imageView?.frame.midX ?? 0, y: rowY)) && cg.contains(NSPoint(x: (grabCell.textField?.frame.minX ?? 0) + 6, y: rowY))
+                  && !cg.contains(NSPoint(x: 250, y: rowY)),
+              "a list row is taken hold of on its icon and name, not on the rest of the row (\(cg))")
 
         appDeleterChecks(root)
         // 0-. Finder comments, quick text edit, folder item counts

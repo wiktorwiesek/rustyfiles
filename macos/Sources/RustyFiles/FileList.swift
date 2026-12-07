@@ -482,6 +482,15 @@ final class NameCellView: NSTableCellView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
+    /// The icon and the name as drawn: a press there drags the item, a press elsewhere on an
+    /// unselected row starts a selection box, as in Finder's list.
+    var grabRect: NSRect {
+        guard let tf = textField else { return bounds }
+        let w = min(Draw.textWidth(tf.stringValue, font: tf.font ?? Metrics.textSm) + 4, tf.frame.width)
+        let text = NSRect(x: tf.frame.minX, y: tf.frame.minY, width: w, height: tf.frame.height)
+        return imageView.map { $0.frame.union(text) } ?? text
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         if !tagDots.isEmpty, let tf = textField {
             let w = min(Draw.textWidth(tf.stringValue, font: tf.font ?? Metrics.textSm) + 4, tf.frame.width)
@@ -707,8 +716,13 @@ final class FileTableView: NSTableView, NSServicesMenuRequestor {
             list?.emptySpaceDoubleClicked()
             return
         }
-        if r < 0, event.clickCount == 1, allowsMultipleSelection,
+        if r < 0 || !grabsRow(r, at: event), event.clickCount == 1, allowsMultipleSelection,
            !event.modifierFlags.contains(.control) {
+            // beside a row's icon and name: a plain click still selects it the usual way
+            if r >= 0, let next = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp], until: .distantFuture,
+                                                    inMode: .eventTracking, dequeue: false), next.type == .leftMouseUp {
+                return super.mouseDown(with: event)
+            }
             let initial = selectedRowIndexes
             let toggle = event.modifierFlags.contains(.command)
             let extend = event.modifierFlags.contains(.shift)
@@ -720,11 +734,29 @@ final class FileTableView: NSTableView, NSServicesMenuRequestor {
             }
             if !dragged {
                 window?.makeFirstResponder(self)
-                if !toggle && !extend { deselectAll(nil) }
+                if r >= 0 {
+                    // the mouse moved too little for a box: a click on the row after all
+                    let hit = IndexSet(integer: r)
+                    selectRowIndexes(toggle ? initial.symmetricDifference(hit) : extend ? initial.union(hit) : hit, byExtendingSelection: false)
+                } else if !toggle && !extend {
+                    deselectAll(nil)
+                }
             }
             return
         }
         super.mouseDown(with: event)
+    }
+
+    /// Whether a press on row `r` takes hold of its item: anywhere on a selected row, on another
+    /// only on its icon and name (beside them a drag draws a selection box, as in Finder's list).
+    private func grabsRow(_ r: Int, at event: NSEvent) -> Bool {
+        if selectedRowIndexes.contains(r) { return true }
+        for c in 0..<numberOfColumns {
+            if let cell = view(atColumn: c, row: r, makeIfNecessary: false) as? NameCellView {
+                return cell.grabRect.contains(cell.convert(event.locationInWindow, from: nil))
+            }
+        }
+        return true
     }
 
     /// A table hands clicks to its cells' controls only; "Calculate size" is a link drawn by

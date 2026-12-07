@@ -255,6 +255,17 @@ final class TileView: HoverView, NSViewToolTipOwner {
         badge.toolTip = shown?.label
     }
 
+    /// The picture and the name as drawn: a press there drags the item, a press elsewhere in its
+    /// cell starts a selection box, as in Finder (the cells fill the grid, so there is little else).
+    var grabRect: NSRect {
+        let size = label.cell?.cellSize(forBounds: label.frame) ?? label.frame.size
+        let w = min(size.width, label.frame.width), h = min(size.height, label.frame.height)
+        let x = label.alignment == .center ? label.frame.midX - w / 2 : label.frame.minX
+        var r = picture.frame.union(NSRect(x: x, y: label.frame.minY, width: w, height: h))
+        if !facts.isHidden { r = r.union(facts.frame) }
+        return r.insetBy(dx: -2, dy: -2)
+    }
+
     private func layoutParts() {
         removeAllToolTips()
         if detailTip != nil { addToolTip(bounds, owner: self, userData: nil) }
@@ -397,11 +408,25 @@ final class TileCollectionView: NSCollectionView, NSServicesMenuRequestor {
         list?.springCancel()
     }
 
+    /// The item under `point` that a press would take hold of: a selected one anywhere in its cell,
+    /// another only on its picture or name (a press beside them starts a selection box).
+    private func grabbedItem(at point: NSPoint) -> IndexPath? {
+        guard let at = indexPathForItem(at: point) else { return nil }
+        guard !selectionIndexPaths.contains(at), let tile = (item(at: at) as? TileItem)?.tile else { return at }
+        return tile.grabRect.contains(tile.convert(point, from: self)) ? at : nil
+    }
+
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         if event.clickCount == 1, isSelectable, allowsMultipleSelection,
-           indexPathForItem(at: point) == nil,
+           grabbedItem(at: point) == nil,
            !event.modifierFlags.contains(.control) {
+            let cell = indexPathForItem(at: point)
+            // beside an item's picture and name: a plain click still selects it the usual way
+            if cell != nil, let next = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp], until: .distantFuture,
+                                                         inMode: .eventTracking, dequeue: false), next.type == .leftMouseUp {
+                return super.mouseDown(with: event)
+            }
             let initial = selectionIndexPaths
             let toggle = event.modifierFlags.contains(.command)
             let extend = event.modifierFlags.contains(.shift)
@@ -414,7 +439,11 @@ final class TileCollectionView: NSCollectionView, NSServicesMenuRequestor {
             }
             if !dragged {
                 window?.makeFirstResponder(self)
-                if !toggle && !extend { updateMarqueeSelection([]) }
+                // the mouse moved too little for a box: a click on the cell's item after all
+                let hits: Set<IndexPath> = cell.map { [$0] } ?? []
+                if cell != nil || (!toggle && !extend) {
+                    updateMarqueeSelection(toggle ? initial.symmetricDifference(hits) : extend ? initial.union(hits) : hits)
+                }
             }
             if initial != selectionIndexPaths {
                 delegate?.collectionView?(self, didSelectItemsAt: selectionIndexPaths)
