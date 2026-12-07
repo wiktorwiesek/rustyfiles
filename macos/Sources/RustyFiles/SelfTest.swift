@@ -272,6 +272,17 @@ enum SelfTest {
         check(cg.contains(NSPoint(x: grabCell.imageView?.frame.midX ?? 0, y: rowY)) && cg.contains(NSPoint(x: (grabCell.textField?.frame.minX ?? 0) + 6, y: rowY))
                   && !cg.contains(NSPoint(x: 250, y: rowY)),
               "a list row is taken hold of on its icon and name, not on the rest of the row (\(cg))")
+        let onName = NSPoint(x: (grabCell.textField?.frame.minX ?? 0) + 6, y: rowY), beside = NSPoint(x: 250, y: rowY)
+        check(SelectionMarquee.startsBox(onItem: false, selected: false, grab: nil, at: beside),
+              "a press on no item starts a selection box")
+        check(SelectionMarquee.startsBox(onItem: true, selected: false, grab: cg, at: beside),
+              "a press on an unselected row beside its name starts a selection box")
+        check(!SelectionMarquee.startsBox(onItem: true, selected: false, grab: cg, at: onName),
+              "a press on an unselected row's name takes hold of the item")
+        check(!SelectionMarquee.startsBox(onItem: true, selected: true, grab: cg, at: beside),
+              "a press anywhere on a selected row takes hold of the selection")
+        check(!SelectionMarquee.startsBox(onItem: true, selected: false, grab: nil, at: beside),
+              "a row with no name cell to measure is taken hold of anywhere")
 
         appDeleterChecks(root)
         // 0-. Finder comments, quick text edit, folder item counts

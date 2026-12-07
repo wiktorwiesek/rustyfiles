@@ -14,6 +14,15 @@ final class SelectionMarquee: NSView {
         NSBezierPath(rect: box.insetBy(dx: 0.5, dy: 0.5)).stroke()
     }
 
+    /// Whether a press starts a selection box rather than taking hold of an item: on no item, or on
+    /// an unselected one beside its icon and name (`grab`, nil: the item is held anywhere). A
+    /// selected item is held anywhere, so the whole selection can be dragged.
+    nonisolated static func startsBox(onItem: Bool, selected: Bool, grab: NSRect?, at point: NSPoint) -> Bool {
+        guard onItem else { return true }
+        guard !selected, let grab else { return false }
+        return !grab.contains(point)
+    }
+
     /// Returns false for a plain click, so the caller can preserve native click handling.
     static func track(from event: NSEvent, in view: NSView, update: (NSRect) -> Void) -> Bool {
         guard let window = view.window else { return false }

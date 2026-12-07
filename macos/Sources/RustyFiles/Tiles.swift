@@ -408,18 +408,19 @@ final class TileCollectionView: NSCollectionView, NSServicesMenuRequestor {
         list?.springCancel()
     }
 
-    /// The item under `point` that a press would take hold of: a selected one anywhere in its cell,
-    /// another only on its picture or name (a press beside them starts a selection box).
-    private func grabbedItem(at point: NSPoint) -> IndexPath? {
-        guard let at = indexPathForItem(at: point) else { return nil }
-        guard !selectionIndexPaths.contains(at), let tile = (item(at: at) as? TileItem)?.tile else { return at }
-        return tile.grabRect.contains(tile.convert(point, from: self)) ? at : nil
+    /// Whether a press at `point` starts a selection box: anywhere but on an item's picture and
+    /// name, and never on a selected item, which drags the selection (as in Finder).
+    private func startsBox(at point: NSPoint) -> Bool {
+        let at = indexPathForItem(at: point)
+        let tile = at.flatMap { (item(at: $0) as? TileItem)?.tile }
+        return SelectionMarquee.startsBox(onItem: at != nil, selected: at.map { selectionIndexPaths.contains($0) } ?? false,
+                                          grab: tile?.grabRect, at: tile?.convert(point, from: self) ?? .zero)
     }
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         if event.clickCount == 1, isSelectable, allowsMultipleSelection,
-           grabbedItem(at: point) == nil,
+           startsBox(at: point),
            !event.modifierFlags.contains(.control) {
             let cell = indexPathForItem(at: point)
             // beside an item's picture and name: a plain click still selects it the usual way

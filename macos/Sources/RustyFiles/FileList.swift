@@ -716,7 +716,7 @@ final class FileTableView: NSTableView, NSServicesMenuRequestor {
             list?.emptySpaceDoubleClicked()
             return
         }
-        if r < 0 || !grabsRow(r, at: event), event.clickCount == 1, allowsMultipleSelection,
+        if startsBox(row: r, at: event), event.clickCount == 1, allowsMultipleSelection,
            !event.modifierFlags.contains(.control) {
             // beside a row's icon and name: a plain click still selects it the usual way
             if r >= 0, let next = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp], until: .distantFuture,
@@ -747,16 +747,12 @@ final class FileTableView: NSTableView, NSServicesMenuRequestor {
         super.mouseDown(with: event)
     }
 
-    /// Whether a press on row `r` takes hold of its item: anywhere on a selected row, on another
-    /// only on its icon and name (beside them a drag draws a selection box, as in Finder's list).
-    private func grabsRow(_ r: Int, at event: NSEvent) -> Bool {
-        if selectedRowIndexes.contains(r) { return true }
-        for c in 0..<numberOfColumns {
-            if let cell = view(atColumn: c, row: r, makeIfNecessary: false) as? NameCellView {
-                return cell.grabRect.contains(cell.convert(event.locationInWindow, from: nil))
-            }
-        }
-        return true
+    /// Whether a press on row `r` (-1: below the rows) starts a selection box: anywhere but on a
+    /// row's icon and name, and never on a selected row, which drags the selection (as in Finder's list).
+    private func startsBox(row r: Int, at event: NSEvent) -> Bool {
+        let cell = r < 0 ? nil : (0..<numberOfColumns).lazy.compactMap { self.view(atColumn: $0, row: r, makeIfNecessary: false) as? NameCellView }.first
+        return SelectionMarquee.startsBox(onItem: r >= 0, selected: selectedRowIndexes.contains(r), grab: cell?.grabRect,
+                                          at: cell?.convert(event.locationInWindow, from: nil) ?? .zero)
     }
 
     /// A table hands clicks to its cells' controls only; "Calculate size" is a link drawn by
