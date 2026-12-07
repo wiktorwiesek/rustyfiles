@@ -235,6 +235,20 @@ enum SelfTest {
         IndexSelfTest.run(root: root, check: check)
         ViewsSelfTest.run(root: root, check)
 
+        check(AppSettings.normalizedPackageExtension(" .APP ") == "app" && AppSettings.normalizedPackageExtension("xcodeproj") == "xcodeproj",
+              "package extension entries normalize case and accept an optional leading dot")
+        check([" ", ".", "..app", "bad/path", "app, bundle"].allSatisfy { AppSettings.normalizedPackageExtension($0) == nil },
+              "package extension entries reject empty input, paths and multiple extensions")
+        check(Set(["app", "framework", "xcodeproj"]).isSubset(of: Set(AppSettings.defaultPackageExtensions)),
+              "default package extensions cover apps, frameworks and Xcode projects")
+        check(ItemDisplay.isPackageDirectory(named: "Demo.app", extraExtensions: []),
+              "system package types are recognized with an empty extra list")
+        let custom = "Demo.RFSELFTESTBUNDLE"
+        check(!ItemDisplay.isPackageDirectory(named: custom, extraExtensions: [])
+                  && ItemDisplay.isPackageDirectory(named: custom, extraExtensions: ["rfselftestbundle"])
+                  && !ItemDisplay.isPackageDirectory(named: custom, extraExtensions: []),
+              "custom extensions supplement rather than alter the cached system result")
+
         let tileItem = TileItem()
         tileItem.tile.hoverPoint = NSPoint(x: 10, y: 10)
         tileItem.tile.hovered = true
@@ -1305,6 +1319,8 @@ enum SelfTest {
         favs.first { $0.title == "Open group “Palette group” in tabs" }?.run()
         favs.first { $0.title == "d" }?.run()
         check(tabbed.map(\.path) == [dirs[3].path, dirs[2].path, dirs[1].path] && went?.path == dirs[3].path, "the palette opens a favorite, and a group in tabs in the group's order")
+    }
+
     /// 14. a folder can't be put inside itself by another spelling of the way in (issue 759):
     /// through a link to its own subfolder, or in other letter case on a disk that ignores it.
     private static func inside(_ root: URL, then done: @escaping () -> Void) {

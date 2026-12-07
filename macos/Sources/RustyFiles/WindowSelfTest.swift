@@ -28,6 +28,9 @@ extension SelfTest {
             try? fm.createDirectory(at: root.appendingPathComponent("win/" + d), withIntermediateDirectories: true)
         }
         let c = BrowserWindowController(url: l)
+        // a new window takes the last closed one's frame (issue 966), which earlier tests leave small;
+        // the split checks below need room for a 0.3 share above the panes' minimum width
+        c.window?.setContentSize(NSSize(width: 1280, height: 800))
         c.window?.contentView?.layoutSubtreeIfNeeded()
         let was = (AppSettings.syncBrowsing, AppSettings.paneArrangement)
         AppSettings.syncBrowsing = false

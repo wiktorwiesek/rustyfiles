@@ -159,3 +159,5 @@ trending-up
 gallery-thumbnails
 cloud-download
 cloud-off
+coffee
+message-square
